@@ -18,6 +18,7 @@ type junitTestSuite struct {
 	XMLName   xml.Name         `xml:"testsuite"`
 	Name      string           `xml:"name,attr"`
 	File      string           `xml:"file,attr"`
+	Hostname  string           `xml:"hostname,attr"`
 	Suites    []junitTestSuite `xml:"testsuite"`
 	TestCases []junitTestCase  `xml:"testcase"`
 }
@@ -88,7 +89,7 @@ func ParseJUnitXML(data []byte, suite string) (*TestExecutionReport, error) {
 
 	obs := make([]TestObservation, 0)
 	for _, s := range suites {
-		walkJUnitSuite(s, "", suiteName, &obs)
+		walkJUnitSuite(s, "", "", nil, suiteName, &obs)
 	}
 
 	return &TestExecutionReport{
@@ -98,10 +99,23 @@ func ParseJUnitXML(data []byte, suite string) (*TestExecutionReport, error) {
 	}, nil
 }
 
-func walkJUnitSuite(s junitTestSuite, inheritedFile, suiteName string, out *[]TestObservation) {
+func walkJUnitSuite(s junitTestSuite, inheritedFile, inheritedVariant string, ancestors []string, suiteName string, out *[]TestObservation) {
 	suiteFile := strings.TrimSpace(s.File)
 	if suiteFile == "" {
 		suiteFile = inheritedFile
+	}
+
+	variant := strings.TrimSpace(s.Hostname)
+	if variant == "" {
+		variant = inheritedVariant
+	}
+
+	nextAncestors := ancestors
+	sName := strings.TrimSpace(s.Name)
+	if sName != "" && sName != suiteFile && sName != suiteName {
+		if len(nextAncestors) == 0 || nextAncestors[len(nextAncestors)-1] != sName {
+			nextAncestors = append(append([]string(nil), ancestors...), sName)
+		}
 	}
 
 	for _, tc := range s.TestCases {
@@ -114,10 +128,7 @@ func walkJUnitSuite(s junitTestSuite, inheritedFile, suiteName string, out *[]Te
 			filePath = className
 		}
 
-		var hierarchy []string
-		if s.Name != "" && s.Name != filePath && s.Name != suiteName {
-			hierarchy = append(hierarchy, strings.TrimSpace(s.Name))
-		}
+		hierarchy := append([]string(nil), nextAncestors...)
 		if className != "" && className != filePath && (len(hierarchy) == 0 || hierarchy[len(hierarchy)-1] != className) {
 			hierarchy = append(hierarchy, className)
 		}
@@ -156,6 +167,7 @@ func walkJUnitSuite(s junitTestSuite, inheritedFile, suiteName string, out *[]Te
 			FilePath:          filePath,
 			DescribeHierarchy: hierarchy,
 			TestTitle:         strings.TrimSpace(tc.Name),
+			Variant:           variant,
 			RawOutcome:        outcome,
 			DurationMs:        durationMs,
 			ErrorType:         errType,
@@ -165,6 +177,6 @@ func walkJUnitSuite(s junitTestSuite, inheritedFile, suiteName string, out *[]Te
 	}
 
 	for _, child := range s.Suites {
-		walkJUnitSuite(child, suiteFile, suiteName, out)
+		walkJUnitSuite(child, suiteFile, variant, nextAncestors, suiteName, out)
 	}
 }

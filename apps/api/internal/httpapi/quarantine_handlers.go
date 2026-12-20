@@ -16,7 +16,10 @@ import (
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
 
-const maxIngestBodyBytes = 10 << 20 // 10 MiB
+const (
+	maxIngestBodyBytes   = 10 << 20 // 10 MiB
+	maxMutationBodyBytes = 1 << 20  // 1 MiB
+)
 
 type testIdentityPayload struct {
 	Suite             string   `json:"suite"`
@@ -90,9 +93,10 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		ReportFormat    string                   `json:"report_format"`
 		RawReport       string                   `json:"raw_report"`
 		Observations    []report.TestObservation `json:"observations"`
+		RunErrors       []report.RunError        `json:"run_errors"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		writeDecodeError(w, err)
 		return
 	}
 	if req.RepoID == uuid.Nil {
@@ -101,7 +105,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasRaw := strings.TrimSpace(req.RawReport) != "" || strings.TrimSpace(req.ReportFormat) != ""
-	hasObs := len(req.Observations) > 0
+	hasObs := len(req.Observations) > 0 || len(req.RunErrors) > 0
 	if hasRaw && hasObs {
 		writeError(w, http.StatusBadRequest, "bad_request", "supply either observations or (report_format + raw_report), not both")
 		return
@@ -112,6 +116,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	observations := req.Observations
+	runErrors := req.RunErrors
 	if hasRaw {
 		parsed, err := report.Parse(strings.TrimSpace(req.ReportFormat), []byte(req.RawReport), req.Suite)
 		if err != nil {
@@ -119,6 +124,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		observations = parsed.Observations
+		runErrors = parsed.RunErrors
 	}
 
 	resp, err := h.qSvc.IngestRun(r.Context(), quarantine.IngestRunInput{
@@ -130,6 +136,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		PRNumber:        req.PRNumber,
 		ManifestVersion: req.ManifestVersion,
 		Observations:    observations,
+		RunErrors:       runErrors,
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -167,6 +174,8 @@ func (h *handler) handleListQuarantines(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *handler) handleCreateQuarantine(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBodyBytes)
+
 	var req struct {
 		Action          string               `json:"action"`
 		TestSpecID      *uuid.UUID           `json:"test_spec_id"`
@@ -178,7 +187,7 @@ func (h *handler) handleCreateQuarantine(w http.ResponseWriter, r *http.Request)
 		Failure         *failurePayload      `json:"failure"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -242,6 +251,8 @@ func (h *handler) handleGetQuarantine(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBodyBytes)
+
 	recordID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid quarantine id")
@@ -256,13 +267,18 @@ func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request)
 		AppendFailure   *failurePayload `json:"append_failure"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		writeDecodeError(w, err)
 		return
 	}
 
 	var targetState *quarantine.State
-	if req.TargetState != nil && strings.TrimSpace(*req.TargetState) != "" {
-		st := quarantine.State(strings.TrimSpace(*req.TargetState))
+	if req.TargetState != nil {
+		trimmed := strings.TrimSpace(*req.TargetState)
+		if trimmed == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "target_state must not be blank")
+			return
+		}
+		st := quarantine.State(trimmed)
 		targetState = &st
 	}
 
@@ -292,12 +308,23 @@ func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds size limit")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+}
+
 func writeDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, tenant.ErrMissingTenantContext):
 		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
 	case errors.Is(err, quarantine.ErrAgentApprovalForbidden):
 		writeError(w, http.StatusForbidden, "agent_approval_forbidden", err.Error())
+	case errors.Is(err, quarantine.ErrHumanApprovalRequired):
+		writeError(w, http.StatusForbidden, "human_approval_required", err.Error())
 	case errors.Is(err, quarantine.ErrMissingApprovalScope):
 		writeError(w, http.StatusForbidden, "missing_approval_scope", err.Error())
 	case errors.Is(err, quarantine.ErrRepoScopeMismatch):
@@ -312,15 +339,11 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "record_already_resolved", err.Error())
 	case errors.Is(err, quarantine.ErrBudgetExceeded):
 		writeError(w, http.StatusConflict, "budget_exceeded", err.Error())
-	case errors.Is(err, quarantine.ErrInvalidState), errors.Is(err, quarantine.ErrInvalidEnforcementMode):
+	case errors.Is(err, quarantine.ErrValidation),
+		errors.Is(err, quarantine.ErrInvalidState),
+		errors.Is(err, quarantine.ErrInvalidEnforcementMode):
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 	default:
-		// Validation errors from domain service (e.g. missing required fields or invalid run_type/raw_outcome).
-		msg := err.Error()
-		if strings.Contains(msg, "required") || strings.Contains(msg, "invalid ") || strings.Contains(msg, "must be") {
-			writeError(w, http.StatusBadRequest, "bad_request", msg)
-			return
-		}
 		slog.Error("unhandled domain error", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "request processing failed")
 	}

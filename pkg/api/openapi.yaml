@@ -791,6 +791,19 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/TestObservationInput"
+        run_errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunError"
+
+    RunError:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        stack:
+          type: string
 
     IngestResultItem:
       type: object
@@ -844,7 +857,7 @@ components:
           $ref: "#/components/schemas/ResolvedPolicySnapshot"
         summary:
           type: object
-          required: [total, passed, skipped, skipped_by_manifest, quarantined_known, quarantined_drift, unquarantined_failures, regression_escalated_failures]
+          required: [total, passed, skipped, skipped_by_manifest, quarantined_known, quarantined_drift, unquarantined_failures, regression_escalated_failures, run_errors]
           properties:
             total:
               type: integer
@@ -862,10 +875,16 @@ components:
               type: integer
             regression_escalated_failures:
               type: integer
+            run_errors:
+              type: integer
         results:
           type: array
           items:
             $ref: "#/components/schemas/IngestResultItem"
+        run_errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunError"
 
     FailureSignature:
       type: object

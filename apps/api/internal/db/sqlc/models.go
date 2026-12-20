@@ -70,6 +70,15 @@ type Organization struct {
 	CreatedAt         time.Time   `json:"created_at"`
 }
 
+type QuarantineManifestSnapshot struct {
+	ID              uuid.UUID `json:"id"`
+	OrgID           uuid.UUID `json:"org_id"`
+	RepoID          uuid.UUID `json:"repo_id"`
+	ManifestVersion string    `json:"manifest_version"`
+	SpecKeys        []byte    `json:"spec_keys"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
 type QuarantineRecord struct {
 	ID              uuid.UUID   `json:"id"`
 	OrgID           uuid.UUID   `json:"org_id"`

@@ -60,6 +60,24 @@ SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL;
 
+-- name: LockRepositoryForUpdate :one
+SELECT id
+FROM repositories
+WHERE org_id = $1 AND id = $2
+FOR UPDATE;
+
+-- name: GetTestSpecRepoByID :one
+SELECT id, repo_id
+FROM test_specs
+WHERE org_id = $1 AND id = $2;
+
+-- name: GetQuarantineRecordMetaByID :one
+SELECT qr.id, qr.test_spec_id, ts.repo_id
+FROM quarantine_records qr
+JOIN test_specs ts
+  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+WHERE qr.org_id = $1 AND qr.id = $2;
+
 -- name: GetQuarantineRecordByIDForUpdate :one
 SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at
 FROM quarantine_records
@@ -285,3 +303,18 @@ FROM domain_events
 WHERE org_id = $1 AND aggregate_id = $2
 ORDER BY seq DESC
 LIMIT $3;
+
+-- name: InsertManifestSnapshotIfAbsent :exec
+INSERT INTO quarantine_manifest_snapshots (
+    org_id,
+    repo_id,
+    manifest_version,
+    spec_keys
+)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, repo_id, manifest_version) DO NOTHING;
+
+-- name: GetManifestSnapshotByVersion :one
+SELECT id, org_id, repo_id, manifest_version, spec_keys, created_at
+FROM quarantine_manifest_snapshots
+WHERE org_id = $1 AND repo_id = $2 AND manifest_version = $3;

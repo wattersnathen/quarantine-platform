@@ -71,11 +71,19 @@ type TestObservation struct {
 	DiagnosticContext map[string]any  `json:"diagnostic_context,omitempty"`
 }
 
+// RunError captures a top-level runner error outside individual testcases
+// (for example, a Playwright globalSetup or globalTeardown failure).
+type RunError struct {
+	Message string `json:"message"`
+	Stack   string `json:"stack,omitempty"`
+}
+
 // TestExecutionReport is the normalized collection of raw observations parsed from a test report.
 type TestExecutionReport struct {
 	Format       string            `json:"format"`
 	Suite        string            `json:"suite"`
 	Observations []TestObservation `json:"observations"`
+	RunErrors    []RunError        `json:"run_errors,omitempty"`
 }
 
 // Parse dispatches raw report bytes to the requested format parser.

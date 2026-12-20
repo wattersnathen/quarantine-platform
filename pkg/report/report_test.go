@@ -144,4 +144,88 @@ func TestParseJUnitXML_TestSuitesAndSingleSuite(t *testing.T) {
 	if len(rep2.Observations) != 1 || rep2.Observations[0].FilePath != "pkg/foo" || rep2.Observations[0].DurationMs != 50 {
 		t.Fatalf("unexpected single suite observation: %+v", rep2.Observations)
 	}
+	if rep2.Observations[0].Variant != "" {
+		t.Fatalf("expected empty variant when hostname absent, got %q", rep2.Observations[0].Variant)
+	}
+
+	// Playwright JUnit emits browser project in hostname and can nest parent suites.
+	xmlNested := []byte(`<testsuites>
+		<testsuite name="ParentA" hostname="chromium">
+			<testsuite name="Leaf" file="tests/shared.spec.ts">
+				<testcase classname="Leaf" name="works" time="0.2"/>
+			</testsuite>
+		</testsuite>
+		<testsuite name="ParentB" hostname="webkit">
+			<testsuite name="Leaf" file="tests/shared.spec.ts">
+				<testcase classname="Leaf" name="works" time="0.3"/>
+			</testsuite>
+		</testsuite>
+	</testsuites>`)
+	rep3, err := ParseJUnitXML(xmlNested, "web-e2e")
+	if err != nil {
+		t.Fatalf("ParseJUnitXML nested failed: %v", err)
+	}
+	if len(rep3.Observations) != 2 {
+		t.Fatalf("expected 2 nested observations, got %d", len(rep3.Observations))
+	}
+	if rep3.Observations[0].Variant != "chromium" || rep3.Observations[1].Variant != "webkit" {
+		t.Fatalf("expected hostname mapped to Variant, got %q and %q", rep3.Observations[0].Variant, rep3.Observations[1].Variant)
+	}
+	if len(rep3.Observations[0].DescribeHierarchy) != 2 || rep3.Observations[0].DescribeHierarchy[0] != "ParentA" || rep3.Observations[0].DescribeHierarchy[1] != "Leaf" {
+		t.Fatalf("expected ancestor hierarchy [ParentA Leaf], got %v", rep3.Observations[0].DescribeHierarchy)
+	}
+	if len(rep3.Observations[1].DescribeHierarchy) != 2 || rep3.Observations[1].DescribeHierarchy[0] != "ParentB" || rep3.Observations[1].DescribeHierarchy[1] != "Leaf" {
+		t.Fatalf("expected ancestor hierarchy [ParentB Leaf], got %v", rep3.Observations[1].DescribeHierarchy)
+	}
+}
+
+func TestParsePlaywrightJSON_ExpectedStatusAndRunErrors(t *testing.T) {
+	raw := []byte(`{
+		"errors": [
+			{"message": "Error: globalTeardown failed to stop mock server", "stack": "Error: teardown\n    at teardown.ts:9:5"}
+		],
+		"suites": [{
+			"title": "tests/fail_annotation.spec.ts",
+			"file": "tests/fail_annotation.spec.ts",
+			"specs": [
+				{
+					"title": "known bug expected to fail and fails",
+					"file": "tests/fail_annotation.spec.ts",
+					"tests": [{
+						"projectName": "chromium",
+						"expectedStatus": "failed",
+						"status": "expected",
+						"results": [{"status": "failed", "duration": 100, "error": {"message": "known failure"}}]
+					}]
+				},
+				{
+					"title": "known bug expected to fail but unexpectedly passes",
+					"file": "tests/fail_annotation.spec.ts",
+					"tests": [{
+						"projectName": "chromium",
+						"expectedStatus": "failed",
+						"status": "unexpected",
+						"results": [{"status": "passed", "duration": 100}]
+					}]
+				}
+			]
+		}]
+	}`)
+
+	rep, err := ParsePlaywrightJSON(raw, "web-e2e")
+	if err != nil {
+		t.Fatalf("ParsePlaywrightJSON failed: %v", err)
+	}
+	if len(rep.RunErrors) != 1 || rep.RunErrors[0].Message != "Error: globalTeardown failed to stop mock server" {
+		t.Fatalf("expected 1 run-level error preserved, got %+v", rep.RunErrors)
+	}
+	if len(rep.Observations) != 2 {
+		t.Fatalf("expected 2 observations, got %d", len(rep.Observations))
+	}
+	if rep.Observations[0].RawOutcome != OutcomePassed {
+		t.Fatalf("expected test.fail() with status=expected to map to OutcomePassed, got %s", rep.Observations[0].RawOutcome)
+	}
+	if rep.Observations[1].RawOutcome != OutcomeFailed || rep.Observations[1].ErrorType != "ExpectedFailureError" {
+		t.Fatalf("expected test.fail() with status=unexpected & passed result to map to OutcomeFailed, got %+v", rep.Observations[1])
+	}
 }

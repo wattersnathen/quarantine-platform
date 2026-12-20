@@ -81,10 +81,11 @@ func TestValidateTransition_AgentGovernanceBoundaries(t *testing.T) {
 		t.Fatalf("expected agent to move DRIFT_DETECTED -> DIAGNOSING, got: %v", err)
 	}
 
-	// Agents MUST NEVER self-approve or escalate regressions unilaterally (Invariants #15 & #16).
+	// Agents MUST NEVER self-approve, fabricate burn-in completion, or escalate regressions unilaterally.
 	blockedForAgent := [][2]State{
 		{StateHealthy, StateQuarantined},
 		{StateProposedQuarantine, StateQuarantined},
+		{StateCandidateRecovery, StateProposedUnquarantine},
 		{StateProposedUnquarantine, StateHealthy},
 		{StateDiagnosing, StateRegressionEscalated},
 		{StateDiagnosing, StateQuarantined},
@@ -102,5 +103,16 @@ func TestValidateTransition_AgentGovernanceBoundaries(t *testing.T) {
 	rogueAgent.Scopes = []string{ScopeQuarantinePropose, ScopeQuarantineApprove}
 	if err := ValidateTransition(StateProposedQuarantine, StateQuarantined, rogueAgent); !errors.Is(err, ErrAgentApprovalForbidden) {
 		t.Fatalf("expected defense-in-depth block for rogue agent with approve scope, got: %v", err)
+	}
+
+	// CI credentials MUST NOT count as human approval even if granted quarantine:approve.
+	ciWithApprove := tenant.Context{
+		OrgID:     uuid.New(),
+		ActorID:   "api_key:ci-1",
+		ActorType: tenant.ActorTypeCI,
+		Scopes:    []string{ScopeQuarantineApprove},
+	}
+	if err := ValidateTransition(StateProposedQuarantine, StateQuarantined, ciWithApprove); !errors.Is(err, ErrHumanApprovalRequired) {
+		t.Fatalf("expected ErrHumanApprovalRequired for CI principal approving quarantine, got: %v", err)
 	}
 }

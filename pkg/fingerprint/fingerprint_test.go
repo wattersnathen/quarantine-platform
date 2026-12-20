@@ -48,6 +48,44 @@ func TestComputeTestKey_DeterministicAndScoped(t *testing.T) {
 	if got := CanonicalName(id1.DescribeHierarchy, id1.TestTitle); got != "Checkout > Saved Card > completes payment" {
 		t.Fatalf("unexpected canonical name: %q", got)
 	}
+
+	// Hierarchy boundaries and "::" inside titles MUST NOT collide.
+	flatHierarchy := id2
+	flatHierarchy.DescribeHierarchy = []string{"Checkout > Saved Card"}
+	if k2 == ComputeTestKey(orgA, repo1, flatHierarchy) {
+		t.Fatalf("expected nested hierarchy [Checkout, Saved Card] not to collide with flat [Checkout > Saved Card]")
+	}
+
+	colonA := TestIdentity{Suite: "a::b", FilePath: "x.spec.ts", TestTitle: "c"}
+	colonB := TestIdentity{Suite: "a", FilePath: "b::x.spec.ts", TestTitle: "c"}
+	if ComputeTestKey(orgA, repo1, colonA) == ComputeTestKey(orgA, repo1, colonB) {
+		t.Fatalf("expected '::' in fields not to collide across identity boundaries")
+	}
+}
+
+func TestComputeStage1_PreservesSemanticSelectorsAndClassifiesRawFrameworkFrames(t *testing.T) {
+	f1 := ComputeStage1(FailureInput{
+		ErrorMessage: "TimeoutError: waiting for locator('[data-testid=\"user-name\"]')",
+		StackTrace: `TimeoutError: timeout
+    at helper (/repo/node_modules/example-lib/src/worker.js:12:3)
+    at submit (/repo/tests/profile.spec.ts:44:8)`,
+	})
+	f2 := ComputeStage1(FailureInput{
+		ErrorMessage: "TimeoutError: waiting for locator('[data-testid=\"user-email\"]')",
+		StackTrace: `TimeoutError: timeout
+    at helper (/repo/node_modules/example-lib/src/worker.js:12:3)
+    at submit (/repo/tests/profile.spec.ts:44:8)`,
+	})
+
+	if f1.StructuralHash == f2.StructuralHash {
+		t.Fatalf("semantic selectors user-name and user-email must NOT produce identical hashes: f1=%+v f2=%+v", f1, f2)
+	}
+	if f1.FailedLocator != `locator('[data-testid="user-name"]')` {
+		t.Fatalf("expected semantic selector preserved, got %q", f1.FailedLocator)
+	}
+	if len(f1.StackAnchor) != 1 || f1.StackAnchor[0] != "tests/profile.spec.ts#submit" {
+		t.Fatalf("expected node_modules/*/src/* frame filtered before prefix stripping, got %v", f1.StackAnchor)
+	}
 }
 
 func TestComputeStage1_NormalizesVolatileTokens(t *testing.T) {

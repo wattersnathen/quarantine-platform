@@ -28,18 +28,19 @@ type Stage1Fingerprint struct {
 }
 
 var (
-	ansiRe         = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	isoTimestampRe = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
-	uuidRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	ipv4PortRe     = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?\b`)
-	hostPortRe     = regexp.MustCompile(`(?i)(localhost|127\.0\.0\.1|[a-z0-9.-]+\.[a-z]{2,}):\d{2,5}\b`)
-	hexAddrRe      = regexp.MustCompile(`(?i)\b0x[0-9a-f]{4,}\b`)
-	longHexRe      = regexp.MustCompile(`(?i)\b[0-9a-f]{16,}\b`)
-	reactIDRe      = regexp.MustCompile(`:r[0-9a-zA-Z]+:`)
-	dynamicDOMIDRe = regexp.MustCompile(`(?i)\b(pw-id|react-select|radix|mui|headlessui|item|row|node|user|order|session)[-_][0-9a-z]{2,}\b`)
-	durationRe     = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|m|min)\b`)
-	bareNumRe      = regexp.MustCompile(`\b\d+(?:\.\d+)?\b`)
-	multiSpaceRe   = regexp.MustCompile(`\s+`)
+	ansiRe                 = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	isoTimestampRe         = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	uuidRe                 = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	ipv4PortRe             = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?\b`)
+	hostPortRe             = regexp.MustCompile(`(?i)(localhost|127\.0\.0\.1|[a-z0-9.-]+\.[a-z]{2,}):\d{2,5}\b`)
+	hexAddrRe              = regexp.MustCompile(`(?i)\b0x[0-9a-f]{4,}\b`)
+	longHexRe              = regexp.MustCompile(`(?i)\b[0-9a-f]{16,}\b`)
+	reactIDRe              = regexp.MustCompile(`:r[0-9a-zA-Z]+:`)
+	generatedFrameworkIDRe = regexp.MustCompile(`(?i)\b(pw-id|react-select|radix|mui|headlessui)[-_][0-9a-z_-]{2,}\b`)
+	dynamicNumericIDRe     = regexp.MustCompile(`(?i)\b(item|row|node|user|order|session)[-_][0-9a-z]*\d[0-9a-z]*\b`)
+	durationRe             = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|m|min)\b`)
+	bareNumRe              = regexp.MustCompile(`\b\d+(?:\.\d+)?\b`)
+	multiSpaceRe           = regexp.MustCompile(`\s+`)
 
 	errTypePrefixRe = regexp.MustCompile(`(?m)^([A-Za-z][A-Za-z0-9_]*Error)\s*:`)
 	locatorExtract  = regexp.MustCompile(`(?i)(?:waiting for\s+)?(locator\([^)]+\)|getBy[A-Za-z]+\([^)]+\)|selector\s+"[^"]+"|selector\s+'[^']+')`)
@@ -125,7 +126,8 @@ func NormalizeMessage(raw string) string {
 	}
 	s = longHexRe.ReplaceAllString(s, "<HEX>")
 	if strings.ContainsAny(s, "-_") {
-		s = dynamicDOMIDRe.ReplaceAllString(s, "$1-<ID>")
+		s = generatedFrameworkIDRe.ReplaceAllString(s, "$1-<ID>")
+		s = dynamicNumericIDRe.ReplaceAllString(s, "$1-<ID>")
 	}
 	if strings.ContainsAny(s, "0123456789") {
 		s = durationRe.ReplaceAllString(s, "<DURATION>")
@@ -152,11 +154,22 @@ func NormalizeStackAnchor(rawStack string, maxFrames int) []string {
 	fallbackFrames := make([]string, 0, maxFrames)
 
 	for _, line := range lines {
-		frame, ok := parseStackFrame(line)
+		rawPath, fnName, ok := parseRawStackFrame(line)
 		if !ok {
 			continue
 		}
-		if isFrameworkFrame(frame) {
+		// Classify framework frames BEFORE stripping workspace prefixes so paths like
+		// `/repo/node_modules/pkg/src/worker.js` are not misclassified as app frames.
+		isFramework := isFrameworkFrame(rawPath)
+		normPath := normalizeFramePath(rawPath)
+		if normPath == "" {
+			continue
+		}
+		frame := normPath
+		if fnName != "" {
+			frame = normPath + "#" + fnName
+		}
+		if isFramework {
 			if len(fallbackFrames) < maxFrames {
 				fallbackFrames = append(fallbackFrames, frame)
 			}
@@ -174,38 +187,25 @@ func NormalizeStackAnchor(rawStack string, maxFrames int) []string {
 	return fallbackFrames
 }
 
-func parseStackFrame(line string) (string, bool) {
+func parseRawStackFrame(line string) (rawPath string, fnName string, ok bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
-		return "", false
+		return "", "", false
 	}
 
 	if m := jsStackWithFuncRe.FindStringSubmatch(trimmed); len(m) == 3 {
-		fn := strings.TrimSpace(m[1])
-		fp := normalizeFramePath(m[2])
-		if fp == "" {
-			return "", false
-		}
-		return fp + "#" + fn, true
+		return strings.TrimSpace(m[2]), strings.TrimSpace(m[1]), true
 	}
 
 	if m := jsStackPathOnlyRe.FindStringSubmatch(trimmed); len(m) == 2 {
-		fp := normalizeFramePath(m[1])
-		if fp == "" {
-			return "", false
-		}
-		return fp, true
+		return strings.TrimSpace(m[1]), "", true
 	}
 
 	if m := fileLineRe.FindStringSubmatch(trimmed); len(m) == 2 {
-		fp := normalizeFramePath(m[1])
-		if fp == "" {
-			return "", false
-		}
-		return fp, true
+		return strings.TrimSpace(m[1]), "", true
 	}
 
-	return "", false
+	return "", "", false
 }
 
 func normalizeFramePath(raw string) string {
@@ -275,7 +275,8 @@ func normalizeLocator(loc string) string {
 	}
 	s = uuidRe.ReplaceAllString(s, "<UUID>")
 	s = reactIDRe.ReplaceAllString(s, "<REACT_ID>")
-	s = dynamicDOMIDRe.ReplaceAllString(s, "$1-<ID>")
+	s = generatedFrameworkIDRe.ReplaceAllString(s, "$1-<ID>")
+	s = dynamicNumericIDRe.ReplaceAllString(s, "$1-<ID>")
 	s = multiSpaceRe.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
 }

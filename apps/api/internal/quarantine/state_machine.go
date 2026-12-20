@@ -30,9 +30,11 @@ const (
 )
 
 var (
+	ErrValidation             = errors.New("validation error")
 	ErrInvalidState           = errors.New("invalid quarantine state")
 	ErrInvalidTransition      = errors.New("invalid quarantine state transition")
 	ErrAgentApprovalForbidden = errors.New("agent principals cannot approve quarantines or directly unquarantine specs")
+	ErrHumanApprovalRequired  = errors.New("human user principal (actor_type=user) is required for approval actions")
 	ErrMissingApprovalScope   = errors.New("principal lacks quarantine:approve scope")
 	ErrInvalidEnforcementMode = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
 	ErrBudgetExceeded         = errors.New("repository active quarantine budget exceeded")
@@ -119,6 +121,23 @@ func CanTransition(from, to State) bool {
 	return next[to]
 }
 
+// ValidateApprovalAuthority enforces Invariant #15: approval-grade mutations
+// (approving/activating quarantines, changing enforcement mode, appending known signatures,
+// unquarantining, or escalating regressions) MUST be performed by a human user principal
+// (actor_type == 'user') holding quarantine:approve scope — never an agent or CI principal.
+func ValidateApprovalAuthority(tc tenant.Context, action string) error {
+	if tc.IsAgent() {
+		return fmt.Errorf("%w: %s requires human approval", ErrAgentApprovalForbidden, action)
+	}
+	if tc.ActorType != tenant.ActorTypeUser {
+		return fmt.Errorf("%w: %s cannot be performed by actor_type=%s", ErrHumanApprovalRequired, action, tc.ActorType)
+	}
+	if !tc.HasScope(ScopeQuarantineApprove) {
+		return fmt.Errorf("%w: %s", ErrMissingApprovalScope, action)
+	}
+	return nil
+}
+
 // ValidateTransition enforces both state-machine graph validity (Invariant #8)
 // and human-in-the-loop governance boundaries (Invariant #15).
 func ValidateTransition(from, to State, tc tenant.Context) error {
@@ -130,14 +149,9 @@ func ValidateTransition(from, to State, tc tenant.Context) error {
 	}
 
 	// Transitions that activate quarantine, approve unquarantine, reject proposals,
-	// or escalate/resolve regressions require human approval authority (never agent).
+	// or escalate/resolve regressions require human user approval authority (never agent or CI).
 	if requiresHumanApproval(from, to) {
-		if tc.IsAgent() {
-			return fmt.Errorf("%w: transition %s -> %s requires human approval", ErrAgentApprovalForbidden, from, to)
-		}
-		if !tc.HasScope(ScopeQuarantineApprove) {
-			return fmt.Errorf("%w: transition %s -> %s", ErrMissingApprovalScope, from, to)
-		}
+		return ValidateApprovalAuthority(tc, fmt.Sprintf("transition %s -> %s", from, to))
 	}
 
 	return nil
@@ -151,6 +165,10 @@ func requiresHumanApproval(from, to State) bool {
 		return true
 	case from == StateProposedQuarantine && to == StateHealthy:
 		// Rejecting a quarantine proposal requires approval authority.
+		return true
+	case from == StateCandidateRecovery && to == StateProposedUnquarantine:
+		// Until Slice 2A binds this transition to verified rerun_jobs counts,
+		// require human approval so propose-only agents cannot fabricate burn-in completion.
 		return true
 	case from == StateProposedUnquarantine && to == StateHealthy:
 		// Approving unquarantine requires human approval (auto-unquarantine is system-driven, not agent).

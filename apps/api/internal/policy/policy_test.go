@@ -66,3 +66,22 @@ func TestResolve_PrecedenceAndHardLimitClamping(t *testing.T) {
 		t.Fatalf("expected config_revision preserved, got %q", snap.ConfigRevision)
 	}
 }
+
+func TestResolve_OrgHardCeilingsClampInheritedDefaults(t *testing.T) {
+	orgJSON := []byte(`{"hard_max_sla_days": 7, "hard_max_quarantined_specs": 5}`)
+	snap := Resolve(orgJSON, "org:strict", nil, "repo:default", nil)
+
+	if snap.Effective.SLADays != 7 || snap.Provenance["sla_days"].ClampedBy != "org_hard_limit" {
+		t.Fatalf("expected inherited sla_days clamped to 7 by org_hard_limit, got %d (%+v)", snap.Effective.SLADays, snap.Provenance["sla_days"])
+	}
+	if snap.Effective.MaxQuarantinedSpecs != 5 || snap.Provenance["max_quarantined_specs"].ClampedBy != "org_hard_limit" {
+		t.Fatalf("expected inherited max_quarantined_specs clamped to 5 by org_hard_limit, got %d (%+v)", snap.Effective.MaxQuarantinedSpecs, snap.Provenance["max_quarantined_specs"])
+	}
+	if len(snap.Clamped) != 2 {
+		t.Fatalf("expected 2 clamped records, got %+v", snap.Clamped)
+	}
+	wantNonDefault := []string{"max_quarantined_specs", "sla_days"}
+	if !reflect.DeepEqual(snap.NonDefaultKeys, wantNonDefault) {
+		t.Fatalf("expected non_default_keys=%v, got %v", wantNonDefault, snap.NonDefaultKeys)
+	}
+}

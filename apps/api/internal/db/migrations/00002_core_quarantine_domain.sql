@@ -31,7 +31,7 @@ CREATE TABLE test_specs (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (org_id, test_key),
     UNIQUE (org_id, id),
-    FOREIGN KEY (org_id, repo_id) REFERENCES repositories(org_id, id) ON DELETE CASCADE
+    FOREIGN KEY (org_id, repo_id) REFERENCES repositories(org_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX idx_test_specs_org_repo_state
@@ -59,7 +59,7 @@ CREATE POLICY tenant_isolation ON test_specs
 -- Invariant #10: Quarantine history is never deleted (app_user has no DELETE privilege).
 CREATE TABLE quarantine_records (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
     test_spec_id UUID NOT NULL,
     status TEXT NOT NULL CHECK (
         status IN (
@@ -86,7 +86,7 @@ CREATE TABLE quarantine_records (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (org_id, id),
-    FOREIGN KEY (org_id, test_spec_id) REFERENCES test_specs(org_id, id) ON DELETE CASCADE
+    FOREIGN KEY (org_id, test_spec_id) REFERENCES test_specs(org_id, id) ON DELETE RESTRICT
 );
 
 -- At most one active (unresolved) quarantine record per spec per org.
@@ -112,7 +112,7 @@ CREATE POLICY tenant_isolation ON quarantine_records
 -- bound to a quarantine_record.
 CREATE TABLE failure_signatures (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
     quarantine_record_id UUID NOT NULL,
     structural_hash TEXT NOT NULL,
     error_type TEXT NOT NULL DEFAULT '',
@@ -124,7 +124,7 @@ CREATE TABLE failure_signatures (
     is_primary BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (org_id, quarantine_record_id, structural_hash),
-    FOREIGN KEY (org_id, quarantine_record_id) REFERENCES quarantine_records(org_id, id) ON DELETE CASCADE
+    FOREIGN KEY (org_id, quarantine_record_id) REFERENCES quarantine_records(org_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX idx_failure_signatures_org_record_hash
@@ -216,7 +216,7 @@ CREATE POLICY tenant_isolation ON test_run_results
 -- 6. domain_events: Append-only immutable audit log written atomically with state mutations.
 CREATE TABLE domain_events (
     seq BIGSERIAL PRIMARY KEY,
-    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
     event_id UUID NOT NULL DEFAULT gen_random_uuid() UNIQUE,
     event_type TEXT NOT NULL,
     aggregate_id UUID NOT NULL,
@@ -242,16 +242,43 @@ CREATE POLICY tenant_isolation ON domain_events
     USING (org_id = current_app_org_id())
     WITH CHECK (org_id = current_app_org_id());
 
+-- 7. quarantine_manifest_snapshots: Immutable server-issued skip directive snapshots.
+-- Allows POST /api/v1/ingest/runs to verify that skipped_by_manifest observations
+-- actually belonged to the exact manifest_version issued for (org_id, repo_id),
+-- even if quarantines change between manifest fetch and run ingestion (Invariant #6).
+CREATE TABLE quarantine_manifest_snapshots (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    org_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+    repo_id UUID NOT NULL,
+    manifest_version TEXT NOT NULL,
+    spec_keys JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (org_id, repo_id, manifest_version),
+    FOREIGN KEY (org_id, repo_id) REFERENCES repositories(org_id, id) ON DELETE RESTRICT
+);
+
+CREATE INDEX idx_manifest_snapshots_org_repo_version
+    ON quarantine_manifest_snapshots (org_id, repo_id, manifest_version);
+
+ALTER TABLE quarantine_manifest_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE quarantine_manifest_snapshots FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON quarantine_manifest_snapshots
+    USING (org_id = current_app_org_id())
+    WITH CHECK (org_id = current_app_org_id());
+
 -- Least-privilege grants for non-superuser app_user.
 -- Note: DELETE is intentionally omitted on quarantine_records, failure_signatures,
--- test_runs, test_run_results, and domain_events to reinforce Invariant #10 at DB level.
+-- test_runs, test_run_results, domain_events, and quarantine_manifest_snapshots
+-- to reinforce Invariant #10 at DB level.
 GRANT SELECT, INSERT, UPDATE ON TABLE test_specs, quarantine_records, failure_signatures TO app_user;
-GRANT SELECT, INSERT ON TABLE test_runs, test_run_results, domain_events TO app_user;
+GRANT SELECT, INSERT ON TABLE test_runs, test_run_results, domain_events, quarantine_manifest_snapshots TO app_user;
 GRANT USAGE, SELECT ON SEQUENCE domain_events_seq_seq TO app_user;
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DROP TABLE IF EXISTS quarantine_manifest_snapshots;
 DROP TABLE IF EXISTS domain_events;
 DROP TABLE IF EXISTS test_run_results;
 DROP TABLE IF EXISTS test_runs;

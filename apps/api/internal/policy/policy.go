@@ -315,6 +315,32 @@ func Resolve(orgRaw []byte, orgRef string, repoRaw []byte, repoRef string, specO
 		}
 	}
 
+	// Apply org/platform hard ceilings even to inherited defaults when no explicit override was set.
+	if eff.SLADays > maxSLA {
+		prev := eff.SLADays
+		eff.SLADays = maxSLA
+		clamped = append(clamped, ClampedField{
+			Key:         "sla_days",
+			Requested:   prev,
+			Applied:     maxSLA,
+			LimitSource: maxSLASource,
+			Reason:      fmt.Sprintf("inherited sla_days exceeds hard ceiling %d", maxSLA),
+		})
+		prov["sla_days"] = buildProvenance(SourceOrgPolicy, orgRef, maxSLA, defaults.SLADays, maxSLASource)
+	}
+	if eff.MaxQuarantinedSpecs > maxSpecs {
+		prev := eff.MaxQuarantinedSpecs
+		eff.MaxQuarantinedSpecs = maxSpecs
+		clamped = append(clamped, ClampedField{
+			Key:         "max_quarantined_specs",
+			Requested:   prev,
+			Applied:     maxSpecs,
+			LimitSource: maxSpecsSource,
+			Reason:      fmt.Sprintf("inherited max_quarantined_specs exceeds hard ceiling %d", maxSpecs),
+		})
+		prov["max_quarantined_specs"] = buildProvenance(SourceOrgPolicy, orgRef, maxSpecs, defaults.MaxQuarantinedSpecs, maxSpecsSource)
+	}
+
 	nonDefault := make([]string, 0)
 	if eff.DefaultEnforcementMode != defaults.DefaultEnforcementMode {
 		nonDefault = append(nonDefault, "default_enforcement_mode")

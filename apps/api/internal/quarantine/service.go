@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -159,6 +160,7 @@ type IngestRunInput struct {
 	PRNumber        *int32
 	ManifestVersion string
 	Observations    []report.TestObservation
+	RunErrors       []report.RunError
 }
 
 // IngestResultItem is the server-authoritative evaluation for one test observation.
@@ -183,6 +185,7 @@ type IngestRunSummary struct {
 	QuarantinedDrift            int `json:"quarantined_drift"`
 	UnquarantinedFailures       int `json:"unquarantined_failures"`
 	RegressionEscalatedFailures int `json:"regression_escalated_failures"`
+	RunErrors                   int `json:"run_errors"`
 }
 
 // PolicyOverridesSummary highlights active non-default policy keys for CI logging.
@@ -201,6 +204,7 @@ type IngestRunResponse struct {
 	ResolvedPolicy        policy.ResolvedPolicySnapshot `json:"resolved_policy"`
 	Summary               IngestRunSummary              `json:"summary"`
 	Results               []IngestResultItem            `json:"results"`
+	RunErrors             []report.RunError             `json:"run_errors,omitempty"`
 }
 
 // GetEffectivePolicy loads the organization and repository inside WithTenantTx and resolves
@@ -264,6 +268,7 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 		}
 
 		items := make([]ManifestItem, 0, len(rows))
+		skipSpecKeys := make([]string, 0, len(rows))
 		h := sha256.New()
 		h.Write([]byte(tc.OrgID.String() + ":" + repoID.String() + ":" + modeFilter))
 		for _, row := range rows {
@@ -278,6 +283,9 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 				CurrentState:       State(row.CurrentState),
 				EnforcementMode:    row.EnforcementMode,
 			})
+			if row.EnforcementMode == policy.ModeSkip {
+				skipSpecKeys = append(skipSpecKeys, row.TestKey)
+			}
 			fmt.Fprintf(h, "\n%s|%s|%s|%s|%d",
 				row.QuarantineRecordID,
 				row.TestKey,
@@ -287,9 +295,23 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 			)
 		}
 
+		version := "mv1_" + hex.EncodeToString(h.Sum(nil))[:24]
+		skipKeysBytes, err := json.Marshal(skipSpecKeys)
+		if err != nil {
+			return err
+		}
+		if err := q.InsertManifestSnapshotIfAbsent(ctx, sqlcdb.InsertManifestSnapshotIfAbsentParams{
+			OrgID:           tc.OrgID,
+			RepoID:          repoID,
+			ManifestVersion: version,
+			SpecKeys:        skipKeysBytes,
+		}); err != nil {
+			return err
+		}
+
 		resp = ManifestResponse{
 			RepoID:          repoID,
-			ManifestVersion: "mv1_" + hex.EncodeToString(h.Sum(nil))[:24],
+			ManifestVersion: version,
 			GeneratedAt:     time.Now().UTC(),
 			Items:           items,
 		}
@@ -324,7 +346,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 
 	reason := strings.TrimSpace(in.ReasonSummary)
 	if reason == "" {
-		return QuarantineDetailDTO{}, errors.New("reason_summary is required")
+		return QuarantineDetailDTO{}, fmt.Errorf("%w: reason_summary is required", ErrValidation)
 	}
 
 	if in.EnforcementMode != "" && in.EnforcementMode != policy.ModeSoftFail && in.EnforcementMode != policy.ModeSkip {
@@ -333,7 +355,55 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 
 	var detail QuarantineDetailDTO
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		// 1. Resolve or upsert test_spec (with row lock if pre-existing).
+		// 1. Determine repo_id first so lock order is strictly canonical:
+		// repositories FOR UPDATE (when activating budget) -> test_specs FOR UPDATE -> quarantine_records.
+		var repoID uuid.UUID
+		if in.TestSpecID != nil {
+			meta, err := q.GetTestSpecRepoByID(ctx, sqlcdb.GetTestSpecRepoByIDParams{
+				OrgID: tc.OrgID,
+				ID:    *in.TestSpecID,
+			})
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
+			}
+			repoID = meta.RepoID
+		} else {
+			if in.RepoID == nil || in.Identity == nil {
+				return fmt.Errorf("%w: either test_spec_id or (repo_id + identity) is required", ErrValidation)
+			}
+			repoID = *in.RepoID
+		}
+
+		if !tc.AllowsRepo(repoID) {
+			return ErrRepoScopeMismatch
+		}
+
+		// Serialize repository budget checks before acquiring spec locks.
+		if targetState == StateQuarantined {
+			if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
+				OrgID: tc.OrgID,
+				ID:    repoID,
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
+			}
+		} else {
+			if _, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+				OrgID: tc.OrgID,
+				ID:    repoID,
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
+			}
+		}
+
 		var spec sqlcdb.TestSpec
 		if in.TestSpecID != nil {
 			var err error
@@ -348,23 +418,8 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 				return err
 			}
 		} else {
-			if in.RepoID == nil || in.Identity == nil {
-				return errors.New("either test_spec_id or (repo_id + identity) is required")
-			}
-			if !tc.AllowsRepo(*in.RepoID) {
-				return ErrRepoScopeMismatch
-			}
-			if _, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
-				OrgID: tc.OrgID,
-				ID:    *in.RepoID,
-			}); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return ErrNotFound
-				}
-				return err
-			}
 			var err error
-			spec, err = upsertSpecTx(ctx, q, tc.OrgID, *in.RepoID, *in.Identity)
+			spec, err = upsertSpecTx(ctx, q, tc.OrgID, repoID, *in.Identity)
 			if err != nil {
 				return err
 			}
@@ -375,10 +430,6 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			if err != nil {
 				return err
 			}
-		}
-
-		if !tc.AllowsRepo(spec.RepoID) {
-			return ErrRepoScopeMismatch
 		}
 
 		// 2. Validate state transition & agent/human RBAC through the centralized state machine.
@@ -469,7 +520,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			}
 		}
 
-		// 6. Atomic domain_events audit row (Invariant #9 & #7).
+		// 6. Atomic domain_events audit row with full resolved_policy provenance (Invariants #7 & #9).
 		eventPayload, err := json.Marshal(map[string]any{
 			"quarantine_record_id":    rec.ID,
 			"test_spec_id":            spec.ID,
@@ -479,10 +530,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			"enforcement_mode":        enforcementMode,
 			"reason_summary":          reason,
 			"primary_structural_hash": primaryHash,
-			"policy_sla_days":         resolvedPolicy.Effective.SLADays,
-			"policy_non_default_keys": resolvedPolicy.NonDefaultKeys,
-			"policy_sla_provenance":   resolvedPolicy.Provenance["sla_days"],
-			"policy_mode_provenance":  resolvedPolicy.Provenance["default_enforcement_mode"],
+			"resolved_policy":         resolvedPolicy,
 		})
 		if err != nil {
 			return err
@@ -522,6 +570,46 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 
 	var detail QuarantineDetailDTO
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		// 1. Non-locking metadata lookup to establish canonical lock order:
+		// repositories FOR UPDATE (when activating budget) -> test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
+		meta, err := q.GetQuarantineRecordMetaByID(ctx, sqlcdb.GetQuarantineRecordMetaByIDParams{
+			OrgID: tc.OrgID,
+			ID:    in.RecordID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		if !tc.AllowsRepo(meta.RepoID) {
+			return ErrRepoScopeMismatch
+		}
+
+		if in.TargetState != nil && *in.TargetState == StateQuarantined {
+			if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
+				OrgID: tc.OrgID,
+				ID:    meta.RepoID,
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
+			}
+		}
+
+		spec, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    meta.TestSpecID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
 		rec, err := q.GetQuarantineRecordByIDForUpdate(ctx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
 			OrgID: tc.OrgID,
 			ID:    in.RecordID,
@@ -533,19 +621,8 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			return err
 		}
 
-		spec, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
-			OrgID: tc.OrgID,
-			ID:    rec.TestSpecID,
-		})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
-		}
-
-		if !tc.AllowsRepo(spec.RepoID) {
-			return ErrRepoScopeMismatch
+		if rec.TestSpecID != spec.ID {
+			return ErrNotFound
 		}
 
 		if rec.ResolvedAt != nil {
@@ -562,6 +639,20 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 				return err
 			}
 			stateChanged = true
+		}
+
+		// Security guard: changing enforcement_mode or appending known failure signatures
+		// alters CI masking / skip directives and therefore requires human approval authority,
+		// even when target_state is omitted or unchanged.
+		if in.EnforcementMode != nil && strings.TrimSpace(*in.EnforcementMode) != rec.EnforcementMode {
+			if err := ValidateApprovalAuthority(tc, "change enforcement_mode"); err != nil {
+				return err
+			}
+		}
+		if in.AppendFailure != nil && hasFailureSignal(*in.AppendFailure) {
+			if err := ValidateApprovalAuthority(tc, "append failure signature"); err != nil {
+				return err
+			}
 		}
 
 		resolvedPolicy, err := resolveRepoPolicyTx(ctx, q, tc.OrgID, spec.RepoID)
@@ -663,7 +754,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			"enforcement_mode":        nextMode,
 			"owner_handle":            nextOwner,
 			"appended_signature_hash": appendedHash,
-			"policy_non_default_keys": resolvedPolicy.NonDefaultKeys,
+			"resolved_policy":         resolvedPolicy,
 		})
 		if err != nil {
 			return err
@@ -774,8 +865,8 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	if !tc.AllowsRepo(in.RepoID) {
 		return IngestRunResponse{}, ErrRepoScopeMismatch
 	}
-	if len(in.Observations) == 0 {
-		return IngestRunResponse{}, errors.New("at least one test observation is required")
+	if len(in.Observations) == 0 && len(in.RunErrors) == 0 {
+		return IngestRunResponse{}, fmt.Errorf("%w: at least one test observation or run error is required", ErrValidation)
 	}
 
 	runType := strings.TrimSpace(in.RunType)
@@ -785,19 +876,29 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	switch runType {
 	case "ci", "quarantine_rerun", "burn_in", "diagnose":
 	default:
-		return IngestRunResponse{}, fmt.Errorf("invalid run_type %q", runType)
+		return IngestRunResponse{}, fmt.Errorf("%w: invalid run_type %q", ErrValidation, runType)
 	}
 
+	hasManifestSkips := false
 	for i, obs := range in.Observations {
 		if strings.TrimSpace(obs.FilePath) == "" || strings.TrimSpace(obs.TestTitle) == "" {
-			return IngestRunResponse{}, fmt.Errorf("observation[%d] requires file_path and test_title", i)
+			return IngestRunResponse{}, fmt.Errorf("%w: observation[%d] requires file_path and test_title", ErrValidation, i)
 		}
 		if !report.ValidOutcome(string(obs.RawOutcome)) {
-			return IngestRunResponse{}, fmt.Errorf("observation[%d] has invalid raw_outcome %q", i, obs.RawOutcome)
+			return IngestRunResponse{}, fmt.Errorf("%w: observation[%d] has invalid raw_outcome %q", ErrValidation, i, obs.RawOutcome)
 		}
-		if obs.DurationMs < 0 || obs.RetryCount < 0 {
-			return IngestRunResponse{}, fmt.Errorf("observation[%d] duration_ms and retry_count must be >= 0", i)
+		if obs.DurationMs < 0 || obs.DurationMs > math.MaxInt32 {
+			return IngestRunResponse{}, fmt.Errorf("%w: observation[%d] duration_ms must be between 0 and %d", ErrValidation, i, math.MaxInt32)
 		}
+		if obs.RetryCount < 0 || obs.RetryCount > math.MaxInt32 {
+			return IngestRunResponse{}, fmt.Errorf("%w: observation[%d] retry_count must be between 0 and %d", ErrValidation, i, math.MaxInt32)
+		}
+		if obs.RawOutcome == report.OutcomeSkippedByManifest {
+			hasManifestSkips = true
+		}
+	}
+	if hasManifestSkips && strings.TrimSpace(in.ManifestVersion) == "" {
+		return IngestRunResponse{}, fmt.Errorf("%w: manifest_version is required when reporting skipped_by_manifest observations", ErrValidation)
 	}
 
 	var resp IngestRunResponse
@@ -810,6 +911,32 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		resolvedPolicyBytes, err := json.Marshal(resolvedPolicy)
 		if err != nil {
 			return err
+		}
+
+		// 1b. If any observation claims skipped_by_manifest, load the exact server-issued
+		// manifest snapshot for (org_id, repo_id, manifest_version) so clients cannot
+		// self-authorize skips (Invariant #6).
+		var allowedSkipKeys map[string]bool
+		if hasManifestSkips {
+			snapRow, err := q.GetManifestSnapshotByVersion(ctx, sqlcdb.GetManifestSnapshotByVersionParams{
+				OrgID:           tc.OrgID,
+				RepoID:          in.RepoID,
+				ManifestVersion: strings.TrimSpace(in.ManifestVersion),
+			})
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("%w: unknown manifest_version %q for repository", ErrValidation, in.ManifestVersion)
+				}
+				return err
+			}
+			var keys []string
+			if err := json.Unmarshal(snapRow.SpecKeys, &keys); err != nil {
+				return err
+			}
+			allowedSkipKeys = make(map[string]bool, len(keys))
+			for _, k := range keys {
+				allowedSkipKeys[k] = true
+			}
 		}
 
 		// 2. Pre-evaluate every observation server-side so test_runs is written with the
@@ -825,8 +952,14 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		}
 
 		evaluated := make([]evaluatedObs, 0, len(in.Observations))
-		summary := IngestRunSummary{Total: len(in.Observations)}
+		summary := IngestRunSummary{
+			Total:     len(in.Observations),
+			RunErrors: len(in.RunErrors),
+		}
 		ciVerdict := VerdictPass
+		if len(in.RunErrors) > 0 {
+			ciVerdict = VerdictFail
+		}
 
 		for _, obs := range in.Observations {
 			id := fingerprint.TestIdentity{
@@ -841,6 +974,39 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				return err
 			}
 
+			// Re-introducing a RETIRED spec in a live test run restores it to HEALTHY through
+			// the centralized state machine while preserving closed historical quarantine_records.
+			if obs.RawOutcome != report.OutcomeSkippedByManifest && State(spec.CurrentState) == StateRetired && CanTransition(StateRetired, StateHealthy) {
+				spec, err = q.UpdateTestSpecState(ctx, sqlcdb.UpdateTestSpecStateParams{
+					OrgID:        tc.OrgID,
+					ID:           spec.ID,
+					CurrentState: string(StateHealthy),
+				})
+				if err != nil {
+					return err
+				}
+				reintroPayload, err := json.Marshal(map[string]any{
+					"test_spec_id": spec.ID,
+					"repo_id":      in.RepoID,
+					"from_state":   StateRetired,
+					"to_state":     StateHealthy,
+					"trigger":      "spec_reintroduced_in_run",
+				})
+				if err != nil {
+					return err
+				}
+				if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+					OrgID:       tc.OrgID,
+					EventType:   "quarantine.spec.reintroduced",
+					AggregateID: spec.ID,
+					ActorID:     tc.ActorID,
+					ActorType:   tc.ActorType,
+					Payload:     reintroPayload,
+				}); err != nil {
+					return err
+				}
+			}
+
 			ev := evaluatedObs{
 				obs:  obs,
 				spec: spec,
@@ -852,6 +1018,16 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				summary.Passed++
 
 			case obs.RawOutcome == report.OutcomeSkippedByManifest:
+				authorized := allowedSkipKeys[spec.TestKey]
+				if !authorized && strings.TrimSpace(id.Variant) != "" && strings.TrimSpace(id.Variant) != "*" {
+					wildcardID := id
+					wildcardID.Variant = "*"
+					authorized = allowedSkipKeys[fingerprint.ComputeTestKey(tc.OrgID, in.RepoID, wildcardID)]
+				}
+				if !authorized {
+					return fmt.Errorf("%w: skipped_by_manifest observation %q (%s) is not listed in issued skip manifest %q",
+						ErrValidation, spec.CanonicalName, spec.VariantKey, in.ManifestVersion)
+				}
 				ev.effectiveOutcome = EffectiveSkippedByManifest
 				summary.SkippedByManifest++
 
@@ -1051,6 +1227,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			"ci_verdict":              ciVerdict,
 			"manifest_version":        manifestVerPtr,
 			"summary":                 summary,
+			"run_errors":              in.RunErrors,
 			"policy_non_default_keys": resolvedPolicy.NonDefaultKeys,
 			"policy_config_revision":  resolvedPolicy.ConfigRevision,
 		})
@@ -1080,6 +1257,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			ResolvedPolicy: resolvedPolicy,
 			Summary:        summary,
 			Results:        resultItems,
+			RunErrors:      in.RunErrors,
 		}
 		return nil
 	})
@@ -1169,7 +1347,7 @@ func findApplicableQuarantineTx(
 				TestSpecID: wSpec.ID,
 			})
 			if rErr == nil {
-				return &wRec, State(wSpec.CurrentState), nil
+				return &wRec, State(wRec.Status), nil
 			}
 			if !errors.Is(rErr, pgx.ErrNoRows) {
 				return nil, "", rErr

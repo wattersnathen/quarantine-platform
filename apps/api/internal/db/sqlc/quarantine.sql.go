@@ -275,6 +275,32 @@ func (q *Queries) GetActiveQuarantineBySpecID(ctx context.Context, arg GetActive
 	return i, err
 }
 
+const getManifestSnapshotByVersion = `-- name: GetManifestSnapshotByVersion :one
+SELECT id, org_id, repo_id, manifest_version, spec_keys, created_at
+FROM quarantine_manifest_snapshots
+WHERE org_id = $1 AND repo_id = $2 AND manifest_version = $3
+`
+
+type GetManifestSnapshotByVersionParams struct {
+	OrgID           uuid.UUID `json:"org_id"`
+	RepoID          uuid.UUID `json:"repo_id"`
+	ManifestVersion string    `json:"manifest_version"`
+}
+
+func (q *Queries) GetManifestSnapshotByVersion(ctx context.Context, arg GetManifestSnapshotByVersionParams) (QuarantineManifestSnapshot, error) {
+	row := q.db.QueryRow(ctx, getManifestSnapshotByVersion, arg.OrgID, arg.RepoID, arg.ManifestVersion)
+	var i QuarantineManifestSnapshot
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.RepoID,
+		&i.ManifestVersion,
+		&i.SpecKeys,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getQuarantineDetailByID = `-- name: GetQuarantineDetailByID :one
 SELECT
     qr.id,
@@ -400,6 +426,32 @@ func (q *Queries) GetQuarantineRecordByIDForUpdate(ctx context.Context, arg GetQ
 	return i, err
 }
 
+const getQuarantineRecordMetaByID = `-- name: GetQuarantineRecordMetaByID :one
+SELECT qr.id, qr.test_spec_id, ts.repo_id
+FROM quarantine_records qr
+JOIN test_specs ts
+  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+WHERE qr.org_id = $1 AND qr.id = $2
+`
+
+type GetQuarantineRecordMetaByIDParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	ID    uuid.UUID `json:"id"`
+}
+
+type GetQuarantineRecordMetaByIDRow struct {
+	ID         uuid.UUID `json:"id"`
+	TestSpecID uuid.UUID `json:"test_spec_id"`
+	RepoID     uuid.UUID `json:"repo_id"`
+}
+
+func (q *Queries) GetQuarantineRecordMetaByID(ctx context.Context, arg GetQuarantineRecordMetaByIDParams) (GetQuarantineRecordMetaByIDRow, error) {
+	row := q.db.QueryRow(ctx, getQuarantineRecordMetaByID, arg.OrgID, arg.ID)
+	var i GetQuarantineRecordMetaByIDRow
+	err := row.Scan(&i.ID, &i.TestSpecID, &i.RepoID)
+	return i, err
+}
+
 const getTestRunByID = `-- name: GetTestRunByID :one
 SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at
 FROM test_runs
@@ -496,6 +548,29 @@ func (q *Queries) GetTestSpecByKey(ctx context.Context, arg GetTestSpecByKeyPara
 	return i, err
 }
 
+const getTestSpecRepoByID = `-- name: GetTestSpecRepoByID :one
+SELECT id, repo_id
+FROM test_specs
+WHERE org_id = $1 AND id = $2
+`
+
+type GetTestSpecRepoByIDParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	ID    uuid.UUID `json:"id"`
+}
+
+type GetTestSpecRepoByIDRow struct {
+	ID     uuid.UUID `json:"id"`
+	RepoID uuid.UUID `json:"repo_id"`
+}
+
+func (q *Queries) GetTestSpecRepoByID(ctx context.Context, arg GetTestSpecRepoByIDParams) (GetTestSpecRepoByIDRow, error) {
+	row := q.db.QueryRow(ctx, getTestSpecRepoByID, arg.OrgID, arg.ID)
+	var i GetTestSpecRepoByIDRow
+	err := row.Scan(&i.ID, &i.RepoID)
+	return i, err
+}
+
 const hasMatchingFailureSignature = `-- name: HasMatchingFailureSignature :one
 SELECT EXISTS (
     SELECT 1
@@ -580,6 +655,34 @@ func (q *Queries) InsertDomainEvent(ctx context.Context, arg InsertDomainEventPa
 		&i.OccurredAt,
 	)
 	return i, err
+}
+
+const insertManifestSnapshotIfAbsent = `-- name: InsertManifestSnapshotIfAbsent :exec
+INSERT INTO quarantine_manifest_snapshots (
+    org_id,
+    repo_id,
+    manifest_version,
+    spec_keys
+)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, repo_id, manifest_version) DO NOTHING
+`
+
+type InsertManifestSnapshotIfAbsentParams struct {
+	OrgID           uuid.UUID `json:"org_id"`
+	RepoID          uuid.UUID `json:"repo_id"`
+	ManifestVersion string    `json:"manifest_version"`
+	SpecKeys        []byte    `json:"spec_keys"`
+}
+
+func (q *Queries) InsertManifestSnapshotIfAbsent(ctx context.Context, arg InsertManifestSnapshotIfAbsentParams) error {
+	_, err := q.db.Exec(ctx, insertManifestSnapshotIfAbsent,
+		arg.OrgID,
+		arg.RepoID,
+		arg.ManifestVersion,
+		arg.SpecKeys,
+	)
+	return err
 }
 
 const listDomainEventsByAggregate = `-- name: ListDomainEventsByAggregate :many
@@ -925,6 +1028,25 @@ func (q *Queries) ListTestRunResultsByRun(ctx context.Context, arg ListTestRunRe
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockRepositoryForUpdate = `-- name: LockRepositoryForUpdate :one
+SELECT id
+FROM repositories
+WHERE org_id = $1 AND id = $2
+FOR UPDATE
+`
+
+type LockRepositoryForUpdateParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	ID    uuid.UUID `json:"id"`
+}
+
+func (q *Queries) LockRepositoryForUpdate(ctx context.Context, arg LockRepositoryForUpdateParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockRepositoryForUpdate, arg.OrgID, arg.ID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const updateQuarantineRecordTransition = `-- name: UpdateQuarantineRecordTransition :one

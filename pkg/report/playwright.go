@@ -9,6 +9,7 @@ import (
 
 type pwReport struct {
 	Suites []pwSuite `json:"suites"`
+	Errors []pwError `json:"errors"`
 }
 
 type pwSuite struct {
@@ -25,9 +26,10 @@ type pwSpec struct {
 }
 
 type pwTest struct {
-	ProjectName string     `json:"projectName"`
-	Status      string     `json:"status"`
-	Results     []pwResult `json:"results"`
+	ProjectName    string     `json:"projectName"`
+	ExpectedStatus string     `json:"expectedStatus"`
+	Status         string     `json:"status"`
+	Results        []pwResult `json:"results"`
 }
 
 type pwResult struct {
@@ -80,10 +82,26 @@ func ParsePlaywrightJSON(data []byte, suite string) (*TestExecutionReport, error
 		walkPlaywrightSuite(s, "", nil, suiteName, &obs)
 	}
 
+	var runErrors []RunError
+	for _, e := range parsed.Errors {
+		msg := strings.TrimSpace(e.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(e.Value)
+		}
+		stack := strings.TrimSpace(e.Stack)
+		if msg != "" || stack != "" {
+			runErrors = append(runErrors, RunError{
+				Message: msg,
+				Stack:   stack,
+			})
+		}
+	}
+
 	return &TestExecutionReport{
 		Format:       "playwright-json",
 		Suite:        suiteName,
 		Observations: obs,
+		RunErrors:    runErrors,
 	}, nil
 }
 
@@ -163,6 +181,9 @@ func buildPlaywrightObservation(suiteName, filePath string, hierarchy []string, 
 		if locator == "" {
 			locator = extractPlaywrightLocator(cleanStack)
 		}
+	} else if outcome.IsFailure() && strings.EqualFold(strings.TrimSpace(test.ExpectedStatus), "failed") {
+		errType = "ExpectedFailureError"
+		errMsg = "Expected test to fail, but it passed"
 	}
 
 	copiedHierarchy := append([]string(nil), hierarchy...)
@@ -198,23 +219,38 @@ func extractPlaywrightResultError(res *pwResult) *pwError {
 }
 
 func mapPlaywrightOutcome(test pwTest) RawOutcome {
-	switch strings.ToLower(strings.TrimSpace(test.Status)) {
+	aggStatus := strings.ToLower(strings.TrimSpace(test.Status))
+	switch aggStatus {
 	case "flaky":
 		return OutcomeFlaky
 	case "skipped":
 		return OutcomeSkipped
+	case "expected":
+		// Covers both standard passes and test.fail() specs that failed as expected.
+		return OutcomePassed
+	case "unexpected":
+		if len(test.Results) > 0 {
+			switch strings.ToLower(strings.TrimSpace(test.Results[len(test.Results)-1].Status)) {
+			case "timedout":
+				return OutcomeTimedOut
+			case "interrupted":
+				return OutcomeInterrupted
+			}
+		}
+		// Covers ordinary failures AND test.fail() specs that unexpectedly passed.
+		return OutcomeFailed
 	}
 
 	if len(test.Results) == 0 {
-		if strings.EqualFold(test.Status, "expected") {
-			return OutcomePassed
-		}
 		return OutcomeSkipped
 	}
 
 	last := test.Results[len(test.Results)-1]
 	switch strings.ToLower(strings.TrimSpace(last.Status)) {
 	case "passed":
+		if strings.EqualFold(strings.TrimSpace(test.ExpectedStatus), "failed") {
+			return OutcomeFailed
+		}
 		return OutcomePassed
 	case "timedout":
 		return OutcomeTimedOut
@@ -223,6 +259,9 @@ func mapPlaywrightOutcome(test pwTest) RawOutcome {
 	case "skipped":
 		return OutcomeSkipped
 	default:
+		if strings.EqualFold(strings.TrimSpace(test.ExpectedStatus), "failed") {
+			return OutcomePassed
+		}
 		return OutcomeFailed
 	}
 }
