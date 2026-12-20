@@ -49,6 +49,16 @@ func (c Context) IsAgent() bool {
 	return c.ActorType == ActorTypeAgent
 }
 
+// AllowsRepo reports whether the principal is allowed to access repoID.
+// Org-wide credentials (RepoID == nil) can access any repository in the org;
+// repo-scoped credentials are restricted strictly to their bound repository.
+func (c Context) AllowsRepo(repoID uuid.UUID) bool {
+	if c.RepoID == nil {
+		return true
+	}
+	return *c.RepoID == repoID
+}
+
 type contextKey struct{}
 
 // WithContext returns a derived context carrying the validated tenant.Context.

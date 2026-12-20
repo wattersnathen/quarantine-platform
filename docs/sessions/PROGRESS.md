@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 1 — Multi-Tenant Foundation (`1A` Complete — Ready for Session `1B`)
-- **Next Recommended Slice**: `1B — Core Quarantine Domain & Ingestion`
+- **Active Phase**: Phase 1 — Multi-Tenant Foundation (`1B` Complete — Ready for Session `1C`)
+- **Next Recommended Slice**: `1C — Zero-Friction Playwright CI Loop`
 - **Completed ADRs**: None yet (ADR 001 scheduled at `1D` Phase 1 Checkpoint)
 
 ---
@@ -13,7 +13,7 @@
 
 ### Phase 1 — Multi-Tenant Foundation, Go API + Integration Tests & Playwright Tier 0
 - [x] **`1A` — Tenancy & Go Test Harness**: Monorepo bootstrap (`apps/api`, `infra/docker-compose.yml`), Postgres 16 (`pgvector`) + `app_user` non-superuser role, `goose` migrations (`organizations`, `org_memberships`, `api_keys`, `repositories`) with `FORCE ROW LEVEL SECURITY`, `sqlc`, `WithTenantTx`, auth/tenant middleware, and first `testcontainers-go` + `httptest` cross-tenant RLS isolation tests.
-- [ ] **`1B` — Core Quarantine Domain & Ingestion**: Migrations (`test_specs`, `quarantine_records`, `failure_signatures`, `test_runs` with `ci_verdict`/`resolved_policy`/`manifest_version`, `test_run_results`, `domain_events`) with RLS, shared `pkg/report` (Playwright JSON + JUnit parsers) & server-authoritative `pkg/fingerprint` (Stage 1 normalizer) + baseline policy resolver with platform defaults & provenance, centralized Go state machine, `/quarantine-manifest`, `/effective-policy`, `/ingest/runs` (returning authoritative `ci_verdict` + policy override metadata), `/quarantines` handlers + integration tests.
+- [x] **`1B` — Core Quarantine Domain & Ingestion**: Migrations (`test_specs`, `quarantine_records`, `failure_signatures`, `test_runs` with `ci_verdict`/`resolved_policy`/`manifest_version`, `test_run_results`, `domain_events`) with RLS, shared `pkg/report` (Playwright JSON + JUnit parsers) & server-authoritative `pkg/fingerprint` (Stage 1 normalizer) + baseline policy resolver with platform defaults & provenance, centralized Go state machine, `/quarantine-manifest`, `/effective-policy`, `/ingest/runs` (returning authoritative `ci_verdict` + policy override metadata), `/quarantines` handlers + integration tests.
 - [ ] **`1C` — Zero-Friction Playwright CI Loop**: `packages/qctl` Go CLI binary (raw observation upload, obeys authoritative `ci_verdict` from `/ingest/runs` with fail-open fallback, logs active policy overrides, optional pre-run manifest for `skip` mode), `packages/gha-action`, GitHub App Check Run annotations, verified against live sandbox Playwright repo.
 - [ ] **`1D` — Web UI + Phase 1 Checkpoint**: Next.js scaffold (Clerk org switcher, API key setup, Quarantine Queue, Spec Detail), Playwright E2E smoke test, Phase 1 "Train the Human" checkpoint, and `docs/adr/001-multitenant-rls-and-go-stack.md`.
 
@@ -37,15 +37,19 @@
 
 ## Last Session Handoff
 - **Date**: 2026-12-20
-- **Completed (`1A`)**:
-  - Bootstrapped Go monorepo (`github.com/wattersnathen/quarantine-platform`), git repo attached to `git@github.com:wattersnathen/quarantine-platform.git`, `Makefile`, and `infra/docker-compose.yml` (`pgvector/pgvector:pg16` + MinIO + `init-roles.sql`).
-  - Added embedded `goose` migration `apps/api/internal/db/migrations/00001_init_tenancy.sql` (`pgvector`, `app_user` non-superuser `NOLOGIN`/`NOBYPASSRLS` with zero embedded passwords, `organizations`, `org_memberships`, `repositories`, `api_keys` with `ENABLE` + `FORCE ROW LEVEL SECURITY`, `org_id`-first composite indexes, composite `(org_id, repo_id)` FK, `chk_agent_cannot_approve` DB check constraint, and narrow `SECURITY DEFINER` `auth_lookup_api_key`).
-  - Generated compile-time type-safe `sqlc v1.31.1` bindings (`apps/api/internal/db/sqlc/`) and OpenAPI 3.1 contract (`pkg/api/openapi.yaml`).
-  - Implemented `apps/api/internal/tenant` (`Context`, `WithTenantTx` using transaction-local `set_config('app.current_org_id', $1, true)`, `GenerateAPIKey`/`ValidateActorAndScopes`, fail-closed `AuthMiddleware` & `RequireScope`), `apps/api/internal/httpapi` (`chi` router + `/healthz`, `/api/v1/orgs/current`, `/api/v1/api-keys`, `/api/v1/repos`), and `apps/api/cmd/server` (with startup privilege guard refusing superuser/`BYPASSRLS`).
-  - Verified full unit + `testcontainers-go` + `httptest.NewServer` suite under `go test -v -race -count=1 ./...` (100% green in ~2.7s).
+- **Completed (`1B`)**:
+  - Added migration `apps/api/internal/db/migrations/00002_core_quarantine_domain.sql` creating `test_specs`, `quarantine_records`, `failure_signatures`, `test_runs`, `test_run_results`, and `domain_events` — all with `ENABLE + FORCE ROW LEVEL SECURITY`, composite `(org_id, ...)` foreign keys, `org_id`-first indexes (including hot-path partial manifest index and partial unique active-record-per-spec index), and least-privilege grants omitting `DELETE` on historical/audit tables for `app_user`.
+  - Added `sqlc` queries (`apps/api/internal/db/queries/quarantine.sql`), regenerated `apps/api/internal/db/sqlc/` (adding `github.com/pgvector/pgvector-go`), and extended OpenAPI 3.1 contract (`pkg/api/openapi.yaml` v0.2.0).
+  - Implemented shared pure Go packages `pkg/report` (Playwright JSON + JUnit XML parsers) and `pkg/fingerprint` (server-authoritative canonical `test_key` + deterministic Stage 1 normalizer/hasher running in ~21µs/op).
+  - Implemented `apps/api/internal/policy` (`platform_default` → `org_policy` → `repo_config` → `spec_override` with hard-limit clamping and per-field provenance) and `apps/api/internal/quarantine` (centralized state-machine transition authority with Invariant #15/#16 agent boundaries + atomic `WithTenantTx` domain service with Playwright `variant = "*"` wildcard quarantine fallback).
+  - Wired HTTP endpoints in `apps/api/internal/httpapi` (`/api/v1/repos/{id}/quarantine-manifest` with ETag/304, `/api/v1/repos/{id}/effective-policy`, `/api/v1/ingest/runs` supporting both raw observations and raw Playwright JSON/JUnit reports, and `/api/v1/quarantines` CRUD/transitions) plus repo-scoped API key enforcement (`tenant.Context.AllowsRepo`).
+  - Also included the local `docs/architecture.md` and `docs/invariants.md` updates (Invariant #16: *Platform Detects Drift, Tenant Owns Root-Cause Diagnosis*).
+  - Verified full unit + `testcontainers-go` + `httptest.NewServer` suite under `go test -v -race -count=1 ./...` (100% green).
 - **Gotchas / Edge Cases Discovered**:
-  - **Pooled `current_setting` empty-string reset**: After `set_config('app.current_org_id', $1, true)` commits, PostgreSQL resets the custom GUC to `''` (not `NULL`) on that pooled connection; casting `''::uuid` raises an error. Solved via `current_app_org_id()` using `NULLIF(current_setting('app.current_org_id', true), '')::UUID` so both unset and post-tx states fail closed to `NULL`.
-  - **`sqlc` macOS SDK compatibility**: `sqlc@v1.28.0` fails CGO compilation on macOS 15.4+ SDK (`strchrnul` conflict in `pg_query_go/v5`). Pinned `sqlc@v1.31.1` (`pg_query_go/v6`) in `Makefile`, and typed `auth_lookup_api_key` as `RETURNS SETOF api_keys` so `sqlc` resolves column types statically.
-  - **PostgreSQL aborted tx on RLS violation**: Any statement rejected by RLS (`SQLSTATE 42501`) aborts the active `pgx.Tx`; negative write tests must run in their own `WithTenantTx` (or savepoint) rather than sharing a read transaction.
-  - **Passwordless `app_user` provisioning**: Migration `00001_init_tenancy.sql` creates `app_user` as `NOLOGIN` (fails closed if not pre-provisioned in prod). Staging/prod must provision `app_user` with a managed secret password prior to deploy (local Docker uses `infra/postgres/init-roles.sql`; integration tests assign an ephemeral random password per testcontainer run).
-- **Next Session Prompt Suggestion**: *"Start Slice 1B from docs/sessions/PROGRESS.md."*
+  - **`ON CONFLICT DO UPDATE` privilege requirement on `failure_signatures`**: Even when omitting `DELETE` from `app_user` to reinforce Invariant #10, PostgreSQL requires `UPDATE` privilege on a table to execute `INSERT ... ON CONFLICT DO UPDATE` (used to promote `is_primary` idempotently). Granted `SELECT, INSERT, UPDATE` on `failure_signatures` while keeping `DELETE` revoked across all history/audit tables.
+  - **`-race` regex overhead vs. CI latency assertions**: Stage 1 fingerprinting averages ~21µs/op in production (`BenchmarkComputeStage1`), but `-race` instrumentation plus parallel package execution adds ~5–8x overhead (~600µs). Added fast substring pre-checks before regex passes in `pkg/fingerprint/stage1.go` and gave the unit test a 5ms `-race` headroom guard alongside the real Go benchmark so CI never flakes on timing.
+  - **Playwright root suite title duplication**: Playwright's JSON reporter sets the top-level suite's `title` equal to `file`; `walkPlaywrightSuite` skips appending that title into `describe_hierarchy` so `canonical_name` stays clean (`Checkout > completes payment`).
+- **Next Session Prompt Suggestion**: *"Start Slice 1C from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`1A`) Summary
+- Bootstrapped Go monorepo, Postgres 16 (`pgvector`) + passwordless `app_user` role, `00001_init_tenancy.sql`, `sqlc v1.31.1`, `WithTenantTx` + `current_app_org_id()` empty-GUC guard, auth middleware, and initial RLS integration tests.

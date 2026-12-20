@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.1.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 1A — Tenancy Foundation).
+  version: 0.2.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 1B — Core Quarantine Domain & Ingestion).
 servers:
   - url: http://localhost:8080
 security:
@@ -167,6 +167,221 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/repos/{id}/quarantine-manifest:
+    get:
+      summary: Fetch server-issued active quarantine manifest for a repository
+      description: >
+        Returns active quarantined specs (with enforcement_mode soft_fail or skip) and a
+        deterministic manifest_version (also sent as ETag). Clients never decide quarantine
+        locally; for skip mode they echo manifest_version back to /api/v1/ingest/runs.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [soft_fail, skip]
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Active quarantine manifest
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuarantineManifest"
+        "304":
+          description: Manifest unchanged (ETag matched)
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/repos/{id}/effective-policy:
+    get:
+      summary: Inspect resolved effective policy and per-field provenance for a repository
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Resolved policy snapshot with provenance, non-default keys, and any clamped limits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolvedPolicySnapshot"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/ingest/runs:
+    post:
+      summary: Ingest test run observations and receive server-authoritative CI verdict
+      description: >
+        Accepts raw normalized observations OR a raw playwright-json / junit report.
+        The platform authoritatively computes test_key and Stage 1 structural_hash server-side,
+        resolves policy with provenance, evaluates each spec, and returns ci_verdict (pass|fail).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestRunRequest"
+      responses:
+        "201":
+          description: Run ingested and evaluated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestRunResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines:
+    get:
+      summary: List quarantine records in the authenticated organization
+      parameters:
+        - name: repo_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/SpecState"
+        - name: active_only
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: List of quarantine records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/QuarantineDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Quarantine or propose quarantining a test spec via the centralized state machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateQuarantineRequest"
+      responses:
+        "201":
+          description: Quarantine record created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuarantineDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/quarantines/{id}:
+    get:
+      summary: Fetch a quarantine record with signatures and audit events
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Quarantine record detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuarantineDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      summary: Transition or update a quarantine record through the centralized state machine
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateQuarantineRequest"
+      responses:
+        "200":
+          description: Updated quarantine record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuarantineDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -195,6 +410,12 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     NotFound:
       description: Resource not found in the authenticated tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: State machine transition conflict, duplicate resource, or policy budget exceeded
       content:
         application/json:
           schema:
@@ -325,3 +546,479 @@ components:
         policy_config:
           type: object
           additionalProperties: true
+
+    SpecState:
+      type: string
+      enum:
+        - HEALTHY
+        - PROPOSED_QUARANTINE
+        - QUARANTINED
+        - DRIFT_DETECTED
+        - DIAGNOSING
+        - REGRESSION_ESCALATED
+        - CANDIDATE_RECOVERY
+        - PROPOSED_UNQUARANTINE
+        - RETIRED
+
+    EnforcementMode:
+      type: string
+      enum: [soft_fail, skip]
+
+    TestIdentityInput:
+      type: object
+      required: [suite, file_path, test_title]
+      properties:
+        suite:
+          type: string
+        file_path:
+          type: string
+        describe_hierarchy:
+          type: array
+          items:
+            type: string
+        test_title:
+          type: string
+        variant:
+          type: string
+
+    FailureInput:
+      type: object
+      properties:
+        error_type:
+          type: string
+        error_message:
+          type: string
+        stack_trace:
+          type: string
+        failed_locator:
+          type: string
+
+    EffectivePolicy:
+      type: object
+      required:
+        - default_enforcement_mode
+        - sla_days
+        - burn_in_runs
+        - auto_unquarantine_after_burnin
+        - drift_blocks_ci
+        - max_quarantined_specs
+        - agents_cannot_self_approve
+        - jira_done_requires_burnin
+      properties:
+        default_enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        sla_days:
+          type: integer
+        burn_in_runs:
+          type: integer
+        auto_unquarantine_after_burnin:
+          type: boolean
+        drift_blocks_ci:
+          type: boolean
+        max_quarantined_specs:
+          type: integer
+        agents_cannot_self_approve:
+          type: boolean
+        jira_done_requires_burnin:
+          type: boolean
+
+    FieldProvenance:
+      type: object
+      required: [source]
+      properties:
+        source:
+          type: string
+          enum: [platform_default, org_policy, repo_config, spec_override]
+        ref:
+          type: string
+        default_value: {}
+        clamped_by:
+          type: string
+
+    ClampedField:
+      type: object
+      required: [key, requested, applied, limit_source, reason]
+      properties:
+        key:
+          type: string
+        requested: {}
+        applied: {}
+        limit_source:
+          type: string
+        reason:
+          type: string
+
+    ResolvedPolicySnapshot:
+      type: object
+      required: [effective, provenance, non_default_keys, clamped]
+      properties:
+        effective:
+          $ref: "#/components/schemas/EffectivePolicy"
+        provenance:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/FieldProvenance"
+        non_default_keys:
+          type: array
+          items:
+            type: string
+        clamped:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClampedField"
+        config_revision:
+          type: string
+
+    QuarantineManifestItem:
+      type: object
+      required: [quarantine_record_id, test_spec_id, test_key, suite, file_path, canonical_name, variant_key, current_state, enforcement_mode]
+      properties:
+        quarantine_record_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        test_key:
+          type: string
+        suite:
+          type: string
+        file_path:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        current_state:
+          $ref: "#/components/schemas/SpecState"
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+
+    QuarantineManifest:
+      type: object
+      required: [repo_id, manifest_version, generated_at, items]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        manifest_version:
+          type: string
+        generated_at:
+          type: string
+          format: date-time
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuarantineManifestItem"
+
+    TestObservationInput:
+      type: object
+      required: [suite, file_path, test_title, raw_outcome]
+      properties:
+        suite:
+          type: string
+        file_path:
+          type: string
+        describe_hierarchy:
+          type: array
+          items:
+            type: string
+        test_title:
+          type: string
+        variant:
+          type: string
+        raw_outcome:
+          type: string
+          enum: [passed, failed, skipped, skipped_by_manifest, timed_out, interrupted, flaky]
+        duration_ms:
+          type: integer
+        retry_count:
+          type: integer
+        error_type:
+          type: string
+        error_message:
+          type: string
+        stack_trace:
+          type: string
+        failed_locator:
+          type: string
+        artifacts:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              content_type:
+                type: string
+              path:
+                type: string
+        diagnostic_context:
+          type: object
+          additionalProperties: true
+
+    IngestRunRequest:
+      type: object
+      required: [repo_id]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        run_type:
+          type: string
+          enum: [ci, quarantine_rerun, burn_in, diagnose]
+          default: ci
+        github_run_id:
+          type: string
+        branch:
+          type: string
+        commit_sha:
+          type: string
+        pr_number:
+          type: integer
+        manifest_version:
+          type: string
+        suite:
+          type: string
+          description: Suite name when supplying raw_report
+        report_format:
+          type: string
+          enum: [playwright-json, junit]
+        raw_report:
+          type: string
+          description: Raw Playwright JSON or JUnit XML payload parsed server-side via pkg/report
+        observations:
+          type: array
+          items:
+            $ref: "#/components/schemas/TestObservationInput"
+
+    IngestResultItem:
+      type: object
+      required: [test_spec_id, test_key, canonical_name, variant_key, raw_outcome, effective_outcome, spec_state]
+      properties:
+        test_spec_id:
+          type: string
+          format: uuid
+        test_key:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        raw_outcome:
+          type: string
+        effective_outcome:
+          type: string
+          enum: [PASSED, SKIPPED, SKIPPED_BY_MANIFEST, QUARANTINED_KNOWN, QUARANTINED_DRIFT, UNQUARANTINED_FAILURE, REGRESSION_ESCALATED_FAILURE]
+        structural_hash:
+          type: [string, "null"]
+        spec_state:
+          $ref: "#/components/schemas/SpecState"
+
+    IngestRunResponse:
+      type: object
+      required: [run_id, repo_id, ci_verdict, policy_overrides_active, resolved_policy, summary, results]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        ci_verdict:
+          type: string
+          enum: [pass, fail]
+        manifest_version:
+          type: [string, "null"]
+        policy_overrides_active:
+          type: object
+          required: [non_default_keys]
+          properties:
+            non_default_keys:
+              type: array
+              items:
+                type: string
+            config_revision:
+              type: string
+        resolved_policy:
+          $ref: "#/components/schemas/ResolvedPolicySnapshot"
+        summary:
+          type: object
+          required: [total, passed, skipped, skipped_by_manifest, quarantined_known, quarantined_drift, unquarantined_failures, regression_escalated_failures]
+          properties:
+            total:
+              type: integer
+            passed:
+              type: integer
+            skipped:
+              type: integer
+            skipped_by_manifest:
+              type: integer
+            quarantined_known:
+              type: integer
+            quarantined_drift:
+              type: integer
+            unquarantined_failures:
+              type: integer
+            regression_escalated_failures:
+              type: integer
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/IngestResultItem"
+
+    FailureSignature:
+      type: object
+      required: [id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        structural_hash:
+          type: string
+        error_type:
+          type: string
+        normalized_message:
+          type: string
+        stack_anchor:
+          type: array
+          items:
+            type: string
+        failed_locator:
+          type: string
+        is_primary:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    DomainEvent:
+      type: object
+      required: [seq, event_id, event_type, aggregate_id, actor_id, actor_type, payload, occurred_at]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        event_id:
+          type: string
+          format: uuid
+        event_type:
+          type: string
+        aggregate_id:
+          type: string
+          format: uuid
+        actor_id:
+          type: string
+        actor_type:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        occurred_at:
+          type: string
+          format: date-time
+
+    QuarantineDetail:
+      type: object
+      required: [id, org_id, repo_id, test_spec_id, test_key, suite, file_path, canonical_name, variant_key, status, spec_current_state, enforcement_mode, reason_summary, owner_handle, created_by_actor, masked_ci_hits, signatures, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        test_key:
+          type: string
+        suite:
+          type: string
+        file_path:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        status:
+          $ref: "#/components/schemas/SpecState"
+        spec_current_state:
+          $ref: "#/components/schemas/SpecState"
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        reason_summary:
+          type: string
+        owner_handle:
+          type: string
+        created_by_actor:
+          type: string
+        approved_by_user:
+          type: [string, "null"]
+        masked_ci_hits:
+          type: integer
+        sla_due_at:
+          type: [string, "null"]
+          format: date-time
+        quarantined_at:
+          type: [string, "null"]
+          format: date-time
+        resolved_at:
+          type: [string, "null"]
+          format: date-time
+        signatures:
+          type: array
+          items:
+            $ref: "#/components/schemas/FailureSignature"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/DomainEvent"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateQuarantineRequest:
+      type: object
+      required: [reason_summary]
+      properties:
+        action:
+          type: string
+          enum: [quarantine, propose]
+          default: quarantine
+        test_spec_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        identity:
+          $ref: "#/components/schemas/TestIdentityInput"
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        reason_summary:
+          type: string
+        owner_handle:
+          type: string
+        failure:
+          $ref: "#/components/schemas/FailureInput"
+
+    UpdateQuarantineRequest:
+      type: object
+      properties:
+        target_state:
+          $ref: "#/components/schemas/SpecState"
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        reason_summary:
+          type: string
+        owner_handle:
+          type: string
+        append_failure:
+          $ref: "#/components/schemas/FailureInput"

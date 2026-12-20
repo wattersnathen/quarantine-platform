@@ -1,0 +1,195 @@
+package quarantine
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+)
+
+// State represents the canonical lifecycle state of a test spec and its active quarantine record.
+type State string
+
+const (
+	StateHealthy              State = "HEALTHY"
+	StateProposedQuarantine   State = "PROPOSED_QUARANTINE"
+	StateQuarantined          State = "QUARANTINED"
+	StateDriftDetected        State = "DRIFT_DETECTED"
+	StateDiagnosing           State = "DIAGNOSING"
+	StateRegressionEscalated  State = "REGRESSION_ESCALATED"
+	StateCandidateRecovery    State = "CANDIDATE_RECOVERY"
+	StateProposedUnquarantine State = "PROPOSED_UNQUARANTINE"
+	StateRetired              State = "RETIRED"
+)
+
+const (
+	ScopeQuarantineRead    = "quarantine:read"
+	ScopeQuarantinePropose = "quarantine:propose"
+	ScopeQuarantineApprove = tenant.ScopeQuarantineApprove
+	ScopeRunsIngest        = "runs:ingest"
+)
+
+var (
+	ErrInvalidState           = errors.New("invalid quarantine state")
+	ErrInvalidTransition      = errors.New("invalid quarantine state transition")
+	ErrAgentApprovalForbidden = errors.New("agent principals cannot approve quarantines or directly unquarantine specs")
+	ErrMissingApprovalScope   = errors.New("principal lacks quarantine:approve scope")
+	ErrInvalidEnforcementMode = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
+	ErrBudgetExceeded         = errors.New("repository active quarantine budget exceeded")
+	ErrRepoScopeMismatch      = errors.New("API key is scoped to a different repository")
+	ErrActiveQuarantineExists = errors.New("spec already has an active quarantine record")
+	ErrRecordAlreadyResolved  = errors.New("quarantine record is already resolved")
+	ErrNotFound               = errors.New("resource not found")
+)
+
+// allowedTransitions is the single source of truth for the quarantine lifecycle state machine
+// (Invariant #8 — matches docs/architecture.md stateDiagram-v2).
+var allowedTransitions = map[State]map[State]bool{
+	StateHealthy: {
+		StateProposedQuarantine: true,
+		StateQuarantined:        true,
+	},
+	StateProposedQuarantine: {
+		StateQuarantined: true,
+		StateHealthy:     true,
+	},
+	StateQuarantined: {
+		StateDriftDetected:     true,
+		StateCandidateRecovery: true,
+		StateRetired:           true,
+	},
+	StateDriftDetected: {
+		StateDiagnosing: true,
+	},
+	StateDiagnosing: {
+		StateQuarantined:         true,
+		StateRegressionEscalated: true,
+		StateCandidateRecovery:   true,
+	},
+	StateRegressionEscalated: {
+		StateHealthy:     true,
+		StateQuarantined: true,
+	},
+	StateCandidateRecovery: {
+		StateProposedUnquarantine: true,
+		StateQuarantined:          true,
+		StateDriftDetected:        true,
+	},
+	StateProposedUnquarantine: {
+		StateHealthy:     true,
+		StateQuarantined: true,
+	},
+	StateRetired: {
+		StateHealthy: true,
+	},
+}
+
+// ValidState reports whether s is a valid lifecycle state.
+func ValidState(s State) bool {
+	_, ok := allowedTransitions[s]
+	return ok
+}
+
+// IsActiveQuarantineState reports whether a spec in state s is actively masked
+// by quarantine (excluding REGRESSION_ESCALATED which intentionally re-blocks CI).
+func IsActiveQuarantineState(s State) bool {
+	switch s {
+	case StateQuarantined,
+		StateDriftDetected,
+		StateDiagnosing,
+		StateCandidateRecovery,
+		StateProposedUnquarantine:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminalRecordState reports whether transitioning to s resolves/closes a quarantine record.
+func IsTerminalRecordState(s State) bool {
+	return s == StateHealthy || s == StateRetired
+}
+
+// CanTransition reports whether moving from -> to is permitted by the state machine graph.
+func CanTransition(from, to State) bool {
+	next, ok := allowedTransitions[from]
+	if !ok {
+		return false
+	}
+	return next[to]
+}
+
+// ValidateTransition enforces both state-machine graph validity (Invariant #8)
+// and human-in-the-loop governance boundaries (Invariant #15).
+func ValidateTransition(from, to State, tc tenant.Context) error {
+	if !ValidState(from) || !ValidState(to) {
+		return fmt.Errorf("%w: %q -> %q", ErrInvalidState, from, to)
+	}
+	if !CanTransition(from, to) {
+		return fmt.Errorf("%w: %s -> %s is not permitted", ErrInvalidTransition, from, to)
+	}
+
+	// Transitions that activate quarantine, approve unquarantine, reject proposals,
+	// or escalate/resolve regressions require human approval authority (never agent).
+	if requiresHumanApproval(from, to) {
+		if tc.IsAgent() {
+			return fmt.Errorf("%w: transition %s -> %s requires human approval", ErrAgentApprovalForbidden, from, to)
+		}
+		if !tc.HasScope(ScopeQuarantineApprove) {
+			return fmt.Errorf("%w: transition %s -> %s", ErrMissingApprovalScope, from, to)
+		}
+	}
+
+	return nil
+}
+
+func requiresHumanApproval(from, to State) bool {
+	switch {
+	case to == StateQuarantined:
+		// Entering QUARANTINED (direct 1-click, approving proposal, re-quarantining, or diagnosis dismiss)
+		// always requires human approval authority.
+		return true
+	case from == StateProposedQuarantine && to == StateHealthy:
+		// Rejecting a quarantine proposal requires approval authority.
+		return true
+	case from == StateProposedUnquarantine && to == StateHealthy:
+		// Approving unquarantine requires human approval (auto-unquarantine is system-driven, not agent).
+		return true
+	case from == StateRegressionEscalated && to == StateHealthy:
+		return true
+	case from == StateDiagnosing && to == StateRegressionEscalated:
+		// Invariant #16: platform/agents never unilaterally declare product regressions.
+		return true
+	case to == StateRetired:
+		return true
+	default:
+		return false
+	}
+}
+
+func eventTypeForTransition(from, to State) string {
+	switch {
+	case to == StateProposedQuarantine:
+		return "quarantine.proposed"
+	case to == StateQuarantined && (from == StateHealthy || from == StateProposedQuarantine || from == StateRegressionEscalated):
+		return "quarantine.activated"
+	case to == StateDriftDetected:
+		return "quarantine.drift.detected"
+	case to == StateDiagnosing:
+		return "quarantine.diagnosis.started"
+	case from == StateDiagnosing && (to == StateQuarantined || to == StateRegressionEscalated || to == StateCandidateRecovery):
+		return "quarantine.diagnosis.completed"
+	case to == StateCandidateRecovery:
+		return "quarantine.recovery.detected"
+	case to == StateProposedUnquarantine:
+		return "quarantine.burnin.passed"
+	case to == StateHealthy && from == StateProposedQuarantine:
+		return "quarantine.proposal.rejected"
+	case to == StateHealthy:
+		return "quarantine.unquarantined"
+	case to == StateRetired:
+		return "quarantine.spec.retired"
+	default:
+		return "quarantine.state.changed"
+	}
+}

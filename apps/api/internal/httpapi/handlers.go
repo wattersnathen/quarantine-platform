@@ -15,11 +15,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
 type handler struct {
 	pool *pgxpool.Pool
+	qSvc *quarantine.Service
 }
 
 type organizationDTO struct {

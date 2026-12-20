@@ -1,0 +1,342 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
+	"github.com/wattersnathen/quarantine-platform/pkg/report"
+)
+
+const maxIngestBodyBytes = 10 << 20 // 10 MiB
+
+type testIdentityPayload struct {
+	Suite             string   `json:"suite"`
+	FilePath          string   `json:"file_path"`
+	DescribeHierarchy []string `json:"describe_hierarchy"`
+	TestTitle         string   `json:"test_title"`
+	Variant           string   `json:"variant"`
+}
+
+type failurePayload struct {
+	ErrorType     string `json:"error_type"`
+	ErrorMessage  string `json:"error_message"`
+	StackTrace    string `json:"stack_trace"`
+	FailedLocator string `json:"failed_locator"`
+}
+
+func (h *handler) handleGetEffectivePolicy(w http.ResponseWriter, r *http.Request) {
+	repoID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid repository id")
+		return
+	}
+
+	snap, err := h.qSvc.GetEffectivePolicy(r.Context(), repoID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (h *handler) handleGetQuarantineManifest(w http.ResponseWriter, r *http.Request) {
+	repoID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid repository id")
+		return
+	}
+
+	modeFilter := strings.TrimSpace(r.URL.Query().Get("mode"))
+	manifest, err := h.qSvc.GetQuarantineManifest(r.Context(), repoID, modeFilter)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	etag := `"` + manifest.ManifestVersion + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=0, must-revalidate")
+
+	if etagMatches(r.Header.Get("If-None-Match"), manifest.ManifestVersion) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, manifest)
+}
+
+func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBodyBytes)
+
+	var req struct {
+		RepoID          uuid.UUID                `json:"repo_id"`
+		RunType         string                   `json:"run_type"`
+		GithubRunID     string                   `json:"github_run_id"`
+		Branch          string                   `json:"branch"`
+		CommitSHA       string                   `json:"commit_sha"`
+		PRNumber        *int32                   `json:"pr_number"`
+		ManifestVersion string                   `json:"manifest_version"`
+		Suite           string                   `json:"suite"`
+		ReportFormat    string                   `json:"report_format"`
+		RawReport       string                   `json:"raw_report"`
+		Observations    []report.TestObservation `json:"observations"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	if req.RepoID == uuid.Nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "repo_id is required")
+		return
+	}
+
+	hasRaw := strings.TrimSpace(req.RawReport) != "" || strings.TrimSpace(req.ReportFormat) != ""
+	hasObs := len(req.Observations) > 0
+	if hasRaw && hasObs {
+		writeError(w, http.StatusBadRequest, "bad_request", "supply either observations or (report_format + raw_report), not both")
+		return
+	}
+	if !hasRaw && !hasObs {
+		writeError(w, http.StatusBadRequest, "bad_request", "observations or raw_report is required")
+		return
+	}
+
+	observations := req.Observations
+	if hasRaw {
+		parsed, err := report.Parse(strings.TrimSpace(req.ReportFormat), []byte(req.RawReport), req.Suite)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		observations = parsed.Observations
+	}
+
+	resp, err := h.qSvc.IngestRun(r.Context(), quarantine.IngestRunInput{
+		RepoID:          req.RepoID,
+		RunType:         req.RunType,
+		GithubRunID:     req.GithubRunID,
+		Branch:          req.Branch,
+		CommitSHA:       req.CommitSHA,
+		PRNumber:        req.PRNumber,
+		ManifestVersion: req.ManifestVersion,
+		Observations:    observations,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (h *handler) handleListQuarantines(w http.ResponseWriter, r *http.Request) {
+	var filter quarantine.ListQuarantinesFilter
+
+	if repoStr := strings.TrimSpace(r.URL.Query().Get("repo_id")); repoStr != "" {
+		parsed, err := uuid.Parse(repoStr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid repo_id query parameter")
+			return
+		}
+		filter.RepoID = &parsed
+	}
+	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
+		filter.Status = &st
+	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("active_only")), "true") {
+		filter.ActiveOnly = true
+	}
+
+	items, err := h.qSvc.ListQuarantines(r.Context(), filter)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *handler) handleCreateQuarantine(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action          string               `json:"action"`
+		TestSpecID      *uuid.UUID           `json:"test_spec_id"`
+		RepoID          *uuid.UUID           `json:"repo_id"`
+		Identity        *testIdentityPayload `json:"identity"`
+		EnforcementMode string               `json:"enforcement_mode"`
+		ReasonSummary   string               `json:"reason_summary"`
+		OwnerHandle     string               `json:"owner_handle"`
+		Failure         *failurePayload      `json:"failure"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+
+	var idInput *fingerprint.TestIdentity
+	if req.Identity != nil {
+		if strings.TrimSpace(req.Identity.FilePath) == "" || strings.TrimSpace(req.Identity.TestTitle) == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "identity.file_path and identity.test_title are required")
+			return
+		}
+		idInput = &fingerprint.TestIdentity{
+			Suite:             req.Identity.Suite,
+			FilePath:          req.Identity.FilePath,
+			DescribeHierarchy: req.Identity.DescribeHierarchy,
+			TestTitle:         req.Identity.TestTitle,
+			Variant:           req.Identity.Variant,
+		}
+	}
+
+	var failInput *fingerprint.FailureInput
+	if req.Failure != nil {
+		failInput = &fingerprint.FailureInput{
+			ErrorType:     req.Failure.ErrorType,
+			ErrorMessage:  req.Failure.ErrorMessage,
+			StackTrace:    req.Failure.StackTrace,
+			FailedLocator: req.Failure.FailedLocator,
+		}
+	}
+
+	detail, err := h.qSvc.CreateOrProposeQuarantine(r.Context(), quarantine.CreateQuarantineInput{
+		Action:          req.Action,
+		TestSpecID:      req.TestSpecID,
+		RepoID:          req.RepoID,
+		Identity:        idInput,
+		EnforcementMode: req.EnforcementMode,
+		ReasonSummary:   req.ReasonSummary,
+		OwnerHandle:     req.OwnerHandle,
+		Failure:         failInput,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, detail)
+}
+
+func (h *handler) handleGetQuarantine(w http.ResponseWriter, r *http.Request) {
+	recordID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid quarantine id")
+		return
+	}
+
+	detail, err := h.qSvc.GetQuarantineDetail(r.Context(), recordID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request) {
+	recordID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid quarantine id")
+		return
+	}
+
+	var req struct {
+		TargetState     *string         `json:"target_state"`
+		EnforcementMode *string         `json:"enforcement_mode"`
+		ReasonSummary   *string         `json:"reason_summary"`
+		OwnerHandle     *string         `json:"owner_handle"`
+		AppendFailure   *failurePayload `json:"append_failure"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+
+	var targetState *quarantine.State
+	if req.TargetState != nil && strings.TrimSpace(*req.TargetState) != "" {
+		st := quarantine.State(strings.TrimSpace(*req.TargetState))
+		targetState = &st
+	}
+
+	var appendFail *fingerprint.FailureInput
+	if req.AppendFailure != nil {
+		appendFail = &fingerprint.FailureInput{
+			ErrorType:     req.AppendFailure.ErrorType,
+			ErrorMessage:  req.AppendFailure.ErrorMessage,
+			StackTrace:    req.AppendFailure.StackTrace,
+			FailedLocator: req.AppendFailure.FailedLocator,
+		}
+	}
+
+	detail, err := h.qSvc.TransitionQuarantine(r.Context(), quarantine.TransitionQuarantineInput{
+		RecordID:        recordID,
+		TargetState:     targetState,
+		EnforcementMode: req.EnforcementMode,
+		ReasonSummary:   req.ReasonSummary,
+		OwnerHandle:     req.OwnerHandle,
+		AppendFailure:   appendFail,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, tenant.ErrMissingTenantContext):
+		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+	case errors.Is(err, quarantine.ErrAgentApprovalForbidden):
+		writeError(w, http.StatusForbidden, "agent_approval_forbidden", err.Error())
+	case errors.Is(err, quarantine.ErrMissingApprovalScope):
+		writeError(w, http.StatusForbidden, "missing_approval_scope", err.Error())
+	case errors.Is(err, quarantine.ErrRepoScopeMismatch):
+		writeError(w, http.StatusForbidden, "repo_scope_mismatch", err.Error())
+	case errors.Is(err, quarantine.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, quarantine.ErrInvalidTransition):
+		writeError(w, http.StatusConflict, "invalid_state_transition", err.Error())
+	case errors.Is(err, quarantine.ErrActiveQuarantineExists):
+		writeError(w, http.StatusConflict, "active_quarantine_exists", err.Error())
+	case errors.Is(err, quarantine.ErrRecordAlreadyResolved):
+		writeError(w, http.StatusConflict, "record_already_resolved", err.Error())
+	case errors.Is(err, quarantine.ErrBudgetExceeded):
+		writeError(w, http.StatusConflict, "budget_exceeded", err.Error())
+	case errors.Is(err, quarantine.ErrInvalidState), errors.Is(err, quarantine.ErrInvalidEnforcementMode):
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	default:
+		// Validation errors from domain service (e.g. missing required fields or invalid run_type/raw_outcome).
+		msg := err.Error()
+		if strings.Contains(msg, "required") || strings.Contains(msg, "invalid ") || strings.Contains(msg, "must be") {
+			writeError(w, http.StatusBadRequest, "bad_request", msg)
+			return
+		}
+		slog.Error("unhandled domain error", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "request processing failed")
+	}
+}
+
+func etagMatches(ifNoneMatch, manifestVersion string) bool {
+	if strings.TrimSpace(ifNoneMatch) == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(ifNoneMatch, ",") {
+		c := strings.TrimSpace(candidate)
+		c = strings.TrimPrefix(c, "W/")
+		c = strings.Trim(c, `"`)
+		if c == "*" || c == manifestVersion {
+			return true
+		}
+	}
+	return false
+}
