@@ -17,6 +17,9 @@ At the start of every session, BEFORE writing code or proposing edits:
    - Do NOT combine multiple slices or phases in a single session (for example, do not mix DB schema/RLS setup, GitHub Actions CLI work, and Next.js UI in one session).
    - If the user asks for work that crosses into another slice mid-session, **politely pause and remind them of the single-slice rule**, offering to either record it in `docs/sessions/PROGRESS.md` for the next session or explicitly agree to re-scope the current slice.
    - Keep context clean: recommend starting a fresh session once the active slice is verified and handed off.
+4. **Git Flow Branch-Per-Slice Isolation (No Direct Commits to `main`)**:
+   - **NEVER** commit implementation work directly to `main`.
+   - Once the active slice is confirmed, ensure `main` is up to date and create a dedicated Git Flow branch before writing any code using standard prefixes (`feature/`, `bugfix/`, `hotfix/`, `chore/`, `docs/`, `release/`), e.g., `feature/1b-core-quarantine-domain`, `feature/1c-qctl-ci-loop`.
 
 ---
 
@@ -44,10 +47,10 @@ If you encounter a blocker that tempts you to violate any invariant, **STOP imme
 
 ## 3. Mandatory Session End Protocol ("Train the Human" Gate)
 
-Before declaring a slice complete, you MUST complete all three steps—do not skip them even if tests are green:
+Before declaring a slice complete, you MUST complete all four steps—do not skip them even if tests are green:
 
 1. **Automated Verification**:
-   - Run `go test -race ./...` (including `testcontainers-go` integration tests) and any touched frontend/plugin tests. Report exact results.
+   - Run `go test -race ./...` (including `testcontainers-go` integration tests), `gofmt -l .`, `go vet ./...`, and any touched frontend/plugin tests. Report exact results.
 2. **"Train the Human" Debrief**:
    - Walk through the key architectural fundamentals introduced or modified in this slice (matching the phase checkpoint in `docs/architecture.md`).
    - Run an explicit **Red-Flag Self-Audit** confirming none of the phase's red flags or `docs/invariants.md` rules were violated, pointing to exact file/line references.
@@ -55,3 +58,7 @@ Before declaring a slice complete, you MUST complete all three steps—do not sk
 3. **Handoff & Memory Persistence**:
    - Update `docs/sessions/PROGRESS.md`: mark the slice status, summarize what was built, list any gotchas/edge cases discovered, and name the exact next slice.
    - If the slice completes a Phase (e.g., `1D`, `2D`, `3C`, `4C`), draft the phase's ADR in `docs/adr/` and update `docs/invariants.md` with any newly learned rules before starting the next phase.
+4. **GitHub Pull Request & Formal Code Review Gate**:
+   - Verify no `.env` files, secrets, or unformatted code are staged, then commit and push the Git Flow branch (`feature/...`, `bugfix/...`, `chore/...`, etc.) to `origin`.
+   - Open a **GitHub Pull Request** into `main` using a proper Conventional Commit PR title (e.g., `feat(quarantine): implement core domain and ingestion (Slice 1B)`, `chore(workflow): ...`, `fix(rls): ...`) summarizing the slice, `go test -race ./...` verification results, and the `docs/invariants.md` Red-Flag Self-Audit.
+   - **NEVER** merge the PR automatically or push directly to `main`—every slice requires a formal code review and approval in GitHub before merging and starting the next slice.
