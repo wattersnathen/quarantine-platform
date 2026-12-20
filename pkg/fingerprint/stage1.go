@@ -224,7 +224,7 @@ func normalizeFramePath(raw string) string {
 }
 
 func isFrameworkFrame(frame string) bool {
-	lower := strings.ToLower(frame)
+	lower := strings.ReplaceAll(strings.ToLower(frame), "\\", "/")
 	frameworkMarkers := []string{
 		"node_modules/",
 		"node:internal/",

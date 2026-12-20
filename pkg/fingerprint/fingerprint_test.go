@@ -68,6 +68,7 @@ func TestComputeStage1_PreservesSemanticSelectorsAndClassifiesRawFrameworkFrames
 		ErrorMessage: "TimeoutError: waiting for locator('[data-testid=\"user-name\"]')",
 		StackTrace: `TimeoutError: timeout
     at helper (/repo/node_modules/example-lib/src/worker.js:12:3)
+    at winHelper (C:\repo\node_modules\example-lib\src\win.js:9:1)
     at submit (/repo/tests/profile.spec.ts:44:8)`,
 	})
 	f2 := ComputeStage1(FailureInput{
