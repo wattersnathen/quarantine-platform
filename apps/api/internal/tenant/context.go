@@ -1,0 +1,67 @@
+package tenant
+
+import (
+	"context"
+	"errors"
+
+	"github.com/google/uuid"
+)
+
+const (
+	ActorTypeUser  = "user"
+	ActorTypeCI    = "ci"
+	ActorTypeAgent = "agent"
+
+	ScopeQuarantineApprove = "quarantine:approve"
+)
+
+var (
+	// ErrMissingTenantContext is returned when a DB or domain operation is invoked
+	// without a validated tenant.Context attached to context.Context.
+	ErrMissingTenantContext = errors.New("missing validated tenant context")
+
+	// ErrAgentCannotApprove enforces Invariant #13: agent principals can never hold quarantine:approve.
+	ErrAgentCannotApprove = errors.New("agent principals cannot hold quarantine:approve scope")
+)
+
+// Context holds the immutable, verified tenant and actor identity attached by auth middleware.
+type Context struct {
+	OrgID     uuid.UUID
+	RepoID    *uuid.UUID
+	ActorID   string
+	ActorType string
+	Role      string
+	Scopes    []string
+}
+
+// HasScope reports whether the principal holds the requested scope.
+func (c Context) HasScope(scope string) bool {
+	for _, s := range c.Scopes {
+		if s == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAgent reports whether the principal is an automated agent.
+func (c Context) IsAgent() bool {
+	return c.ActorType == ActorTypeAgent
+}
+
+type contextKey struct{}
+
+// WithContext returns a derived context carrying the validated tenant.Context.
+func WithContext(ctx context.Context, tc Context) context.Context {
+	return context.WithValue(ctx, contextKey{}, tc)
+}
+
+// FromContext extracts the validated tenant.Context from ctx.
+// Returns (zero, false) if missing or if OrgID is nil (fail closed).
+func FromContext(ctx context.Context) (Context, bool) {
+	tc, ok := ctx.Value(contextKey{}).(Context)
+	if !ok || tc.OrgID == uuid.Nil {
+		return Context{}, false
+	}
+	return tc, true
+}

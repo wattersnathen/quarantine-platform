@@ -1,0 +1,106 @@
+package tenant
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+)
+
+// AuthMiddleware authenticates incoming Bearer tokens and attaches a validated
+// tenant.Context to the request context. Always fails closed with 401 on missing,
+// malformed, unknown, or revoked credentials.
+func AuthMiddleware(pool *pgxpool.Pool) func(http.Handler) http.Handler {
+	queries := sqlcdb.New(pool)
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, ok := parseBearerToken(r.Header.Get("Authorization"))
+			if !ok {
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid Authorization bearer token")
+				return
+			}
+
+			if !strings.HasPrefix(token, APIKeyTokenPrefix) {
+				// Clerk JWT verification will be wired in Slice 1D; fail closed for unknown token formats.
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "unsupported or invalid token format")
+				return
+			}
+
+			keyHash := HashAPIKey(token)
+			row, err := queries.LookupAPIKeyByHash(r.Context(), keyHash)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					writeAuthError(w, http.StatusUnauthorized, "unauthorized", "invalid or revoked API key")
+					return
+				}
+				writeAuthError(w, http.StatusInternalServerError, "internal_error", "authentication lookup failed")
+				return
+			}
+
+			// Defense-in-depth: even if somehow corrupted, never permit agent + quarantine:approve.
+			if err := ValidateActorAndScopes(row.ActorType, row.Scopes); err != nil {
+				writeAuthError(w, http.StatusForbidden, "forbidden", err.Error())
+				return
+			}
+
+			tc := Context{
+				OrgID:     row.OrgID,
+				RepoID:    row.RepoID,
+				ActorID:   "api_key:" + row.ID.String(),
+				ActorType: row.ActorType,
+				Scopes:    row.Scopes,
+			}
+
+			next.ServeHTTP(w, r.WithContext(WithContext(r.Context(), tc)))
+		})
+	}
+}
+
+// RequireScope enforces that the authenticated principal holds the required scope.
+// Fails closed with 401 if tenant.Context is absent, or 403 if the scope is missing.
+func RequireScope(scope string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tc, ok := FromContext(r.Context())
+			if !ok {
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "missing tenant context")
+				return
+			}
+			if !tc.HasScope(scope) {
+				writeAuthError(w, http.StatusForbidden, "forbidden", "missing required scope: "+scope)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func parseBearerToken(header string) (string, bool) {
+	if header == "" {
+		return "", false
+	}
+	parts := strings.SplitN(header, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", false
+	}
+	token := strings.TrimSpace(parts[1])
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}
+
+func writeAuthError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code":  code,
+		"error": msg,
+	})
+}

@@ -1,0 +1,327 @@
+openapi: 3.1.0
+info:
+  title: Quarantine Platform API
+  version: 0.1.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 1A — Tenancy Foundation).
+servers:
+  - url: http://localhost:8080
+security:
+  - BearerAuth: []
+
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /api/v1/orgs/current:
+    get:
+      summary: Get the authenticated caller's current organization
+      responses:
+        "200":
+          description: Organization details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Organization"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/api-keys:
+    get:
+      summary: List API keys in the authenticated organization
+      responses:
+        "200":
+          description: List of API keys (key hashes are never returned)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/APIKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Mint a new scoped API key in the authenticated organization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAPIKeyRequest"
+      responses:
+        "201":
+          description: Newly created API key (plaintext token returned once)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateAPIKeyResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/api-keys/{id}:
+    delete:
+      summary: Revoke an API key in the authenticated organization
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Revoked API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/APIKey"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/repos:
+    get:
+      summary: List repositories in the authenticated organization
+      responses:
+        "200":
+          description: List of repositories
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Repository"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      summary: Register a repository in the authenticated organization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRepositoryRequest"
+      responses:
+        "201":
+          description: Registered repository
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/repos/{id}:
+    get:
+      summary: Fetch a single repository in the authenticated organization
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Repository details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Scoped API key (qtk_live_...) or Clerk JWT
+
+  responses:
+    BadRequest:
+      description: Invalid request payload or invariant violation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing, invalid, or revoked credentials
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Authenticated principal lacks required scope or permission
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource not found in the authenticated tenant
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+
+    Organization:
+      type: object
+      required: [id, slug, name, plan_limits, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        name:
+          type: string
+        external_auth_org_id:
+          type: [string, "null"]
+        plan_limits:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+
+    APIKey:
+      type: object
+      required: [id, org_id, name, key_prefix, actor_type, scopes, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+        key_prefix:
+          type: string
+        actor_type:
+          type: string
+          enum: [ci, agent, user]
+        scopes:
+          type: array
+          items:
+            type: string
+        last_used_at:
+          type: [string, "null"]
+          format: date-time
+        revoked_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    CreateAPIKeyRequest:
+      type: object
+      required: [name, actor_type, scopes]
+      properties:
+        name:
+          type: string
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        actor_type:
+          type: string
+          enum: [ci, agent, user]
+        scopes:
+          type: array
+          items:
+            type: string
+
+    CreateAPIKeyResponse:
+      type: object
+      required: [api_key, plaintext_key]
+      properties:
+        api_key:
+          $ref: "#/components/schemas/APIKey"
+        plaintext_key:
+          type: string
+          description: Shown only once at creation time (prefix qtk_live_)
+
+    Repository:
+      type: object
+      required: [id, org_id, github_full_name, policy_config, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        github_full_name:
+          type: string
+        github_installation_id:
+          type: [integer, "null"]
+          format: int64
+        policy_config:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+
+    CreateRepositoryRequest:
+      type: object
+      required: [github_full_name]
+      properties:
+        github_full_name:
+          type: string
+        github_installation_id:
+          type: [integer, "null"]
+          format: int64
+        policy_config:
+          type: object
+          additionalProperties: true
