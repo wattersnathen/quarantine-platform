@@ -273,9 +273,9 @@ flowchart TD
   - Strips ISO timestamps, UUIDs, ephemeral ports, memory addresses, dynamic React/Playwright IDs, and ANSI color codes.
   - Hashes `(error_type, normalized_message_template, top_3_to_5_app_stack_frames, failed_locator_or_step)`.
   - Runs in <1ms during CI ingestion with zero external API calls.
-- **Stage 2 (Asynchronous River Job — Semantic & LLM Judge)**:
+- **Stage 2 (Asynchronous River Job — Semantic Drift Triage Only)**:
   - Runs **only on fingerprint miss** for an already-quarantined spec, so CI latency is never impacted and LLM costs stay tiny.
-  - Computes embedding cosine similarity via `pgvector` against known signatures and calls an LLM with strict structured JSON output: `{ verdict: "SAME_ROOT_CAUSE" | "NEW_ROOT_CAUSE" | "UNCERTAIN", confidence: 0.0-1.0, explanation: "...", suspected_category: "flake|env|product_regression|test_bug" }`.
+  - **Strict Liability & Scope Boundary**: Stage 2 answers *only* **"Does this unrecognized failure look like the same quarantined failure (minor phrasing/stack shift), or a different failure?"** It produces structured JSON: `{ verdict: "SAME_FAILURE_SIGNATURE" | "NEW_FAILURE_SIGNATURE" | "UNCERTAIN", confidence: 0.0-1.0, diff_summary: "..." }`. The platform intentionally does **not** decide whether a failure is a "true product regression" vs. a flake/env issue—deep root-cause diagnosis belongs exclusively to the tenant (human engineers or the tenant's custom diagnostic tooling/agents) who have full context into their codebase, telemetry, and business logic.
   - **Provider-Agnostic Go Interfaces (`internal/drift`)**: All LLM and embedding calls sit behind two minimal interfaces (`DriftJudge.Classify(ctx, DriftInput)` and `Embedder.Embed(ctx, text)`). Default implementation uses **Gemini** (`google.golang.org/genai`, Flash-tier structured JSON + large context for verbose Playwright logs), while remaining trivially swappable for Anthropic, OpenAI, local Ollama/vLLM, or future per-tenant BYOK. Every stored vector records `embedding_model` so changing embedding models later can cleanly trigger a River backfill re-embed job.
 - **PR-Diff Relevance Check (Before Agent Quarantine Proposals)**:
   - Compares the PR's changed files against the failing spec file and in-repo stack frames.
@@ -344,11 +344,15 @@ If the transaction rolls back, **zero** events or jobs leak; if it commits, Rive
 
 ---
 
-### 5. Agentic Integration & Human-in-the-Loop Governance
+### 5. Tenant-Owned Diagnosis, Agentic Integration & HITL Governance
 
-1. **Built-In Triage & Drift Agent (River Worker)**: Proposes quarantines for repeated cross-PR noise (with PR-diff evidence) and runs Stage 2 drift verdicts. **Never self-approves.**
-2. **Tenant-Scoped Go MCP Server (`/mcp`)**: Allows external coding agents (Antigravity, Claude Code, Cursor, Devin, Copilot) to work down quarantine debt using scoped org/repo agent tokens:
-   - Resources: `quarantine://repos/{repo}/active`, `quarantine://records/{id}/bundle` (logs, normalized stacks, presigned Playwright trace URLs, drift history).
+> [!NOTE]
+> **Diagnosis Boundary (Platform Packages Evidence; Tenant Owns Root-Cause Judgment)**:
+> The platform detects *drift* (when a quarantined spec fails differently than its known signature), packages evidence (normalized errors, run history, Playwright traces, and tenant-supplied `diagnostic_context` links), and orchestrates lifecycle state (`DRIFT_DETECTED` → `DIAGNOSING`). **Deep root-cause diagnosis—deciding whether a failure is a real product bug, an infra glitch, or a flaky test—is intentionally owned by the tenant** (via human engineers or the tenant's own custom diagnostic tooling/coding agents plugged into `/mcp` and outbound webhooks). The platform never assumes liability for diagnosing tenant business/application failures without access to their internal observability and source code (though we can later publish optional documentation/blueprints helping tenants build their own internal diagnostic tools against our MCP/webhook contracts).
+
+1. **Built-In Drift Triage & Proposal Worker (River Worker)**: Proposes quarantines for repeated cross-PR noise (with PR-diff overlap evidence) and runs Stage 2 drift similarity checks (`SAME_FAILURE_SIGNATURE` vs. `NEW_FAILURE_SIGNATURE`). **Never self-approves and never unilaterally declares a product regression.**
+2. **Tenant-Scoped Go MCP Server (`/mcp`)**: Allows the tenant's own custom diagnostic tooling and external coding agents (Antigravity, Claude Code, Cursor, Devin, internal triage bots) to pull evidence and submit tenant-owned diagnosis findings using scoped org/repo agent tokens:
+   - Resources: `quarantine://repos/{repo}/active`, `quarantine://records/{id}/bundle` (logs, normalized stacks, presigned Playwright trace URLs, tenant `diagnostic_context` links, drift history).
    - Tools: `propose_quarantine`, `submit_drift_diagnosis`, `trigger_diagnostic_rerun`, `link_remediation_pr`, `request_unquarantine`.
 3. **Signed Outbound Webhooks**: HMAC-SHA256 webhooks fire on `quarantine.drift.detected`, `quarantine.sla.breached`, or **"Dispatch Agent"** button clicks, issuing a short-lived token scoped strictly to that `(org_id, quarantine_record_id)`.
 4. **Hard Governance Invariant**: Every `actor_type = 'agent'` principal lacks direct `quarantine:approve` permissions. Transitions into `QUARANTINED` or `HEALTHY` via agent actions **always** require an `approval_requests` row signed off by a human (`actor_type = 'user'`) unless an org admin explicitly enables opt-in auto-unquarantine after burn-in.
@@ -507,6 +511,7 @@ erDiagram
         text error_message
         text stack_trace
         jsonb artifact_urls
+        jsonb diagnostic_context
         int duration_ms
     }
     APPROVAL_REQUESTS {
@@ -576,7 +581,7 @@ erDiagram
 2. **Executive & Team Health Dashboard**: CI builds unblocked (noise saved), active quarantine debt vs. budget, Mean-Time-To-Unquarantine (MTTU), SLA breach heatmap.
 3. **Quarantine Queue**: Filterable by repo, suite, Playwright project, owner, state (`DRIFT_DETECTED` pinned at top), `soft_fail`/`skip` toggle, SLA countdown, quick actions.
 4. **Spec Detail & Failure Timeline**: Run-by-run strip (Pass / Known Fail / Drift Fail), attached failure signatures, Playwright trace/screenshot viewer, linked PRs & Jira ticket.
-5. **Drift Diagnosis Workbench**: Side-by-side diff of Baseline Signature vs. New Observed Failure + LLM explanation + 1-click resolution (*Append Signature*, *Escalate Regression*, *Link Fix PR*, *Dispatch Agent*).
+5. **Drift Diagnosis Workbench**: Side-by-side diff of Baseline Signature vs. New Observed Failure, Stage 2 similarity summary, tenant-supplied `diagnostic_context` links (e.g., Datadog/Sentry/trace URLs), and 1-click resolution (*Append Signature*, *Escalate Regression*, *Link Fix PR*, *Dispatch Tenant Tool/Agent*).
 6. **Approvals Inbox**: Unified HITL queue for Agent Quarantine Proposals (with PR diff-overlap proof) and Burn-In Unquarantine Proposals.
 7. **Policy & Integrations Settings**: Layered policy inspector (showing effective values, source layer, and diff vs. platform defaults), per-repo budgets, SLA tiers, heartbeat cron cadence, burn-in iteration count, `quarantine.yaml` sync status, Slack routing, Jira JSON field-mapping tester, and agent webhook keys.
 
@@ -586,7 +591,7 @@ erDiagram
 
 To ensure you never have to remember process discipline manually—and to keep every future LLM session focused, consistent, and regression-free—the repository enforces isolation and verification automatically through three files:
 - **`AGENTS.md` (Auto-Loaded Workspace Rule)**: Automatically read at the start of every session in this repository. Enforces **one vertical slice per session** (`1A`–`4C`), schema/contract-first + `testcontainers-go` test-first execution, hard stops on invariant violations, and a mandatory end-of-session **"Train the Human" debrief**.
-- **`docs/invariants.md`**: The 21 non-negotiable architectural guardrails checked at the start and end of every session.
+- **`docs/invariants.md`**: The 22 non-negotiable architectural guardrails checked at the start and end of every session.
 - **`docs/sessions/PROGRESS.md`**: The vertical-slice checklist (`1A`–`4C`) and handoff ledger so every fresh session knows exactly what was completed, any discovered gotchas, and which single slice comes next.
 - **`docs/adr/NNN-*.md`**: One-page Architecture Decision Records written at the end of each phase capturing *why* we chose each pattern and what alternatives we rejected.
 

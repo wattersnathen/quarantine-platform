@@ -7,6 +7,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -18,7 +19,10 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
 
-	h := &handler{pool: pool}
+	h := &handler{
+		pool: pool,
+		qSvc: quarantine.NewService(pool),
+	}
 
 	r.Get("/healthz", h.handleHealthz)
 
@@ -38,6 +42,19 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 			r.With(tenant.RequireScope("repos:read")).Get("/", h.handleListRepositories)
 			r.With(tenant.RequireScope("repos:write")).Post("/", h.handleCreateRepository)
 			r.With(tenant.RequireScope("repos:read")).Get("/{id}", h.handleGetRepository)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantineRead, "repos:read")).Get("/{id}/quarantine-manifest", h.handleGetQuarantineManifest)
+			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/effective-policy", h.handleGetEffectivePolicy)
+		})
+
+		r.Route("/ingest", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeRunsIngest)).Post("/runs", h.handleIngestRuns)
+		})
+
+		r.Route("/quarantines", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListQuarantines)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/", h.handleCreateQuarantine)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetQuarantine)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Patch("/{id}", h.handleUpdateQuarantine)
 		})
 	})
 

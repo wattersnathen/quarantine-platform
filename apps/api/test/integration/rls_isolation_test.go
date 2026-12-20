@@ -36,7 +36,19 @@ func TestAppUserHasNoBypassRLSAndTablesEnforceForceRLS(t *testing.T) {
 		t.Fatalf("INVARIANT VIOLATION: app_user MUST NOT have BYPASSRLS")
 	}
 
-	expectedTables := []string{"organizations", "org_memberships", "repositories", "api_keys"}
+	expectedTables := []string{
+		"organizations",
+		"org_memberships",
+		"repositories",
+		"api_keys",
+		"test_specs",
+		"quarantine_records",
+		"failure_signatures",
+		"test_runs",
+		"test_run_results",
+		"domain_events",
+		"quarantine_manifest_snapshots",
+	}
 	for _, table := range expectedTables {
 		var rlsEnabled, forceRLS bool
 		err := sharedEnv.appPool.QueryRow(
@@ -51,6 +63,21 @@ func TestAppUserHasNoBypassRLSAndTablesEnforceForceRLS(t *testing.T) {
 		}
 		if !rlsEnabled || !forceRLS {
 			t.Fatalf("INVARIANT VIOLATION: table %s must have ENABLE + FORCE ROW LEVEL SECURITY (got rls=%v force=%v)", table, rlsEnabled, forceRLS)
+		}
+	}
+
+	// Invariant #10 DB-level defense: app_user must NOT have DELETE privilege on quarantine history or audit tables.
+	for _, immutableTable := range []string{"quarantine_records", "domain_events", "quarantine_manifest_snapshots"} {
+		var canDelete bool
+		if err := sharedEnv.appPool.QueryRow(
+			ctx,
+			`SELECT has_table_privilege('app_user', $1, 'DELETE')`,
+			immutableTable,
+		).Scan(&canDelete); err != nil {
+			t.Fatalf("check DELETE privilege on %s: %v", immutableTable, err)
+		}
+		if canDelete {
+			t.Fatalf("INVARIANT VIOLATION: app_user MUST NOT have DELETE privilege on %s", immutableTable)
 		}
 	}
 }

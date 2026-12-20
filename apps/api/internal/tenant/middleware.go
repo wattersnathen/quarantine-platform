@@ -65,6 +65,12 @@ func AuthMiddleware(pool *pgxpool.Pool) func(http.Handler) http.Handler {
 // RequireScope enforces that the authenticated principal holds the required scope.
 // Fails closed with 401 if tenant.Context is absent, or 403 if the scope is missing.
 func RequireScope(scope string) func(http.Handler) http.Handler {
+	return RequireAnyScope(scope)
+}
+
+// RequireAnyScope enforces that the authenticated principal holds at least one of the listed scopes.
+// Fails closed with 401 if tenant.Context is absent, or 403 if none of the scopes are held.
+func RequireAnyScope(scopes ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tc, ok := FromContext(r.Context())
@@ -72,11 +78,13 @@ func RequireScope(scope string) func(http.Handler) http.Handler {
 				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "missing tenant context")
 				return
 			}
-			if !tc.HasScope(scope) {
-				writeAuthError(w, http.StatusForbidden, "forbidden", "missing required scope: "+scope)
-				return
+			for _, scope := range scopes {
+				if tc.HasScope(scope) {
+					next.ServeHTTP(w, r)
+					return
+				}
 			}
-			next.ServeHTTP(w, r)
+			writeAuthError(w, http.StatusForbidden, "forbidden", "missing required scope: "+strings.Join(scopes, " or "))
 		})
 	}
 }

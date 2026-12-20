@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/pgvector/pgvector-go"
 )
 
 type ApiKey struct {
@@ -23,6 +24,33 @@ type ApiKey struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 	RevokedAt  *time.Time `json:"revoked_at"`
 	CreatedAt  time.Time  `json:"created_at"`
+}
+
+type DomainEvent struct {
+	Seq         int64     `json:"seq"`
+	OrgID       uuid.UUID `json:"org_id"`
+	EventID     uuid.UUID `json:"event_id"`
+	EventType   string    `json:"event_type"`
+	AggregateID uuid.UUID `json:"aggregate_id"`
+	ActorID     string    `json:"actor_id"`
+	ActorType   string    `json:"actor_type"`
+	Payload     []byte    `json:"payload"`
+	OccurredAt  time.Time `json:"occurred_at"`
+}
+
+type FailureSignature struct {
+	ID                 uuid.UUID       `json:"id"`
+	OrgID              uuid.UUID       `json:"org_id"`
+	QuarantineRecordID uuid.UUID       `json:"quarantine_record_id"`
+	StructuralHash     string          `json:"structural_hash"`
+	ErrorType          string          `json:"error_type"`
+	NormalizedMessage  string          `json:"normalized_message"`
+	StackAnchor        []byte          `json:"stack_anchor"`
+	FailedLocator      string          `json:"failed_locator"`
+	Embedding1536      pgvector.Vector `json:"embedding_1536"`
+	EmbeddingModel     pgtype.Text     `json:"embedding_model"`
+	IsPrimary          bool            `json:"is_primary"`
+	CreatedAt          time.Time       `json:"created_at"`
 }
 
 type OrgMembership struct {
@@ -42,6 +70,33 @@ type Organization struct {
 	CreatedAt         time.Time   `json:"created_at"`
 }
 
+type QuarantineManifestSnapshot struct {
+	ID              uuid.UUID `json:"id"`
+	OrgID           uuid.UUID `json:"org_id"`
+	RepoID          uuid.UUID `json:"repo_id"`
+	ManifestVersion string    `json:"manifest_version"`
+	SpecKeys        []byte    `json:"spec_keys"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type QuarantineRecord struct {
+	ID              uuid.UUID   `json:"id"`
+	OrgID           uuid.UUID   `json:"org_id"`
+	TestSpecID      uuid.UUID   `json:"test_spec_id"`
+	Status          string      `json:"status"`
+	EnforcementMode string      `json:"enforcement_mode"`
+	ReasonSummary   string      `json:"reason_summary"`
+	OwnerHandle     string      `json:"owner_handle"`
+	CreatedByActor  string      `json:"created_by_actor"`
+	ApprovedByUser  pgtype.Text `json:"approved_by_user"`
+	MaskedCiHits    int32       `json:"masked_ci_hits"`
+	SlaDueAt        *time.Time  `json:"sla_due_at"`
+	QuarantinedAt   *time.Time  `json:"quarantined_at"`
+	ResolvedAt      *time.Time  `json:"resolved_at"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
+}
+
 type Repository struct {
 	ID                   uuid.UUID   `json:"id"`
 	OrgID                uuid.UUID   `json:"org_id"`
@@ -49,4 +104,54 @@ type Repository struct {
 	GithubInstallationID pgtype.Int8 `json:"github_installation_id"`
 	PolicyConfig         []byte      `json:"policy_config"`
 	CreatedAt            time.Time   `json:"created_at"`
+}
+
+type TestRun struct {
+	ID              uuid.UUID   `json:"id"`
+	OrgID           uuid.UUID   `json:"org_id"`
+	RepoID          uuid.UUID   `json:"repo_id"`
+	RunType         string      `json:"run_type"`
+	GithubRunID     pgtype.Text `json:"github_run_id"`
+	Branch          string      `json:"branch"`
+	CommitSha       string      `json:"commit_sha"`
+	PrNumber        pgtype.Int4 `json:"pr_number"`
+	ManifestVersion pgtype.Text `json:"manifest_version"`
+	CiVerdict       string      `json:"ci_verdict"`
+	ResolvedPolicy  []byte      `json:"resolved_policy"`
+	CreatedAt       time.Time   `json:"created_at"`
+}
+
+type TestRunResult struct {
+	ID                uuid.UUID   `json:"id"`
+	OrgID             uuid.UUID   `json:"org_id"`
+	TestRunID         uuid.UUID   `json:"test_run_id"`
+	TestSpecID        uuid.UUID   `json:"test_spec_id"`
+	RawOutcome        string      `json:"raw_outcome"`
+	EffectiveOutcome  string      `json:"effective_outcome"`
+	StructuralHash    pgtype.Text `json:"structural_hash"`
+	ErrorType         string      `json:"error_type"`
+	ErrorMessage      string      `json:"error_message"`
+	StackTrace        string      `json:"stack_trace"`
+	FailedLocator     string      `json:"failed_locator"`
+	ArtifactUrls      []byte      `json:"artifact_urls"`
+	DiagnosticContext []byte      `json:"diagnostic_context"`
+	DurationMs        int32       `json:"duration_ms"`
+	RetryCount        int32       `json:"retry_count"`
+	CreatedAt         time.Time   `json:"created_at"`
+}
+
+type TestSpec struct {
+	ID            uuid.UUID `json:"id"`
+	OrgID         uuid.UUID `json:"org_id"`
+	RepoID        uuid.UUID `json:"repo_id"`
+	TestKey       string    `json:"test_key"`
+	Suite         string    `json:"suite"`
+	FilePath      string    `json:"file_path"`
+	CanonicalName string    `json:"canonical_name"`
+	VariantKey    string    `json:"variant_key"`
+	OwnerTeam     string    `json:"owner_team"`
+	CurrentState  string    `json:"current_state"`
+	LastSeenAt    time.Time `json:"last_seen_at"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }

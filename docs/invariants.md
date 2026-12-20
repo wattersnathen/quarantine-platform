@@ -27,11 +27,12 @@
 
 ## 4. Agentic & Human-in-the-Loop (HITL) Governance
 15. **Agents Cannot Self-Approve**: Principals with `actor_type = 'agent'` MUST NEVER hold `quarantine:approve` permissions. Agent quarantine proposals enter `PROPOSED_QUARANTINE` and require a human `approval_requests` decision (`actor_type = 'user'`).
-16. **Deterministic PR-Diff Guardrail**: Automated agent quarantine proposals MUST be suppressed when the PR's changed files directly overlap the failing spec file or in-repo stack frames—never delegate authorization or this hard guardrail solely to an LLM prompt.
-17. **MCP Reuses Domain Services**: Every MCP tool/resource handler MUST go through the exact same auth middleware, `WithTenantTx`, and domain service layer as REST handlers—never direct raw SQL.
-18. **Webhook Verification Before Parsing**: All GitHub, Slack, and Jira inbound webhooks MUST verify HMAC signatures against the raw request body before trusting any payload or resolving `org_id`.
+16. **Platform Detects Drift, Tenant Owns Root-Cause Diagnosis**: Built-in Stage 2 triage MUST stay scoped to failure-signature similarity (`SAME_FAILURE_SIGNATURE` vs. `NEW_FAILURE_SIGNATURE` vs. `UNCERTAIN`) and evidence packaging—never unilaterally declaring product bugs or auto-escalating/auto-resolving root causes without tenant human or tenant-authorized diagnostic tooling input.
+17. **Deterministic PR-Diff Guardrail**: Automated agent quarantine proposals MUST be suppressed when the PR's changed files directly overlap the failing spec file or in-repo stack frames—never delegate authorization or this hard guardrail solely to an LLM prompt.
+18. **MCP Reuses Domain Services**: Every MCP tool/resource handler MUST go through the exact same auth middleware, `WithTenantTx`, and domain service layer as REST handlers—never direct raw SQL.
+19. **Webhook Verification Before Parsing**: All GitHub, Slack, and Jira inbound webhooks MUST verify HMAC signatures against the raw request body before trusting any payload or resolving `org_id`.
 
 ## 5. Go Testing & Verification Standards
-19. **Real Postgres for Integration Tests**: Go API integration tests (`apps/api/test/integration`) MUST run against real PostgreSQL (`pgvector/pgvector:pg16`) via `testcontainers-go` and `httptest.NewServer`—never replace DB/RLS integration tests with mocked DB interfaces.
-20. **Mandatory Cross-Tenant Negative Tests**: Every new tenant-scoped API endpoint and River worker MUST have an automated integration test proving Org A cannot read, mutate, or trigger actions on Org B's data.
-21. **Race Detector Always On**: Go unit and integration tests MUST pass under `go test -race ./...`.
+20. **Real Postgres for Integration Tests**: Go API integration tests (`apps/api/test/integration`) MUST run against real PostgreSQL (`pgvector/pgvector:pg16`) via `testcontainers-go` and `httptest.NewServer`—never replace DB/RLS integration tests with mocked DB interfaces.
+21. **Mandatory Cross-Tenant Negative Tests**: Every new tenant-scoped API endpoint and River worker MUST have an automated integration test proving Org A cannot read, mutate, or trigger actions on Org B's data.
+22. **Race Detector Always On**: Go unit and integration tests MUST pass under `go test -race ./...`.
