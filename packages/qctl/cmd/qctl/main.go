@@ -68,7 +68,8 @@ func runCmd(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	apiURL := fs.String("api-url", envOrDefault("QUARANTINE_API_URL", ""), "Quarantine Platform API base URL (env: QUARANTINE_API_URL)")
-	apiKey := fs.String("api-key", envOrDefault("QUARANTINE_API_KEY", ""), "Scoped CI API key (env: QUARANTINE_API_KEY)")
+	// Never embed live secrets into flag DefValue so --help / usage output never prints credentials.
+	apiKey := fs.String("api-key", "", "Scoped CI API key (env: QUARANTINE_API_KEY)")
 	repoIDStr := fs.String("repo-id", envOrDefault("QUARANTINE_REPO_ID", ""), "Repository UUID (env: QUARANTINE_REPO_ID)")
 	reportFormat := fs.String("report-format", envOrDefault("QUARANTINE_REPORT_FORMAT", "playwright-json"), "Report format: playwright-json | junit")
 	reportPath := fs.String("report-path", envOrDefault("QUARANTINE_REPORT_PATH", ""), "Path to test runner report file")
@@ -79,13 +80,14 @@ func runCmd(args []string) int {
 	prNumberStr := fs.String("pr-number", detectPRNumber(), "Pull request number (auto-detected in GitHub Actions)")
 	githubRunID := fs.String("github-run-id", envOrDefault("QUARANTINE_GITHUB_RUN_ID", os.Getenv("GITHUB_RUN_ID")), "GitHub Actions run ID")
 	skipManifest := fs.Bool("skip-manifest", envBoolOrDefault("QUARANTINE_SKIP_MANIFEST", true), "Fetch server-issued skip manifest pre-run for discovery-time exclusion")
+	failOnClientErr := fs.Bool("fail-on-client-error", envBoolOrDefault("QUARANTINE_FAIL_ON_CLIENT_ERROR", false), "Fail closed (exit non-zero) on HTTP 4xx ingest refusal instead of failing open")
 	apiTimeout := fs.Duration("api-timeout", envDurationOrDefault("QUARANTINE_API_TIMEOUT", runner.DefaultAPITimeout), "Strict timeout for platform API requests before failing open")
 
 	stepSummaryPath := fs.String("step-summary-path", os.Getenv("GITHUB_STEP_SUMMARY"), "Optional path to append Markdown summary (default: $GITHUB_STEP_SUMMARY)")
 	ghOutputPath := fs.String("github-output-path", os.Getenv("GITHUB_OUTPUT"), "Optional path to append GitHub Action outputs (default: $GITHUB_OUTPUT)")
 
 	ghChecksEnabled := fs.Bool("github-checks", envBoolOrDefault("QUARANTINE_GITHUB_CHECKS", false), "Publish GitHub Check Run with blocking annotations and collapsed masked flakes")
-	ghToken := fs.String("github-token", envOrDefault("QUARANTINE_GITHUB_TOKEN", os.Getenv("GITHUB_TOKEN")), "GitHub App installation token or GITHUB_TOKEN for Check Runs")
+	ghToken := fs.String("github-token", "", "GitHub App installation token or GITHUB_TOKEN for Check Runs (env: QUARANTINE_GITHUB_TOKEN / GITHUB_TOKEN)")
 	ghRepo := fs.String("github-repo", envOrDefault("QUARANTINE_GITHUB_REPO", os.Getenv("GITHUB_REPOSITORY")), "GitHub repository in owner/repo format")
 	ghAPIURL := fs.String("github-api-url", envOrDefault("GITHUB_API_URL", runner.DefaultGitHubAPIURL), "GitHub REST API base URL")
 	ghCheckName := fs.String("github-check-name", envOrDefault("QUARANTINE_GITHUB_CHECK_NAME", runner.DefaultCheckName), "GitHub Check Run name")
@@ -94,6 +96,15 @@ func runCmd(args []string) int {
 
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	resolvedAPIKey := strings.TrimSpace(*apiKey)
+	if resolvedAPIKey == "" {
+		resolvedAPIKey = envOrDefault("QUARANTINE_API_KEY", "")
+	}
+	resolvedGHToken := strings.TrimSpace(*ghToken)
+	if resolvedGHToken == "" {
+		resolvedGHToken = envOrDefault("QUARANTINE_GITHUB_TOKEN", os.Getenv("GITHUB_TOKEN"))
 	}
 
 	command := fs.Args()
@@ -135,28 +146,29 @@ func runCmd(args []string) int {
 	defer stop()
 
 	outcome, err := runner.Execute(ctx, runner.Config{
-		APIURL:           *apiURL,
-		APIKey:           *apiKey,
-		RepoID:           repoID,
-		ReportFormat:     *reportFormat,
-		ReportPath:       *reportPath,
-		Suite:            *suite,
-		RunType:          *runType,
-		Branch:           *branch,
-		CommitSHA:        *commitSHA,
-		PRNumber:         prNum,
-		GithubRunID:      *githubRunID,
-		SkipManifest:     *skipManifest,
-		APITimeout:       *apiTimeout,
-		Command:          command,
-		Stdout:           os.Stdout,
-		Stderr:           os.Stderr,
-		StepSummaryPath:  *stepSummaryPath,
-		GitHubOutputPath: *ghOutputPath,
+		APIURL:            *apiURL,
+		APIKey:            resolvedAPIKey,
+		RepoID:            repoID,
+		ReportFormat:      *reportFormat,
+		ReportPath:        *reportPath,
+		Suite:             *suite,
+		RunType:           *runType,
+		Branch:            *branch,
+		CommitSHA:         *commitSHA,
+		PRNumber:          prNum,
+		GithubRunID:       *githubRunID,
+		SkipManifest:      *skipManifest,
+		FailOnClientError: *failOnClientErr,
+		APITimeout:        *apiTimeout,
+		Command:           command,
+		Stdout:            os.Stdout,
+		Stderr:            os.Stderr,
+		StepSummaryPath:   *stepSummaryPath,
+		GitHubOutputPath:  *ghOutputPath,
 		GitHubChecks: runner.GitHubChecksConfig{
 			Enabled:      *ghChecksEnabled,
 			APIURL:       *ghAPIURL,
-			Token:        *ghToken,
+			Token:        resolvedGHToken,
 			Repository:   *ghRepo,
 			HeadSHA:      *commitSHA,
 			CheckName:    *ghCheckName,

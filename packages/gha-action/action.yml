@@ -34,6 +34,10 @@ inputs:
     description: "Fetch server-issued skip manifest pre-run for discovery-time Playwright exclusion"
     required: false
     default: "true"
+  fail-on-client-error:
+    description: "Fail closed (exit non-zero) on HTTP 4xx ingest refusal instead of failing open"
+    required: false
+    default: "false"
   api-timeout:
     description: "Strict platform API timeout before failing open (default: 3s)"
     required: false
@@ -118,6 +122,7 @@ runs:
         QUARANTINE_SUITE: ${{ inputs.suite }}
         QUARANTINE_RUN_TYPE: ${{ inputs.run-type }}
         QUARANTINE_SKIP_MANIFEST: ${{ inputs.skip-manifest }}
+        QUARANTINE_FAIL_ON_CLIENT_ERROR: ${{ inputs.fail-on-client-error }}
         QUARANTINE_API_TIMEOUT: ${{ inputs.api-timeout }}
         QUARANTINE_GITHUB_CHECKS: ${{ inputs.github-checks }}
         QUARANTINE_GITHUB_TOKEN: ${{ inputs.github-token }}

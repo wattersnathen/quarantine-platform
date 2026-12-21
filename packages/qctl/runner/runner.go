@@ -15,17 +15,24 @@ import (
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
 
+// childRedactedEnvKeys lists qctl-specific secret environment variables that MUST NOT
+// be inherited by the wrapped test runner child process.
+var childRedactedEnvKeys = map[string]bool{
+	"QUARANTINE_API_KEY":      true,
+	"QUARANTINE_GITHUB_TOKEN": true,
+}
+
 // Execute runs the full qctl CI loop:
-//  1. Optional pre-run skip manifest fetch (strict timeout, fail-open, zero local cache).
+//  1. Optional pre-run skip manifest fetch (only for run_type=ci, strict timeout, fail-open, zero local cache).
 //  2. Discovery-time exclusion for skip-mode specs (Playwright --grep-invert) so native
 //     reports are not cluttered with skipped rows.
-//  3. Transparent child-command execution streaming stdout/stderr.
+//  3. Transparent child-command execution with qctl secrets stripped from child env.
 //  4. Parsing via shared pkg/report and synthesizing skipped_by_manifest observations.
 //  5. Uploading raw observations to POST /api/v1/ingest/runs (server-authoritative
 //     test_key, Stage 1 fingerprint, policy resolution, and ci_verdict).
 //  6. Obeying server ci_verdict with strict fail-open fallback on API/parse outages.
 //  7. Rendering CLI summary, GitHub Step Summary, GitHub Action outputs, and optional
-//     GitHub Check Run annotations (fail-open).
+//     GitHub Check Run annotations (with repository binding check, fail-open).
 func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 	if err := validateConfig(&cfg); err != nil {
 		return RunOutcome{ExitCode: 1}, err
@@ -42,25 +49,36 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 
 	apiClient := NewAPIClient(cfg.APIURL, cfg.APIKey, cfg.APITimeout, cfg.HTTPClient)
 
-	// 1. Optional pre-run skip manifest fetch (strict timeout, fail-open, zero local cache).
+	// 1. Optional pre-run skip manifest fetch (only for run_type == "ci", strict timeout, fail-open).
+	// Non-CI classifications (quarantine_rerun, burn_in, diagnose) intentionally execute quarantined specs.
 	var manifestVersion string
 	skipPlan := SkipPlan{Command: append([]string(nil), cfg.Command...)}
 
-	if cfg.SkipManifest {
+	if cfg.SkipManifest && cfg.RunType == DefaultRunType {
 		manifest, err := apiClient.FetchSkipManifest(ctx, cfg.RepoID)
 		if err != nil {
 			fmt.Fprintf(stderr, "[qctl] warning: skip manifest fetch failed (%v); failing open and running full suite\n", err)
 		} else if manifest != nil {
-			manifestVersion = strings.TrimSpace(manifest.ManifestVersion)
-			if len(manifest.Items) > 0 && cfg.ReportFormat == "playwright-json" {
-				skipPlan = PlanPlaywrightDiscoverySkip(cfg.Command, cfg.Suite, manifest.Items)
-				if len(skipPlan.ExcludedItems) > 0 {
-					fmt.Fprintf(stderr, "[qctl] discovery-time skip active (%d spec(s), manifest %s)\n",
-						len(skipPlan.ExcludedItems), manifestVersion)
-				}
-				for _, deferred := range skipPlan.DeferredItems {
-					fmt.Fprintf(stderr, "[qctl] note: skip-mode spec %q is scoped to project %q; running with multi-project command under server soft_fail evaluation\n",
-						deferred.CanonicalName, deferred.VariantKey)
+			if repoMismatch(cfg.GitHubChecks.Repository, manifest.RepoGithubFullName) {
+				fmt.Fprintf(stderr, "[qctl] warning: repository mismatch (platform repo %q != github repo %q); ignoring skip manifest and running full suite\n",
+					manifest.RepoGithubFullName, cfg.GitHubChecks.Repository)
+			} else {
+				manifestVersion = strings.TrimSpace(manifest.ManifestVersion)
+				if len(manifest.Items) > 0 && cfg.ReportFormat == "playwright-json" {
+					skipPlan = PlanPlaywrightDiscoverySkip(cfg.Command, cfg.Suite, manifest.Items)
+					if skipPlan.SkippedBecauseFiltered {
+						fmt.Fprintf(stderr, "[qctl] note: discovery-time skip deferred because command uses %s; running selected tests under server evaluation\n",
+							skipPlan.FilterReason)
+					} else {
+						if len(skipPlan.ExcludedItems) > 0 {
+							fmt.Fprintf(stderr, "[qctl] discovery-time skip active (%d spec(s), manifest %s)\n",
+								len(skipPlan.ExcludedItems), manifestVersion)
+						}
+						for _, deferred := range skipPlan.DeferredItems {
+							fmt.Fprintf(stderr, "[qctl] note: skip-mode spec %q is scoped to project %q; running with multi-project command under server soft_fail evaluation\n",
+								deferred.CanonicalName, deferred.VariantKey)
+						}
+					}
 				}
 			}
 		}
@@ -70,7 +88,12 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 	if dir := filepath.Dir(cfg.ReportPath); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o755)
 	}
-	_ = os.Remove(cfg.ReportPath)
+	staleReportUnclean := false
+	if rmErr := os.Remove(cfg.ReportPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		staleReportUnclean = true
+		fmt.Fprintf(stderr, "[qctl] warning: failed to remove stale report %q (%v); will skip report ingestion and preserve runner exit code\n",
+			cfg.ReportPath, rmErr)
+	}
 
 	// 3. Execute wrapped test command transparently, streaming stdout/stderr live.
 	nativeExitCode, execErr := runChildCommand(ctx, skipPlan.Command, cfg, stdout, stderr)
@@ -87,12 +110,15 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 		ManifestVersion: manifestVersion,
 	}
 
+	if staleReportUnclean {
+		outcome.FailOpen = true
+		outcome.FailOpenReason = fmt.Sprintf("unable to clear stale report at %q before execution", cfg.ReportPath)
+		return outcome, nil
+	}
+
 	// 4. Read and parse raw test report via shared pkg/report.
 	rawReportBytes, readErr := os.ReadFile(cfg.ReportPath)
 	if readErr != nil {
-		// Edge case: Playwright exits non-zero ("No tests found") without writing a report
-		// only if every single spec was excluded by discovery-time skip; still fail open
-		// safely whenever report is missing so genuine runner crashes are never masked.
 		outcome.FailOpen = true
 		outcome.FailOpenReason = fmt.Sprintf("report file %q not produced (%v)", cfg.ReportPath, readErr)
 		fmt.Fprintf(stderr, "[qctl] warning: %s; failing open with runner exit code %d\n", outcome.FailOpenReason, nativeExitCode)
@@ -136,6 +162,21 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 
 	ingestResp, ingestErr := apiClient.IngestRun(ctx, ingestReq)
 	if ingestErr != nil {
+		var apiErr *APIError
+		isClientErr := errors.As(ingestErr, &apiErr) && apiErr.IsClientError()
+		if isClientErr {
+			emitCIWarning(stderr, fmt.Sprintf("Quarantine Platform rejected ingest (%v) — check API key scopes and repo_id", ingestErr))
+			if cfg.FailOnClientError {
+				outcome.FailOpen = false
+				outcome.FailOpenReason = ""
+				if nativeExitCode != 0 {
+					outcome.ExitCode = nativeExitCode
+				} else {
+					outcome.ExitCode = 1
+				}
+				return outcome, nil
+			}
+		}
 		outcome.FailOpen = true
 		outcome.FailOpenReason = fmt.Sprintf("ingest API error (%v)", ingestErr)
 		fmt.Fprintf(stderr, "[qctl] warning: %s; failing open with runner exit code %d\n", outcome.FailOpenReason, nativeExitCode)
@@ -186,22 +227,44 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 		if strings.TrimSpace(checkCfg.HeadSHA) == "" {
 			checkCfg.HeadSHA = cfg.CommitSHA
 		}
-		checkID, err := PublishCheckRun(ctx, cfg.HTTPClient, checkCfg, ingestResp, allObservations)
-		if err != nil {
-			fmt.Fprintf(stderr, "[qctl] warning: failed to publish GitHub Check Run (%v); preserving authoritative verdict %q\n",
-				err, ingestResp.CIVerdict)
+		if repoMismatch(checkCfg.Repository, ingestResp.RepoGithubFullName) {
+			emitCIWarning(stderr, fmt.Sprintf("skipping GitHub Check Run publication: platform repo %q does not match GitHub repository %q",
+				ingestResp.RepoGithubFullName, checkCfg.Repository))
 		} else {
-			outcome.CheckRunPublished = true
-			outcome.CheckRunID = checkID
+			checkID, err := PublishCheckRun(ctx, cfg.HTTPClient, checkCfg, ingestResp, allObservations)
+			if err != nil {
+				fmt.Fprintf(stderr, "[qctl] warning: failed to publish GitHub Check Run (%v); preserving authoritative verdict %q\n",
+					err, ingestResp.CIVerdict)
+			} else {
+				outcome.CheckRunPublished = true
+				outcome.CheckRunID = checkID
+			}
 		}
 	}
 
 	return outcome, nil
 }
 
+func repoMismatch(githubRepo, platformRepo string) bool {
+	gh := strings.TrimSpace(githubRepo)
+	pf := strings.TrimSpace(platformRepo)
+	if gh == "" || pf == "" {
+		return false
+	}
+	return !strings.EqualFold(gh, pf)
+}
+
+func emitCIWarning(stderr io.Writer, msg string) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("GITHUB_ACTIONS")), "true") {
+		fmt.Fprintf(stderr, "::warning::[qctl] %s\n", msg)
+		return
+	}
+	fmt.Fprintf(stderr, "[qctl] warning: %s\n", msg)
+}
+
 func validateConfig(cfg *Config) error {
-	if strings.TrimSpace(cfg.APIURL) == "" {
-		return errors.New("api-url is required")
+	if err := ValidateSecureEndpoint(cfg.APIURL); err != nil {
+		return fmt.Errorf("api-url: %w", err)
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return errors.New("api-key is required")
@@ -241,9 +304,9 @@ func runChildCommand(ctx context.Context, command []string, cfg Config, stdout, 
 		cmd.Dir = cfg.WorkDir
 	}
 
-	env := os.Environ()
+	env := filterChildEnv(os.Environ())
 	if len(cfg.Env) > 0 {
-		env = append(env, cfg.Env...)
+		env = append(env, filterChildEnv(cfg.Env)...)
 	}
 	if cfg.ReportFormat == "playwright-json" && !hasEnvKey(env, "PLAYWRIGHT_JSON_OUTPUT_NAME") {
 		absPath := cfg.ReportPath
@@ -265,6 +328,21 @@ func runChildCommand(ctx context.Context, command []string, cfg Config, stdout, 
 		return exitErr.ExitCode(), nil
 	}
 	return 1, err
+}
+
+func filterChildEnv(entries []string) []string {
+	filtered := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		key := entry
+		if idx := strings.IndexByte(entry, '='); idx >= 0 {
+			key = entry[:idx]
+		}
+		if childRedactedEnvKeys[key] {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func hasEnvKey(env []string, key string) bool {

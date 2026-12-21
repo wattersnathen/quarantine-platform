@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"path"
 	"regexp"
 	"strings"
 
@@ -9,8 +8,9 @@ import (
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
 
-// SplitCanonicalName splits a server canonical_name ("Describe > Nested > title")
-// back into its describe hierarchy and test title.
+// SplitCanonicalName splits a legacy canonical_name ("Describe > Nested > title")
+// into describe hierarchy and test title. Prefer structured ManifestItem.DescribeHierarchy
+// and ManifestItem.TestTitle whenever available.
 func SplitCanonicalName(canonicalName string) ([]string, string) {
 	trimmed := strings.TrimSpace(canonicalName)
 	if trimmed == "" {
@@ -32,6 +32,24 @@ func SplitCanonicalName(canonicalName string) ([]string, string) {
 	return clean[:len(clean)-1], clean[len(clean)-1]
 }
 
+// resolveItemIdentity returns structured (describe_hierarchy, test_title) from a ManifestItem,
+// falling back to SplitCanonicalName only for legacy payloads missing test_title.
+func resolveItemIdentity(item ManifestItem) ([]string, string) {
+	if title := strings.TrimSpace(item.TestTitle); title != "" {
+		desc := make([]string, 0, len(item.DescribeHierarchy))
+		for _, d := range item.DescribeHierarchy {
+			if s := strings.TrimSpace(d); s != "" {
+				desc = append(desc, s)
+			}
+		}
+		if len(desc) == 0 {
+			return nil, title
+		}
+		return desc, title
+	}
+	return SplitCanonicalName(item.CanonicalName)
+}
+
 // PlanPlaywrightDiscoverySkip computes discovery-time --grep-invert exclusions for
 // Playwright test commands so skip-mode specs are excluded before execution and do
 // not clutter native Playwright reports with skipped rows.
@@ -44,9 +62,8 @@ func PlanPlaywrightDiscoverySkip(cmd []string, suite string, items []ManifestIte
 		normSuite = DefaultSuite
 	}
 
-	targetedProjects := extractPlaywrightProjects(cmd)
-	var patterns []string
-
+	// Collect all matching skip-mode items for this suite first.
+	var suiteSkipItems []ManifestItem
 	for _, item := range items {
 		if strings.TrimSpace(item.EnforcementMode) != "skip" {
 			continue
@@ -58,12 +75,31 @@ func PlanPlaywrightDiscoverySkip(cmd []string, suite string, items []ManifestIte
 		if itemSuite != normSuite {
 			continue
 		}
+		suiteSkipItems = append(suiteSkipItems, item)
+	}
+	if len(suiteSkipItems) == 0 {
+		return plan
+	}
 
+	// If the command narrows test discovery (explicit file filters, --shard, --grep,
+	// --last-failed, --only-changed), defer CLI discovery-time skip synthesis so we never
+	// fabricate skipped_by_manifest observations for unselected files/shards.
+	if filtered, reason := hasPlaywrightScopeFilter(cmd); filtered {
+		plan.DeferredItems = append(plan.DeferredItems, suiteSkipItems...)
+		plan.SkippedBecauseFiltered = true
+		plan.FilterReason = reason
+		return plan
+	}
+
+	targetedProjects, projectAmbiguous := extractPlaywrightProjects(cmd)
+	var patterns []string
+
+	for _, item := range suiteSkipItems {
 		variant := strings.TrimSpace(item.VariantKey)
 		if variant != "" && variant != "*" {
 			// Single-project skip item: only safe for CLI --grep-invert when the command
-			// targets that exact single project; otherwise defer so other browsers still run.
-			if len(targetedProjects) != 1 || targetedProjects[0] != variant {
+			// unambiguously targets that exact single project; otherwise defer so other browsers still run.
+			if projectAmbiguous || len(targetedProjects) != 1 || targetedProjects[0] != variant {
 				plan.DeferredItems = append(plan.DeferredItems, item)
 				continue
 			}
@@ -71,6 +107,7 @@ func PlanPlaywrightDiscoverySkip(cmd []string, suite string, items []ManifestIte
 
 		pat := buildPlaywrightSpecPattern(item)
 		if pat == "" {
+			plan.DeferredItems = append(plan.DeferredItems, item)
 			continue
 		}
 		plan.ExcludedItems = append(plan.ExcludedItems, item)
@@ -117,18 +154,17 @@ func SynthesizeSkippedObservations(excluded []ManifestItem, observed []report.Te
 		}
 		normFile := fingerprint.NormalizeFilePath(item.FilePath)
 		variant := strings.TrimSpace(item.VariantKey)
-		canon := strings.TrimSpace(item.CanonicalName)
+		desc, title := resolveItemIdentity(item)
+		if title == "" {
+			continue
+		}
+		canon := fingerprint.CanonicalName(desc, title)
 
 		if variant == "" || variant == "*" {
 			if seenAnyVariant[obsDedupKey(suite, normFile, canon, "*")] {
 				continue
 			}
 		} else if seen[obsDedupKey(suite, normFile, canon, variant)] {
-			continue
-		}
-
-		desc, title := SplitCanonicalName(canon)
-		if title == "" {
 			continue
 		}
 
@@ -148,9 +184,17 @@ func obsDedupKey(suite, filePath, canonicalName, variant string) string {
 	return suite + "\x00" + filePath + "\x00" + canonicalName + "\x00" + variant
 }
 
+// buildPlaywrightSpecPattern builds an exact Playwright --grep-invert regex for a single spec.
+// It strictly matches the exact normalized file_path (never falling back to basename so distinct
+// files sharing a basename can never be accidentally excluded) and permits optional Playwright
+// @tags after describe blocks and test titles.
 func buildPlaywrightSpecPattern(item ManifestItem) string {
-	desc, title := SplitCanonicalName(item.CanonicalName)
+	desc, title := resolveItemIdentity(item)
 	if title == "" {
+		return ""
+	}
+	normFile := fingerprint.NormalizeFilePath(item.FilePath)
+	if normFile == "" {
 		return ""
 	}
 
@@ -159,40 +203,125 @@ func buildPlaywrightSpecPattern(item ManifestItem) string {
 		segments = append(segments, regexp.QuoteMeta(d))
 	}
 	segments = append(segments, regexp.QuoteMeta(title))
-	titlePattern := strings.Join(segments, `\s+`)
 
-	normFile := fingerprint.NormalizeFilePath(item.FilePath)
-	if normFile == "" {
-		return `(?:^|\s)` + titlePattern + `(?:\s+@\S+)*$`
-	}
+	// Playwright inserts describe-level tags after describe titles and test-level tags
+	// at the end (e.g. "login.spec.ts Auth @smoke logs in @critical").
+	titlePattern := strings.Join(segments, `(?:\s+@\S+)*\s+`)
 
-	base := path.Base(normFile)
-	filePattern := regexp.QuoteMeta(normFile)
-	if base != "" && base != normFile && base != "." {
-		filePattern = `(?:` + regexp.QuoteMeta(normFile) + `|` + regexp.QuoteMeta(base) + `)`
-	}
-
-	// Matches Playwright's titlePath string: "<relative-or-base-file> <describe...> <title> [@tags...]".
-	return `(?:^|[\s/])` + filePattern + `\s+` + titlePattern + `(?:\s+@\S+)*$`
+	// Anchor strictly at start or whitespace (NOT '/') so "a/login.spec.ts" never matches "b/a/login.spec.ts"
+	// and "login.spec.ts" never matches "other/login.spec.ts".
+	return `(?:^|\s)` + regexp.QuoteMeta(normFile) + `\s+` + titlePattern + `(?:\s+@\S+)*$`
 }
 
-func extractPlaywrightProjects(cmd []string) []string {
-	var projects []string
+// extractPlaywrightProjects parses all --project values, including variadic forms such as
+// "--project webkit chromium" and repeated "--project=webkit --project=chromium".
+func extractPlaywrightProjects(cmd []string) (projects []string, ambiguous bool) {
 	for i := 0; i < len(cmd); i++ {
 		arg := cmd[i]
+		if arg == "--" {
+			break
+		}
 		switch {
-		case arg == "--project" && i+1 < len(cmd):
-			if p := strings.TrimSpace(cmd[i+1]); p != "" {
-				projects = append(projects, p)
+		case arg == "--project":
+			consumed := 0
+			for j := i + 1; j < len(cmd); j++ {
+				next := cmd[j]
+				if next == "--" || strings.HasPrefix(next, "-") {
+					break
+				}
+				if p := strings.TrimSpace(next); p != "" {
+					projects = append(projects, p)
+					consumed++
+				}
 			}
-			i++
+			if consumed == 0 {
+				ambiguous = true
+			}
+			i += consumed
 		case strings.HasPrefix(arg, "--project="):
-			if p := strings.TrimSpace(strings.TrimPrefix(arg, "--project=")); p != "" {
-				projects = append(projects, p)
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--project="))
+			if val == "" {
+				ambiguous = true
+			} else {
+				projects = append(projects, val)
 			}
 		}
 	}
-	return projects
+	return projects, ambiguous
+}
+
+// playwrightValueFlags enumerates Playwright CLI flags that consume a single following value token.
+var playwrightValueFlags = map[string]bool{
+	"--config":         true,
+	"-c":               true,
+	"--grep-invert":    true,
+	"--max-failures":   true,
+	"-x":               true,
+	"--output":         true,
+	"--repeat-each":    true,
+	"--reporter":       true,
+	"--retries":        true,
+	"--timeout":        true,
+	"--trace":          true,
+	"--tsconfig":       true,
+	"--workers":        true,
+	"-j":               true,
+	"--global-timeout": true,
+	"--ui-host":        true,
+	"--ui-port":        true,
+}
+
+// hasPlaywrightScopeFilter reports whether the command narrows discovery via --shard, --grep,
+// --last-failed, --only-changed, or positional file/test filters.
+func hasPlaywrightScopeFilter(cmd []string) (bool, string) {
+	startIdx := 0
+	for i, arg := range cmd {
+		if arg == "test" {
+			startIdx = i + 1
+			break
+		}
+	}
+	// If "test" wasn't found in cmd (e.g. a wrapper script), inspect from index 1.
+	if startIdx == 0 && len(cmd) > 1 {
+		startIdx = 1
+	}
+
+	for i := startIdx; i < len(cmd); i++ {
+		arg := cmd[i]
+		if arg == "--" {
+			if i+1 < len(cmd) {
+				return true, "positional test filter"
+			}
+			break
+		}
+		switch {
+		case arg == "--shard" || strings.HasPrefix(arg, "--shard="):
+			return true, "--shard"
+		case arg == "--grep" || arg == "-g" || strings.HasPrefix(arg, "--grep="):
+			return true, "--grep"
+		case arg == "--last-failed":
+			return true, "--last-failed"
+		case arg == "--only-changed" || strings.HasPrefix(arg, "--only-changed="):
+			return true, "--only-changed"
+		case arg == "--project":
+			// Skip all variadic project values.
+			for i+1 < len(cmd) && !strings.HasPrefix(cmd[i+1], "-") {
+				i++
+			}
+		case strings.HasPrefix(arg, "--project="):
+			continue
+		case playwrightValueFlags[arg]:
+			if i+1 < len(cmd) {
+				i++
+			}
+		case strings.HasPrefix(arg, "-"):
+			continue
+		default:
+			// Positional test file/directory/title filter (e.g. "tests/search.spec.ts").
+			return true, "positional test filter (" + arg + ")"
+		}
+	}
+	return false, ""
 }
 
 func injectOrMergeGrepInvert(cmd []string, skipExpr string) ([]string, string) {

@@ -141,17 +141,19 @@ type TestRunResult struct {
 }
 
 type TestSpec struct {
-	ID            uuid.UUID `json:"id"`
-	OrgID         uuid.UUID `json:"org_id"`
-	RepoID        uuid.UUID `json:"repo_id"`
-	TestKey       string    `json:"test_key"`
-	Suite         string    `json:"suite"`
-	FilePath      string    `json:"file_path"`
-	CanonicalName string    `json:"canonical_name"`
-	VariantKey    string    `json:"variant_key"`
-	OwnerTeam     string    `json:"owner_team"`
-	CurrentState  string    `json:"current_state"`
-	LastSeenAt    time.Time `json:"last_seen_at"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	ID                uuid.UUID `json:"id"`
+	OrgID             uuid.UUID `json:"org_id"`
+	RepoID            uuid.UUID `json:"repo_id"`
+	TestKey           string    `json:"test_key"`
+	Suite             string    `json:"suite"`
+	FilePath          string    `json:"file_path"`
+	CanonicalName     string    `json:"canonical_name"`
+	VariantKey        string    `json:"variant_key"`
+	OwnerTeam         string    `json:"owner_team"`
+	CurrentState      string    `json:"current_state"`
+	LastSeenAt        time.Time `json:"last_seen_at"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	DescribeHierarchy []string  `json:"describe_hierarchy"`
+	TestTitle         string    `json:"test_title"`
 }

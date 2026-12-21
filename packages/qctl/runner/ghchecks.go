@@ -12,12 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
 
 const (
 	maxGitHubAnnotationsPerRequest = 50
+	maxGitHubCheckFieldChars       = 65535
 	defaultGitHubChecksTimeout     = 5 * time.Second
 )
 
@@ -25,6 +27,7 @@ const (
 //   - failure annotations strictly for blocking failures (UNQUARANTINED_FAILURE / REGRESSION_ESCALATED_FAILURE)
 //   - warning annotations for QUARANTINED_DRIFT
 //   - zero noisy annotations for masked QUARANTINED_KNOWN flakes (placed in collapsed <details> in output.text)
+//   - output.summary and output.text strictly bounded to GitHub's 65,535-character limit
 func BuildCheckRunPayload(cfg GitHubChecksConfig, resp *IngestRunResponse, observations []report.TestObservation) CheckRunPayload {
 	checkName := strings.TrimSpace(cfg.CheckName)
 	if checkName == "" {
@@ -37,6 +40,15 @@ func BuildCheckRunPayload(cfg GitHubChecksConfig, resp *IngestRunResponse, obser
 	}
 
 	title, summary, text := FormatMarkdownSummary(resp, observations, cfg.DashboardURL)
+
+	var detailsURL string
+	if resp != nil && strings.TrimSpace(cfg.DashboardURL) != "" {
+		detailsURL = strings.TrimRight(strings.TrimSpace(cfg.DashboardURL), "/") + "/runs/" + resp.RunID.String()
+	}
+
+	summary = boundGitHubText(summary, maxGitHubCheckFieldChars, detailsURL)
+	text = boundGitHubText(text, maxGitHubCheckFieldChars, detailsURL)
+
 	blocking, _, drift, _ := classifyResults(resp, observations)
 
 	annotations := make([]CheckRunAnnotation, 0, len(blocking)+len(drift))
@@ -67,11 +79,6 @@ func BuildCheckRunPayload(cfg GitHubChecksConfig, resp *IngestRunResponse, obser
 		})
 	}
 
-	var detailsURL string
-	if resp != nil && strings.TrimSpace(cfg.DashboardURL) != "" {
-		detailsURL = strings.TrimRight(strings.TrimSpace(cfg.DashboardURL), "/") + "/runs/" + resp.RunID.String()
-	}
-
 	return CheckRunPayload{
 		Name:       checkName,
 		HeadSHA:    strings.TrimSpace(cfg.HeadSHA),
@@ -89,6 +96,8 @@ func BuildCheckRunPayload(cfg GitHubChecksConfig, resp *IngestRunResponse, obser
 
 // PublishCheckRun creates a GitHub Check Run (and batches additional annotations via
 // PATCH if there are more than GitHub's 50-annotation per-request cap).
+// When >50 annotations exist, the Check Run is created as in_progress and marked completed
+// only on the final PATCH so GitHub never displays a completed check with truncated annotations.
 // Callers treat errors as fail-open so GitHub API issues never override platform ci_verdict.
 func PublishCheckRun(
 	ctx context.Context,
@@ -117,30 +126,40 @@ func PublishCheckRun(
 	if apiURL == "" {
 		apiURL = DefaultGitHubAPIURL
 	}
-
-	client := &http.Client{Timeout: defaultGitHubChecksTimeout}
-	if httpClient != nil {
-		copied := *httpClient
-		if copied.Timeout <= 0 {
-			copied.Timeout = defaultGitHubChecksTimeout
-		}
-		client = &copied
+	if err := ValidateSecureEndpoint(apiURL); err != nil {
+		return 0, fmt.Errorf("invalid github api url: %w", err)
 	}
+
+	timeout := defaultGitHubChecksTimeout
+	if httpClient != nil && httpClient.Timeout > 0 {
+		timeout = httpClient.Timeout
+	}
+	client := newSafeHTTPClient(timeout, httpClient)
 
 	payload := BuildCheckRunPayload(cfg, resp, observations)
 	allAnnotations := payload.Output.Annotations
-	if len(allAnnotations) > maxGitHubAnnotationsPerRequest {
+	finalConclusion := payload.Conclusion
+
+	multiBatch := len(allAnnotations) > maxGitHubAnnotationsPerRequest
+	if multiBatch {
+		payload.Status = "in_progress"
+		payload.Conclusion = ""
 		payload.Output.Annotations = allAnnotations[:maxGitHubAnnotationsPerRequest]
 	}
 
-	checkRunID, err := sendCheckRunRequest(ctx, client, http.MethodPost, apiURL+"/repos/"+repo+"/check-runs", token, payload)
+	checkRunID, err := sendCheckRunRequest(ctx, client, http.MethodPost, apiURL+"/repos/"+repo+"/check-runs", token, payload, true)
 	if err != nil {
 		return 0, err
 	}
 
-	// Batch any remaining annotations via PATCH in chunks of 50.
+	if !multiBatch {
+		return checkRunID, nil
+	}
+
+	// Batch remaining annotations via PATCH in chunks of 50; mark completed on final batch.
 	for start := maxGitHubAnnotationsPerRequest; start < len(allAnnotations); start += maxGitHubAnnotationsPerRequest {
 		end := start + maxGitHubAnnotationsPerRequest
+		isLast := end >= len(allAnnotations)
 		if end > len(allAnnotations) {
 			end = len(allAnnotations)
 		}
@@ -152,6 +171,10 @@ func PublishCheckRun(
 				Annotations: allAnnotations[start:end],
 			},
 		}
+		if isLast {
+			patchPayload["status"] = "completed"
+			patchPayload["conclusion"] = finalConclusion
+		}
 		if _, err := sendCheckRunRequest(
 			ctx,
 			client,
@@ -159,6 +182,7 @@ func PublishCheckRun(
 			fmt.Sprintf("%s/repos/%s/check-runs/%d", apiURL, repo, checkRunID),
 			token,
 			patchPayload,
+			false,
 		); err != nil {
 			return checkRunID, err
 		}
@@ -167,7 +191,7 @@ func PublishCheckRun(
 	return checkRunID, nil
 }
 
-func sendCheckRunRequest(ctx context.Context, client *http.Client, method, endpoint, token string, body any) (int64, error) {
+func sendCheckRunRequest(ctx context.Context, client *http.Client, method, endpoint, token string, body any, requireID bool) (int64, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return 0, fmt.Errorf("marshal check run payload: %w", err)
@@ -199,8 +223,29 @@ func sendCheckRunRequest(ctx context.Context, client *http.Client, method, endpo
 	var created struct {
 		ID int64 `json:"id"`
 	}
-	_ = json.Unmarshal(respBody, &created)
+	if err := json.Unmarshal(respBody, &created); err != nil {
+		return 0, fmt.Errorf("decode check run response: %w", err)
+	}
+	if requireID && created.ID <= 0 {
+		return 0, fmt.Errorf("github checks API response missing positive check run id")
+	}
 	return created.ID, nil
+}
+
+func boundGitHubText(s string, maxChars int, detailsURL string) string {
+	if utf8.RuneCountInString(s) <= maxChars {
+		return s
+	}
+	notice := "\n\n_Truncated to fit GitHub's 65,535-character Check Run limit._"
+	if detailsURL != "" {
+		notice = fmt.Sprintf("\n\n_Truncated to fit GitHub's 65,535-character Check Run limit. [View full run](%s)._", detailsURL)
+	}
+	budget := maxChars - utf8.RuneCountInString(notice)
+	if budget < 0 {
+		budget = 0
+	}
+	runes := []rune(s)
+	return string(runes[:budget]) + notice
 }
 
 func buildAnnotationMessage(item IngestResultItem, obs *report.TestObservation, fallback string) string {

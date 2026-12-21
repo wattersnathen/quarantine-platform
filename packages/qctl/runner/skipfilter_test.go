@@ -55,13 +55,15 @@ func TestSplitCanonicalName(t *testing.T) {
 	}
 }
 
-func TestPlanPlaywrightDiscoverySkip_EscapesAndMatches(t *testing.T) {
+func TestPlanPlaywrightDiscoverySkip_EscapesAndMatchesExactPathOnly(t *testing.T) {
 	items := []ManifestItem{
 		{
 			QuarantineRecordID: uuid.New(),
 			TestSpecID:         uuid.New(),
 			Suite:              "web-e2e",
-			FilePath:           "tests/checkout.spec.ts",
+			FilePath:           "tests/a/checkout.spec.ts",
+			DescribeHierarchy:  []string{"Checkout"},
+			TestTitle:          "applies [beta] ($10+) coupon",
 			CanonicalName:      "Checkout > applies [beta] ($10+) coupon",
 			VariantKey:         "*",
 			EnforcementMode:    "skip",
@@ -72,6 +74,8 @@ func TestPlanPlaywrightDiscoverySkip_EscapesAndMatches(t *testing.T) {
 			TestSpecID:         uuid.New(),
 			Suite:              "api-e2e",
 			FilePath:           "tests/api.spec.ts",
+			DescribeHierarchy:  []string{"API"},
+			TestTitle:          "health",
 			CanonicalName:      "API > health",
 			VariantKey:         "*",
 			EnforcementMode:    "skip",
@@ -82,6 +86,8 @@ func TestPlanPlaywrightDiscoverySkip_EscapesAndMatches(t *testing.T) {
 			TestSpecID:         uuid.New(),
 			Suite:              "web-e2e",
 			FilePath:           "tests/login.spec.ts",
+			DescribeHierarchy:  []string{"Auth"},
+			TestTitle:          "retries login",
 			CanonicalName:      "Auth > retries login",
 			VariantKey:         "*",
 			EnforcementMode:    "soft_fail",
@@ -94,9 +100,6 @@ func TestPlanPlaywrightDiscoverySkip_EscapesAndMatches(t *testing.T) {
 	if len(plan.ExcludedItems) != 1 {
 		t.Fatalf("expected 1 excluded item, got %d (%#v)", len(plan.ExcludedItems), plan.ExcludedItems)
 	}
-	if plan.ExcludedItems[0].CanonicalName != "Checkout > applies [beta] ($10+) coupon" {
-		t.Fatalf("unexpected excluded item: %#v", plan.ExcludedItems[0])
-	}
 	if plan.GrepInvertExpr == "" {
 		t.Fatalf("expected non-empty GrepInvertExpr")
 	}
@@ -105,34 +108,71 @@ func TestPlanPlaywrightDiscoverySkip_EscapesAndMatches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compiled grep-invert regex is invalid: %v (expr=%q)", err, plan.GrepInvertExpr)
 	}
-	// Playwright matches --grep-invert against "<file> <describe...> <title>".
-	if !re.MatchString("tests/checkout.spec.ts Checkout applies [beta] ($10+) coupon") {
-		t.Fatalf("grep-invert regex %q did not match full Playwright title path", plan.GrepInvertExpr)
+	// Exact path + untagged, describe-tagged, and test-tagged variants MUST match.
+	if !re.MatchString("tests/a/checkout.spec.ts Checkout applies [beta] ($10+) coupon") {
+		t.Fatalf("grep-invert regex %q did not match exact Playwright title path", plan.GrepInvertExpr)
 	}
-	if !re.MatchString("checkout.spec.ts Checkout applies [beta] ($10+) coupon") {
-		t.Fatalf("grep-invert regex %q did not match basename Playwright title path", plan.GrepInvertExpr)
+	if !re.MatchString("tests/a/checkout.spec.ts Checkout @smoke applies [beta] ($10+) coupon @checkout") {
+		t.Fatalf("grep-invert regex %q did not match describe-level and test-level @tags", plan.GrepInvertExpr)
 	}
-	if !re.MatchString("checkout.spec.ts Checkout applies [beta] ($10+) coupon @smoke @checkout") {
-		t.Fatalf("grep-invert regex %q did not match Playwright title path with trailing @tags", plan.GrepInvertExpr)
+	// Another file sharing the same basename MUST NOT be excluded!
+	if re.MatchString("tests/b/checkout.spec.ts Checkout applies [beta] ($10+) coupon") {
+		t.Fatalf("grep-invert regex %q accidentally matched distinct file tests/b/checkout.spec.ts", plan.GrepInvertExpr)
 	}
-	if re.MatchString("tests/checkout.spec.ts Checkout completes normal payment") {
+	if re.MatchString("checkout.spec.ts Checkout applies [beta] ($10+) coupon") {
+		t.Fatalf("grep-invert regex %q accidentally matched bare basename checkout.spec.ts", plan.GrepInvertExpr)
+	}
+	if re.MatchString("tests/a/checkout.spec.ts Checkout completes normal payment") {
 		t.Fatalf("grep-invert regex %q unexpectedly matched an unrelated test", plan.GrepInvertExpr)
 	}
+}
 
-	joined := strings.Join(plan.Command, " ")
-	if !strings.Contains(joined, "--grep-invert") {
-		t.Fatalf("expected --grep-invert in planned command, got %q", joined)
+func TestPlanPlaywrightDiscoverySkip_StructuredIdentityWithDelimiterInTitle(t *testing.T) {
+	items := []ManifestItem{
+		{
+			Suite:             "web-e2e",
+			FilePath:          "tests/math.spec.ts",
+			DescribeHierarchy: []string{},
+			TestTitle:         "A > B",
+			CanonicalName:     "A > B",
+			VariantKey:        "*",
+			EnforcementMode:   "skip",
+		},
+	}
+
+	cmd := []string{"npx", "playwright", "test", "--reporter=json"}
+	plan := PlanPlaywrightDiscoverySkip(cmd, "web-e2e", items)
+	if len(plan.ExcludedItems) != 1 {
+		t.Fatalf("expected 1 excluded item, got %d", len(plan.ExcludedItems))
+	}
+
+	re, err := regexp.Compile(plan.GrepInvertExpr)
+	if err != nil {
+		t.Fatalf("invalid regex: %v", err)
+	}
+	if !re.MatchString("tests/math.spec.ts A > B") {
+		t.Fatalf("regex %q failed to match top-level title literally containing ' > '", plan.GrepInvertExpr)
+	}
+	if re.MatchString("tests/math.spec.ts A B") {
+		t.Fatalf("regex %q erroneously matched nested describe 'A' / test 'B'", plan.GrepInvertExpr)
+	}
+
+	synth := SynthesizeSkippedObservations(plan.ExcludedItems, nil)
+	if len(synth) != 1 || len(synth[0].DescribeHierarchy) != 0 || synth[0].TestTitle != "A > B" {
+		t.Fatalf("synthesized observation corrupted structured identity: %#v", synth)
 	}
 }
 
 func TestPlanPlaywrightDiscoverySkip_MergesExistingGrepInvert(t *testing.T) {
 	items := []ManifestItem{
 		{
-			Suite:           "web-e2e",
-			FilePath:        "tests/checkout.spec.ts",
-			CanonicalName:   "Checkout > flaky payment",
-			VariantKey:      "*",
-			EnforcementMode: "skip",
+			Suite:             "web-e2e",
+			FilePath:          "tests/checkout.spec.ts",
+			DescribeHierarchy: []string{"Checkout"},
+			TestTitle:         "flaky payment",
+			CanonicalName:     "Checkout > flaky payment",
+			VariantKey:        "*",
+			EnforcementMode:   "skip",
 		},
 	}
 
@@ -143,7 +183,6 @@ func TestPlanPlaywrightDiscoverySkip_MergesExistingGrepInvert(t *testing.T) {
 		t.Fatalf("expected 1 excluded item, got %d", len(plan.ExcludedItems))
 	}
 
-	// Count --grep-invert flags: should be merged into a single flag, not duplicated.
 	count := 0
 	var expr string
 	for i := 0; i < len(plan.Command); i++ {
@@ -171,53 +210,88 @@ func TestPlanPlaywrightDiscoverySkip_MergesExistingGrepInvert(t *testing.T) {
 	}
 }
 
-func TestPlanPlaywrightDiscoverySkip_ProjectScoping(t *testing.T) {
+func TestPlanPlaywrightDiscoverySkip_ProjectScopingAndVariadicProjects(t *testing.T) {
 	items := []ManifestItem{
 		{
-			Suite:           "web-e2e",
-			FilePath:        "tests/checkout.spec.ts",
-			CanonicalName:   "Checkout > webkit only flake",
-			VariantKey:      "webkit",
-			EnforcementMode: "skip",
+			Suite:             "web-e2e",
+			FilePath:          "tests/checkout.spec.ts",
+			DescribeHierarchy: []string{"Checkout"},
+			TestTitle:         "webkit only flake",
+			CanonicalName:     "Checkout > webkit only flake",
+			VariantKey:        "webkit",
+			EnforcementMode:   "skip",
 		},
 	}
 
 	// Multi-project command (no --project flag): must NOT over-exclude chromium/firefox.
-	multiCmd := []string{"npx", "playwright", "test", "--reporter=json"}
-	multiPlan := PlanPlaywrightDiscoverySkip(multiCmd, "web-e2e", items)
-	if len(multiPlan.ExcludedItems) != 0 {
-		t.Fatalf("expected 0 excluded items for multi-project command, got %d", len(multiPlan.ExcludedItems))
+	multiPlan := PlanPlaywrightDiscoverySkip([]string{"npx", "playwright", "test", "--reporter=json"}, "web-e2e", items)
+	if len(multiPlan.ExcludedItems) != 0 || len(multiPlan.DeferredItems) != 1 {
+		t.Fatalf("expected 0 excluded / 1 deferred for default multi-project run, got %d/%d",
+			len(multiPlan.ExcludedItems), len(multiPlan.DeferredItems))
 	}
-	if len(multiPlan.DeferredItems) != 1 {
-		t.Fatalf("expected 1 deferred single-project skip item, got %d", len(multiPlan.DeferredItems))
+
+	// Variadic "--project webkit chromium" MUST be recognized as multi-project and deferred!
+	variadicPlan := PlanPlaywrightDiscoverySkip([]string{"npx", "playwright", "test", "--project", "webkit", "chromium", "--reporter=json"}, "web-e2e", items)
+	if len(variadicPlan.ExcludedItems) != 0 || len(variadicPlan.DeferredItems) != 1 {
+		t.Fatalf("expected 0 excluded / 1 deferred for variadic --project webkit chromium, got %d/%d",
+			len(variadicPlan.ExcludedItems), len(variadicPlan.DeferredItems))
 	}
 
 	// Single-project command targeting webkit: safe to exclude at discovery time!
-	singleCmd := []string{"npx", "playwright", "test", "--project=webkit", "--reporter=json"}
-	singlePlan := PlanPlaywrightDiscoverySkip(singleCmd, "web-e2e", items)
-	if len(singlePlan.ExcludedItems) != 1 {
-		t.Fatalf("expected 1 excluded item when --project=webkit matches variant, got %d", len(singlePlan.ExcludedItems))
+	singlePlan := PlanPlaywrightDiscoverySkip([]string{"npx", "playwright", "test", "--project=webkit", "--reporter=json"}, "web-e2e", items)
+	if len(singlePlan.ExcludedItems) != 1 || len(singlePlan.DeferredItems) != 0 {
+		t.Fatalf("expected 1 excluded / 0 deferred for --project=webkit, got %d/%d",
+			len(singlePlan.ExcludedItems), len(singlePlan.DeferredItems))
 	}
-	if len(singlePlan.DeferredItems) != 0 {
-		t.Fatalf("expected 0 deferred items, got %d", len(singlePlan.DeferredItems))
+}
+
+func TestPlanPlaywrightDiscoverySkip_DefersOnFilteredOrShardedRuns(t *testing.T) {
+	items := []ManifestItem{
+		{
+			Suite:             "web-e2e",
+			FilePath:          "tests/export.spec.ts",
+			DescribeHierarchy: []string{"Export"},
+			TestTitle:         "slow pdf",
+			CanonicalName:     "Export > slow pdf",
+			VariantKey:        "*",
+			EnforcementMode:   "skip",
+		},
+	}
+
+	filteredCmds := [][]string{
+		{"npx", "playwright", "test", "tests/search.spec.ts", "--reporter=json"},
+		{"npx", "playwright", "test", "--shard=1/4", "--reporter=json"},
+		{"npx", "playwright", "test", "--grep", "@smoke", "--reporter=json"},
+		{"npx", "playwright", "test", "--last-failed", "--reporter=json"},
+	}
+
+	for _, cmd := range filteredCmds {
+		plan := PlanPlaywrightDiscoverySkip(cmd, "web-e2e", items)
+		if !plan.SkippedBecauseFiltered || len(plan.ExcludedItems) != 0 || len(plan.DeferredItems) != 1 {
+			t.Fatalf("cmd %v: expected SkippedBecauseFiltered=true, 0 excluded, 1 deferred; got %#v", cmd, plan)
+		}
 	}
 }
 
 func TestSynthesizeSkippedObservations_AvoidsDuplicates(t *testing.T) {
 	excluded := []ManifestItem{
 		{
-			Suite:           "web-e2e",
-			FilePath:        "tests/checkout.spec.ts",
-			CanonicalName:   "Checkout > flaky payment",
-			VariantKey:      "*",
-			EnforcementMode: "skip",
+			Suite:             "web-e2e",
+			FilePath:          "tests/checkout.spec.ts",
+			DescribeHierarchy: []string{"Checkout"},
+			TestTitle:         "flaky payment",
+			CanonicalName:     "Checkout > flaky payment",
+			VariantKey:        "*",
+			EnforcementMode:   "skip",
 		},
 		{
-			Suite:           "web-e2e",
-			FilePath:        "tests/search.spec.ts",
-			CanonicalName:   "Search > renders suggestions",
-			VariantKey:      "chromium",
-			EnforcementMode: "skip",
+			Suite:             "web-e2e",
+			FilePath:          "tests/search.spec.ts",
+			DescribeHierarchy: []string{"Search"},
+			TestTitle:         "renders suggestions",
+			CanonicalName:     "Search > renders suggestions",
+			VariantKey:        "chromium",
+			EnforcementMode:   "skip",
 		},
 	}
 

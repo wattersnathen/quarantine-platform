@@ -40,28 +40,29 @@ type GitHubChecksConfig struct {
 
 // Config configures a single qctl run invocation.
 type Config struct {
-	APIURL           string
-	APIKey           string
-	RepoID           uuid.UUID
-	ReportFormat     string
-	ReportPath       string
-	Suite            string
-	RunType          string
-	Branch           string
-	CommitSHA        string
-	PRNumber         *int32
-	GithubRunID      string
-	SkipManifest     bool
-	APITimeout       time.Duration
-	Command          []string
-	WorkDir          string
-	Env              []string
-	Stdout           io.Writer
-	Stderr           io.Writer
-	StepSummaryPath  string
-	GitHubOutputPath string
-	GitHubChecks     GitHubChecksConfig
-	HTTPClient       *http.Client
+	APIURL            string
+	APIKey            string
+	RepoID            uuid.UUID
+	ReportFormat      string
+	ReportPath        string
+	Suite             string
+	RunType           string
+	Branch            string
+	CommitSHA         string
+	PRNumber          *int32
+	GithubRunID       string
+	SkipManifest      bool
+	FailOnClientError bool
+	APITimeout        time.Duration
+	Command           []string
+	WorkDir           string
+	Env               []string
+	Stdout            io.Writer
+	Stderr            io.Writer
+	StepSummaryPath   string
+	GitHubOutputPath  string
+	GitHubChecks      GitHubChecksConfig
+	HTTPClient        *http.Client
 }
 
 // ManifestItem mirrors GET /api/v1/repos/{id}/quarantine-manifest items.
@@ -71,6 +72,8 @@ type ManifestItem struct {
 	TestKey            string    `json:"test_key"`
 	Suite              string    `json:"suite"`
 	FilePath           string    `json:"file_path"`
+	DescribeHierarchy  []string  `json:"describe_hierarchy,omitempty"`
+	TestTitle          string    `json:"test_title,omitempty"`
 	CanonicalName      string    `json:"canonical_name"`
 	VariantKey         string    `json:"variant_key"`
 	CurrentState       string    `json:"current_state"`
@@ -79,10 +82,11 @@ type ManifestItem struct {
 
 // ManifestResponse mirrors GET /api/v1/repos/{id}/quarantine-manifest.
 type ManifestResponse struct {
-	RepoID          uuid.UUID      `json:"repo_id"`
-	ManifestVersion string         `json:"manifest_version"`
-	GeneratedAt     time.Time      `json:"generated_at"`
-	Items           []ManifestItem `json:"items"`
+	RepoID             uuid.UUID      `json:"repo_id"`
+	RepoGithubFullName string         `json:"repo_github_full_name"`
+	ManifestVersion    string         `json:"manifest_version"`
+	GeneratedAt        time.Time      `json:"generated_at"`
+	Items              []ManifestItem `json:"items"`
 }
 
 // IngestRunRequest mirrors POST /api/v1/ingest/runs.
@@ -135,6 +139,7 @@ type PolicyOverridesSummary struct {
 type IngestRunResponse struct {
 	RunID                 uuid.UUID              `json:"run_id"`
 	RepoID                uuid.UUID              `json:"repo_id"`
+	RepoGithubFullName    string                 `json:"repo_github_full_name"`
 	CIVerdict             string                 `json:"ci_verdict"`
 	ManifestVersion       *string                `json:"manifest_version"`
 	PolicyOverridesActive PolicyOverridesSummary `json:"policy_overrides_active"`
@@ -145,10 +150,12 @@ type IngestRunResponse struct {
 
 // SkipPlan describes the discovery-time exclusions applied to a test runner command.
 type SkipPlan struct {
-	Command        []string
-	ExcludedItems  []ManifestItem
-	DeferredItems  []ManifestItem // skip items not safely isolatable by CLI --grep-invert (e.g. single-project skip in multi-project run)
-	GrepInvertExpr string
+	Command                []string
+	ExcludedItems          []ManifestItem
+	DeferredItems          []ManifestItem // skip items not safely isolatable by CLI --grep-invert (e.g. single-project skip in multi-project run or filtered/sharded run)
+	SkippedBecauseFiltered bool
+	FilterReason           string
+	GrepInvertExpr         string
 }
 
 // RunOutcome captures the full result of Execute(ctx, cfg).
@@ -187,7 +194,7 @@ type CheckRunPayload struct {
 	Name       string         `json:"name"`
 	HeadSHA    string         `json:"head_sha"`
 	Status     string         `json:"status"`
-	Conclusion string         `json:"conclusion"`
+	Conclusion string         `json:"conclusion,omitempty"`
 	DetailsURL string         `json:"details_url,omitempty"`
 	Output     CheckRunOutput `json:"output"`
 }

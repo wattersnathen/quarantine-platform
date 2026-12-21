@@ -23,8 +23,18 @@ func TestSplitCommandLine(t *testing.T) {
 			want:  []string{"npx", "playwright", "test", "--grep-invert", "@manual|@wip", "--project", "Mobile Safari"},
 		},
 		{
+			name:  "preserves regex backslashes inside double quotes",
+			input: `npx playwright test --grep "checkout\s+payment\d+\.spec" --grep-invert "a\"b\\c"`,
+			want:  []string{"npx", "playwright", "test", "--grep", `checkout\s+payment\d+\.spec`, "--grep-invert", `a"b\c`},
+		},
+		{
 			name:    "unterminated quote returns error",
 			input:   `npx playwright test --grep "unterminated`,
+			wantErr: true,
+		},
+		{
+			name:    "unterminated double-quote escape returns error",
+			input:   `npx playwright test --grep "trailing\`,
 			wantErr: true,
 		},
 	}

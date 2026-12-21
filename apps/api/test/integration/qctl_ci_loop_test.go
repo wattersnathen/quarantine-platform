@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/packages/qctl/runner"
 )
 
@@ -267,7 +269,7 @@ func TestQCTL_DiscoveryTimeSkipExclusionAndManifestVersion(t *testing.T) {
 	_, userKey := seedAPIKey(t, org.ID, nil, "admin", "user", []string{"quarantine:read", "quarantine:write", "quarantine:approve"})
 	_, ciKey := seedAPIKey(t, org.ID, &repoID, "ci-runner", "ci", []string{"quarantine:read", quarantine.ScopeRunsIngest})
 
-	// Quarantine "Export > slow pdf generation" in skip mode across all projects ("*").
+	// Quarantine "Export > slow pdf generation" AND top-level "A > B" (literal delimiter in title!) in skip mode.
 	resp, body := doJSONRequest(t, http.MethodPost, "/api/v1/quarantines", userKey, map[string]any{
 		"action":           "quarantine",
 		"repo_id":          repoID,
@@ -284,6 +286,23 @@ func TestQCTL_DiscoveryTimeSkipExclusionAndManifestVersion(t *testing.T) {
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create skip quarantine status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp2, body2 := doJSONRequest(t, http.MethodPost, "/api/v1/quarantines", userKey, map[string]any{
+		"action":           "quarantine",
+		"repo_id":          repoID,
+		"enforcement_mode": "skip",
+		"reason_summary":   "Title with literal delimiter",
+		"owner_handle":     "@export-team",
+		"identity": map[string]any{
+			"suite":              "web-e2e",
+			"file_path":          "tests/export.spec.ts",
+			"describe_hierarchy": []string{},
+			"test_title":         "A > B",
+			"variant":            "*",
+		},
+	})
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("create delimiter-title skip quarantine status=%d body=%s", resp2.StatusCode, string(body2))
 	}
 
 	argsCapturePath := filepath.Join(t.TempDir(), "captured-args.txt")
@@ -334,41 +353,79 @@ exit 0`, argsCapturePath, pwJSON))
 	if outcome.ManifestVersion == "" {
 		t.Fatalf("expected non-empty ManifestVersion")
 	}
-	if outcome.SkippedByManifestCount != 1 {
-		t.Fatalf("SkippedByManifestCount = %d, want 1", outcome.SkippedByManifestCount)
+	if outcome.SkippedByManifestCount != 2 {
+		t.Fatalf("SkippedByManifestCount = %d, want 2", outcome.SkippedByManifestCount)
 	}
-	if outcome.IngestResponse == nil || outcome.IngestResponse.Summary.SkippedByManifest != 1 || outcome.IngestResponse.Summary.Skipped != 0 {
-		t.Fatalf("expected 1 skipped_by_manifest and 0 native skipped rows, got %#v", outcome.IngestResponse)
+	if outcome.IngestResponse == nil || outcome.IngestResponse.Summary.SkippedByManifest != 2 || outcome.IngestResponse.Summary.Skipped != 0 {
+		t.Fatalf("expected 2 skipped_by_manifest and 0 native skipped rows, got %#v", outcome.IngestResponse)
 	}
 	if outcome.IngestResponse.ManifestVersion == nil || *outcome.IngestResponse.ManifestVersion != outcome.ManifestVersion {
 		t.Fatalf("expected server response to echo manifest_version %q, got %#v", outcome.ManifestVersion, outcome.IngestResponse.ManifestVersion)
 	}
 
-	// Verify --grep-invert was actually injected into the runner arguments!
+	// Verify --grep-invert was actually injected into the runner arguments for both specs!
 	capturedArgsBytes, err := os.ReadFile(argsCapturePath)
 	if err != nil {
 		t.Fatalf("read captured args: %v", err)
 	}
 	capturedArgs := string(capturedArgsBytes)
-	if !strings.Contains(capturedArgs, "--grep-invert") || !strings.Contains(capturedArgs, "slow pdf generation") {
-		t.Fatalf("expected --grep-invert with skipped spec in runner args, got:\n%s", capturedArgs)
+	if !strings.Contains(capturedArgs, "--grep-invert") || !strings.Contains(capturedArgs, "slow pdf generation") || !strings.Contains(capturedArgs, "A > B") {
+		t.Fatalf("expected --grep-invert with both skipped specs in runner args, got:\n%s", capturedArgs)
+	}
+
+	// Also verify run_type=burn_in NEVER applies skip manifest exclusion automatically!
+	burnInArgsPath := filepath.Join(t.TempDir(), "burnin-args.txt")
+	burnInScript := writeHelperScript(t, fmt.Sprintf(`printf '%%s\n' "$@" > %q
+cat <<'EOF' > "$PLAYWRIGHT_JSON_OUTPUT_NAME"
+%s
+EOF
+exit 0`, burnInArgsPath, pwJSON))
+	var bOut, bErr bytes.Buffer
+	burnInOutcome, err := runner.Execute(context.Background(), runner.Config{
+		APIURL:       sharedEnv.server.URL,
+		APIKey:       ciKey,
+		RepoID:       repoID,
+		ReportFormat: "playwright-json",
+		ReportPath:   filepath.Join(t.TempDir(), "burnin.json"),
+		Suite:        "web-e2e",
+		RunType:      "burn_in",
+		SkipManifest: true,
+		APITimeout:   3 * time.Second,
+		Command:      []string{burnInScript, "playwright", "test", "--reporter=json"},
+		Stdout:       &bOut,
+		Stderr:       &bErr,
+	})
+	if err != nil || burnInOutcome.SkippedByManifestCount != 0 {
+		t.Fatalf("burn_in run should not apply skip manifest: err=%v outcome=%#v", err, burnInOutcome)
+	}
+	burnInArgs, _ := os.ReadFile(burnInArgsPath)
+	if strings.Contains(string(burnInArgs), "--grep-invert") {
+		t.Fatalf("burn_in run should not receive --grep-invert: %s", string(burnInArgs))
 	}
 }
 
 func TestQCTL_LogsActivePolicyOverridesAndRespectsDriftBlocksCI(t *testing.T) {
 	org := seedOrg(t, "qctl-policy")
-	var repoID uuid.UUID
-	err := sharedEnv.adminPool.QueryRow(
-		context.Background(),
-		`INSERT INTO repositories (org_id, github_full_name, policy_config)
-		 VALUES ($1, $2, '{"drift_blocks_ci": true, "burn_in_runs": 5}'::jsonb)
-		 RETURNING id`,
-		org.ID, "acme/web-strict",
-	).Scan(&repoID)
-	if err != nil {
-		t.Fatalf("seed strict repo: %v", err)
+	_, userKey := seedAPIKey(t, org.ID, nil, "admin", "user", []string{"repos:write", "quarantine:read", "quarantine:write", "quarantine:approve"})
+
+	// Create strict repo through the real tenant-scoped HTTP API (app_user + WithTenantTx).
+	repoResp, repoBody := doJSONRequest(t, http.MethodPost, "/api/v1/repos", userKey, map[string]any{
+		"github_full_name": "acme/web-strict",
+		"policy_config": map[string]any{
+			"drift_blocks_ci": true,
+			"burn_in_runs":    5,
+		},
+	})
+	if repoResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create strict repo status=%d body=%s", repoResp.StatusCode, string(repoBody))
 	}
-	_, userKey := seedAPIKey(t, org.ID, nil, "admin", "user", []string{"quarantine:read", "quarantine:write", "quarantine:approve"})
+	var createdRepo struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if err := json.Unmarshal(repoBody, &createdRepo); err != nil {
+		t.Fatalf("decode strict repo: %v", err)
+	}
+	repoID := createdRepo.ID
 	_, ciKey := seedAPIKey(t, org.ID, &repoID, "ci-runner", "ci", []string{"quarantine:read", quarantine.ScopeRunsIngest})
 
 	// Quarantine with TimeoutError signature.
@@ -534,10 +591,28 @@ exit 0`, pwJSON))
 		}
 	})
 
-	t.Run("Runner crash before producing report preserves native exit code and ignores stale file", func(t *testing.T) {
+	t.Run("Runner crash before producing report preserves native exit code and ignores stale passing file", func(t *testing.T) {
+		org := seedOrg(t, "qctl-stale")
+		realRepoID := seedRepo(t, org.ID, "acme/stale-repo")
+		_, ciKey := seedAPIKey(t, org.ID, &realRepoID, "ci", "ci", []string{"quarantine:read", quarantine.ScopeRunsIngest})
+
 		reportPath := filepath.Join(t.TempDir(), "results.json")
-		// Pre-write a stale passing report from a previous run; qctl MUST remove it before running!
-		if err := os.WriteFile(reportPath, []byte(fakePlaywrightReport(`{}`)), 0o644); err != nil {
+		// Pre-write a valid PASSING report from a previous run with a valid CI key:
+		// if stale-file removal were skipped, qctl would ingest this stale report and return exit 0!
+		stalePassJSON := fakePlaywrightReport(`{
+			"title": "tests/ok.spec.ts",
+			"file": "tests/ok.spec.ts",
+			"suites": [{
+				"title": "OK",
+				"file": "tests/ok.spec.ts",
+				"specs": [{
+					"title": "passes",
+					"file": "tests/ok.spec.ts",
+					"tests": [{"projectName": "chromium", "expectedStatus": "passed", "status": "expected", "results": [{"status": "passed", "duration": 20}]}]
+				}]
+			}]
+		}`)
+		if err := os.WriteFile(reportPath, []byte(stalePassJSON), 0o644); err != nil {
 			t.Fatalf("write stale report: %v", err)
 		}
 
@@ -546,8 +621,8 @@ exit 0`, pwJSON))
 		var stdout, stderr bytes.Buffer
 		outcome, err := runner.Execute(context.Background(), runner.Config{
 			APIURL:       sharedEnv.server.URL,
-			APIKey:       "qtk_live_dummy",
-			RepoID:       repoID,
+			APIKey:       ciKey,
+			RepoID:       realRepoID,
 			ReportFormat: "playwright-json",
 			ReportPath:   reportPath,
 			Suite:        "web-e2e",
@@ -560,8 +635,62 @@ exit 0`, pwJSON))
 		if err != nil {
 			t.Fatalf("crash fail-open should not return fatal error, got: %v", err)
 		}
-		if !outcome.FailOpen || outcome.ExitCode != 1 {
-			t.Fatalf("expected FailOpen=true and ExitCode=1 on missing report, got %#v", outcome)
+		if !outcome.FailOpen || outcome.ExitCode != 1 || outcome.IngestResponse != nil {
+			t.Fatalf("expected FailOpen=true, ExitCode=1, and no stale ingestion, got %#v", outcome)
+		}
+	})
+
+	t.Run("Unremovable stale report skips ingestion and preserves native exit code", func(t *testing.T) {
+		org := seedOrg(t, "qctl-unremovable")
+		realRepoID := seedRepo(t, org.ID, "acme/unremovable-repo")
+		_, ciKey := seedAPIKey(t, org.ID, &realRepoID, "ci", "ci", []string{"quarantine:read", quarantine.ScopeRunsIngest})
+
+		roDir := filepath.Join(t.TempDir(), "readonly")
+		if err := os.MkdirAll(roDir, 0o755); err != nil {
+			t.Fatalf("mkdir readonly: %v", err)
+		}
+		reportPath := filepath.Join(roDir, "results.json")
+		stalePassJSON := fakePlaywrightReport(`{
+			"title": "tests/ok.spec.ts",
+			"file": "tests/ok.spec.ts",
+			"suites": [{
+				"title": "OK",
+				"file": "tests/ok.spec.ts",
+				"specs": [{
+					"title": "passes",
+					"file": "tests/ok.spec.ts",
+					"tests": [{"projectName": "chromium", "expectedStatus": "passed", "status": "expected", "results": [{"status": "passed", "duration": 20}]}]
+				}]
+			}]
+		}`)
+		if err := os.WriteFile(reportPath, []byte(stalePassJSON), 0o644); err != nil {
+			t.Fatalf("write stale report: %v", err)
+		}
+		if err := os.Chmod(roDir, 0o500); err != nil {
+			t.Fatalf("chmod readonly dir: %v", err)
+		}
+		defer os.Chmod(roDir, 0o755)
+
+		script := writeHelperScript(t, `exit 1`)
+		var stdout, stderr bytes.Buffer
+		outcome, err := runner.Execute(context.Background(), runner.Config{
+			APIURL:       sharedEnv.server.URL,
+			APIKey:       ciKey,
+			RepoID:       realRepoID,
+			ReportFormat: "playwright-json",
+			ReportPath:   reportPath,
+			Suite:        "web-e2e",
+			SkipManifest: false,
+			APITimeout:   2 * time.Second,
+			Command:      []string{script},
+			Stdout:       &stdout,
+			Stderr:       &stderr,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !outcome.FailOpen || outcome.ExitCode != 1 || outcome.IngestResponse != nil {
+			t.Fatalf("expected FailOpen=true, ExitCode=1, and no stale ingestion when os.Remove fails, got %#v", outcome)
 		}
 	})
 
@@ -710,10 +839,17 @@ exit 1`, argsCapturePath, pwJSON))
 		t.Fatalf("Org B spec name leaked into Org A runner args: %s", string(capturedArgs))
 	}
 
-	// Verify zero test_runs were written for Org B by Org A.
+	// Verify zero test_runs were written for Org B by Org A using app_user + WithTenantTx (Invariants #2/#3).
+	orgBCtx := tenant.WithContext(context.Background(), tenant.Context{
+		OrgID:     orgB.ID,
+		ActorID:   "verifier",
+		ActorType: tenant.ActorTypeUser,
+	})
 	var runCount int
-	if err := sharedEnv.adminPool.QueryRow(context.Background(), `SELECT count(*) FROM test_runs WHERE repo_id = $1`, repoB).Scan(&runCount); err != nil {
-		t.Fatalf("count org B runs: %v", err)
+	if err := tenant.WithTenantTx(orgBCtx, sharedEnv.appPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(orgBCtx, `SELECT count(*) FROM test_runs WHERE repo_id = $1`, repoB).Scan(&runCount)
+	}); err != nil {
+		t.Fatalf("count org B runs via WithTenantTx: %v", err)
 	}
 	if runCount != 0 {
 		t.Fatalf("expected 0 test_runs in Org B, got %d", runCount)
@@ -721,4 +857,139 @@ exit 1`, argsCapturePath, pwJSON))
 
 	// Sanity reference to quarantine package to keep FilePath DTO contract verified.
 	_ = quarantine.IngestResultItem{FilePath: "tests/secret.spec.ts"}
+}
+
+func TestQCTL_SecurityIsolationRepoBindingAndStrictClientError(t *testing.T) {
+	org := seedOrg(t, "qctl-sec")
+	repoID := seedRepo(t, org.ID, "acme/real-repo")
+	_, ciKey := seedAPIKey(t, org.ID, &repoID, "ci-runner", "ci", []string{"quarantine:read", quarantine.ScopeRunsIngest})
+	_, readOnlyKey := seedAPIKey(t, org.ID, &repoID, "readonly", "ci", []string{"quarantine:read"})
+
+	passJSON := fakePlaywrightReport(`{
+		"title": "tests/ok.spec.ts",
+		"file": "tests/ok.spec.ts",
+		"suites": [{
+			"title": "OK",
+			"file": "tests/ok.spec.ts",
+			"specs": [{
+				"title": "passes",
+				"file": "tests/ok.spec.ts",
+				"tests": [{"projectName": "chromium", "expectedStatus": "passed", "status": "expected", "results": [{"status": "passed", "duration": 25}]}]
+			}]
+		}]
+	}`)
+
+	t.Run("Child process does not inherit QUARANTINE_API_KEY or QUARANTINE_GITHUB_TOKEN", func(t *testing.T) {
+		t.Setenv("QUARANTINE_API_KEY", "qtk_live_child_must_not_see")
+		t.Setenv("QUARANTINE_GITHUB_TOKEN", "ghs_child_must_not_see")
+
+		envDumpPath := filepath.Join(t.TempDir(), "child-env.txt")
+		reportPath := filepath.Join(t.TempDir(), "results.json")
+		script := writeHelperScript(t, fmt.Sprintf(`env > %q
+cat <<'EOF' > "$PLAYWRIGHT_JSON_OUTPUT_NAME"
+%s
+EOF
+exit 0`, envDumpPath, passJSON))
+
+		var stdout, stderr bytes.Buffer
+		outcome, err := runner.Execute(context.Background(), runner.Config{
+			APIURL:       sharedEnv.server.URL,
+			APIKey:       ciKey,
+			RepoID:       repoID,
+			ReportFormat: "playwright-json",
+			ReportPath:   reportPath,
+			Suite:        "web-e2e",
+			SkipManifest: false,
+			APITimeout:   3 * time.Second,
+			Command:      []string{script},
+			Stdout:       &stdout,
+			Stderr:       &stderr,
+		})
+		if err != nil || outcome.ExitCode != 0 {
+			t.Fatalf("unexpected failure: err=%v outcome=%#v", err, outcome)
+		}
+		childEnvBytes, err := os.ReadFile(envDumpPath)
+		if err != nil {
+			t.Fatalf("read child env: %v", err)
+		}
+		childEnv := string(childEnvBytes)
+		if strings.Contains(childEnv, "QUARANTINE_API_KEY=") || strings.Contains(childEnv, "QUARANTINE_GITHUB_TOKEN=") {
+			t.Fatalf("qctl secrets leaked into child process environment:\n%s", childEnv)
+		}
+	})
+
+	t.Run("Mismatched GitHub repository blocks Check Run publication", func(t *testing.T) {
+		ghCalled := false
+		ghStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ghCalled = true
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 999})
+		}))
+		defer ghStub.Close()
+
+		reportPath := filepath.Join(t.TempDir(), "results.json")
+		script := writeHelperScript(t, fmt.Sprintf(`cat <<'EOF' > "$PLAYWRIGHT_JSON_OUTPUT_NAME"
+%s
+EOF
+exit 0`, passJSON))
+
+		var stdout, stderr bytes.Buffer
+		outcome, err := runner.Execute(context.Background(), runner.Config{
+			APIURL:       sharedEnv.server.URL,
+			APIKey:       ciKey,
+			RepoID:       repoID,
+			ReportFormat: "playwright-json",
+			ReportPath:   reportPath,
+			Suite:        "web-e2e",
+			CommitSHA:    "deadbeef",
+			SkipManifest: false,
+			APITimeout:   3 * time.Second,
+			Command:      []string{script},
+			Stdout:       &stdout,
+			Stderr:       &stderr,
+			GitHubChecks: runner.GitHubChecksConfig{
+				Enabled:    true,
+				APIURL:     ghStub.URL,
+				Token:      "ghs_stub",
+				Repository: "acme/wrong-repo", // Mismatches platform's acme/real-repo!
+				HeadSHA:    "deadbeef",
+			},
+		})
+		if err != nil || outcome.ExitCode != 0 {
+			t.Fatalf("unexpected failure: err=%v outcome=%#v", err, outcome)
+		}
+		if ghCalled || outcome.CheckRunPublished {
+			t.Fatalf("Check Run MUST NOT be published when GitHub repo mismatches platform repo")
+		}
+	})
+
+	t.Run("FailOnClientError fails closed on HTTP 403 refusal", func(t *testing.T) {
+		reportPath := filepath.Join(t.TempDir(), "results.json")
+		script := writeHelperScript(t, fmt.Sprintf(`cat <<'EOF' > "$PLAYWRIGHT_JSON_OUTPUT_NAME"
+%s
+EOF
+exit 0`, passJSON))
+
+		var stdout, stderr bytes.Buffer
+		outcome, err := runner.Execute(context.Background(), runner.Config{
+			APIURL:            sharedEnv.server.URL,
+			APIKey:            readOnlyKey, // Missing runs:ingest -> 403!
+			RepoID:            repoID,
+			ReportFormat:      "playwright-json",
+			ReportPath:        reportPath,
+			Suite:             "web-e2e",
+			SkipManifest:      false,
+			FailOnClientError: true,
+			APITimeout:        3 * time.Second,
+			Command:           []string{script},
+			Stdout:            &stdout,
+			Stderr:            &stderr,
+		})
+		if err != nil {
+			t.Fatalf("unexpected fatal error: %v", err)
+		}
+		if outcome.FailOpen || outcome.ExitCode == 0 {
+			t.Fatalf("expected FailOpen=false and non-zero ExitCode on 403 with FailOnClientError=true, got %#v", outcome)
+		}
+	})
 }

@@ -7,22 +7,20 @@ import (
 )
 
 // SplitCommandLine splits a command string into argv tokens respecting single quotes,
-// double quotes, and backslash escapes, without invoking a shell (preventing shell injection).
+// double quotes, and POSIX backslash escapes, without invoking a shell.
+//
+// Inside double quotes, backslashes escape only '"', '\', '$', and '`' (and newline),
+// preserving regex escape sequences such as \s, \d, and \. unchanged.
 func SplitCommandLine(input string) ([]string, error) {
+	runes := []rune(input)
 	var args []string
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
-	escaped := false
 	hasToken := false
 
-	for _, r := range input {
-		if escaped {
-			cur.WriteRune(r)
-			escaped = false
-			hasToken = true
-			continue
-		}
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
 
 		if inSingle {
 			if r == '\'' {
@@ -39,7 +37,19 @@ func SplitCommandLine(input string) ([]string, error) {
 			case '"':
 				inDouble = false
 			case '\\':
-				escaped = true
+				if i+1 >= len(runes) {
+					return nil, fmt.Errorf("unterminated escape in double-quoted string")
+				}
+				next := runes[i+1]
+				switch next {
+				case '"', '\\', '$', '`':
+					cur.WriteRune(next)
+					i++
+				case '\n':
+					i++
+				default:
+					cur.WriteRune('\\')
+				}
 			default:
 				cur.WriteRune(r)
 			}
@@ -49,7 +59,11 @@ func SplitCommandLine(input string) ([]string, error) {
 
 		switch {
 		case r == '\\':
-			escaped = true
+			if i+1 >= len(runes) {
+				return nil, fmt.Errorf("unterminated escape in command string")
+			}
+			cur.WriteRune(runes[i+1])
+			i++
 			hasToken = true
 		case r == '\'':
 			inSingle = true
@@ -69,8 +83,8 @@ func SplitCommandLine(input string) ([]string, error) {
 		}
 	}
 
-	if escaped || inSingle || inDouble {
-		return nil, fmt.Errorf("unterminated quote or escape in command string")
+	if inSingle || inDouble {
+		return nil, fmt.Errorf("unterminated quote in command string")
 	}
 	if hasToken {
 		args = append(args, cur.String())
