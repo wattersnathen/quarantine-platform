@@ -1,0 +1,128 @@
+name: "Quarantine Guard (qctl)"
+description: "Zero-friction CI wrapper for Playwright and JUnit suites backed by the Quarantine Platform (soft_fail masking, discovery-time skip exclusion, fail-open safety, and GitHub Check Run annotations)."
+
+inputs:
+  quarantine-api-url:
+    description: "Base URL of the Quarantine Platform API (e.g. https://api.quarantine.example)"
+    required: true
+  quarantine-api-key:
+    description: "Repo-scoped CI API key (qtk_live_...)"
+    required: true
+  repo-id:
+    description: "Quarantine Platform Repository UUID"
+    required: true
+  command:
+    description: "Test runner command to execute (e.g. npx playwright test --reporter=json)"
+    required: true
+  report-format:
+    description: "Test report format: playwright-json | junit"
+    required: false
+    default: "playwright-json"
+  report-path:
+    description: "Path where the test runner writes its report file"
+    required: false
+    default: "test-results/results.json"
+  suite:
+    description: "Logical test suite name (e.g. web-e2e)"
+    required: false
+    default: "default"
+  run-type:
+    description: "Run classification: ci | quarantine_rerun | burn_in | diagnose"
+    required: false
+    default: "ci"
+  skip-manifest:
+    description: "Fetch server-issued skip manifest pre-run for discovery-time Playwright exclusion"
+    required: false
+    default: "true"
+  api-timeout:
+    description: "Strict platform API timeout before failing open (default: 3s)"
+    required: false
+    default: "3s"
+  github-checks:
+    description: "Publish a GitHub Check Run with blocking annotations and collapsed masked flakes"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub App installation token or GITHUB_TOKEN with checks:write permission"
+    required: false
+    default: "${{ github.token }}"
+  github-check-name:
+    description: "Name of the published GitHub Check Run"
+    required: false
+    default: "Quarantine Guard"
+  dashboard-url:
+    description: "Optional Quarantine Platform Web UI base URL for deep links in Check Runs"
+    required: false
+    default: ""
+  qctl-bin:
+    description: "Optional path to a pre-installed qctl binary (if empty, uses PATH or builds from source)"
+    required: false
+    default: ""
+
+outputs:
+  ci-verdict:
+    description: "Authoritative CI verdict returned by the Quarantine Platform (pass | fail)"
+    value: ${{ steps.run-qctl.outputs.ci_verdict }}
+  run-id:
+    description: "Persisted test_run UUID returned by the Quarantine Platform"
+    value: ${{ steps.run-qctl.outputs.run_id }}
+  masked-count:
+    description: "Number of quarantined known failures masked by soft_fail"
+    value: ${{ steps.run-qctl.outputs.masked_count }}
+  blocking-count:
+    description: "Number of blocking failures (unquarantined + regression escalated + run errors)"
+    value: ${{ steps.run-qctl.outputs.blocking_count }}
+  skipped-by-manifest-count:
+    description: "Number of specs excluded at discovery time via server skip manifest"
+    value: ${{ steps.run-qctl.outputs.skipped_by_manifest_count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve qctl binary
+      id: resolve-qctl
+      shell: bash
+      env:
+        INPUT_QCTL_BIN: ${{ inputs.qctl-bin }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$INPUT_QCTL_BIN" ]]; then
+          echo "bin=$INPUT_QCTL_BIN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if command -v qctl >/dev/null 2>&1; then
+          echo "bin=$(command -v qctl)" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        REPO_ROOT="$(cd "$ACTION_PATH/../.." && pwd)"
+        if [[ -f "$REPO_ROOT/packages/qctl/cmd/qctl/main.go" ]]; then
+          OUT_BIN="${RUNNER_TEMP:-/tmp}/qctl"
+          (cd "$REPO_ROOT" && go build -o "$OUT_BIN" ./packages/qctl/cmd/qctl)
+          echo "bin=$OUT_BIN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "::error::qctl binary not found on PATH and source directory not available; set qctl-bin or install qctl first"
+        exit 1
+
+    - name: Execute tests via Quarantine Guard (qctl)
+      id: run-qctl
+      shell: bash
+      env:
+        QCTL_BIN: ${{ steps.resolve-qctl.outputs.bin }}
+        QUARANTINE_API_URL: ${{ inputs.quarantine-api-url }}
+        QUARANTINE_API_KEY: ${{ inputs.quarantine-api-key }}
+        QUARANTINE_REPO_ID: ${{ inputs.repo-id }}
+        QUARANTINE_REPORT_FORMAT: ${{ inputs.report-format }}
+        QUARANTINE_REPORT_PATH: ${{ inputs.report-path }}
+        QUARANTINE_SUITE: ${{ inputs.suite }}
+        QUARANTINE_RUN_TYPE: ${{ inputs.run-type }}
+        QUARANTINE_SKIP_MANIFEST: ${{ inputs.skip-manifest }}
+        QUARANTINE_API_TIMEOUT: ${{ inputs.api-timeout }}
+        QUARANTINE_GITHUB_CHECKS: ${{ inputs.github-checks }}
+        QUARANTINE_GITHUB_TOKEN: ${{ inputs.github-token }}
+        QUARANTINE_GITHUB_CHECK_NAME: ${{ inputs.github-check-name }}
+        QUARANTINE_DASHBOARD_URL: ${{ inputs.dashboard-url }}
+        QUARANTINE_COMMAND: ${{ inputs.command }}
+      run: |
+        exec "$QCTL_BIN" run

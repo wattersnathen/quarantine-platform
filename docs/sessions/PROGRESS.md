@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 1 — Multi-Tenant Foundation (`1B` Complete — Ready for Session `1C`)
-- **Next Recommended Slice**: `1C — Zero-Friction Playwright CI Loop`
+- **Active Phase**: Phase 1 — Multi-Tenant Foundation (`1C` Complete — Ready for Session `1D`)
+- **Next Recommended Slice**: `1D — Web UI + Phase 1 Checkpoint`
 - **Completed ADRs**: None yet (ADR 001 scheduled at `1D` Phase 1 Checkpoint)
 
 ---
@@ -14,7 +14,7 @@
 ### Phase 1 — Multi-Tenant Foundation, Go API + Integration Tests & Playwright Tier 0
 - [x] **`1A` — Tenancy & Go Test Harness**: Monorepo bootstrap (`apps/api`, `infra/docker-compose.yml`), Postgres 16 (`pgvector`) + `app_user` non-superuser role, `goose` migrations (`organizations`, `org_memberships`, `api_keys`, `repositories`) with `FORCE ROW LEVEL SECURITY`, `sqlc`, `WithTenantTx`, auth/tenant middleware, and first `testcontainers-go` + `httptest` cross-tenant RLS isolation tests.
 - [x] **`1B` — Core Quarantine Domain & Ingestion**: Migrations (`test_specs`, `quarantine_records`, `failure_signatures`, `test_runs` with `ci_verdict`/`resolved_policy`/`manifest_version`, `test_run_results`, `domain_events`) with RLS, shared `pkg/report` (Playwright JSON + JUnit parsers) & server-authoritative `pkg/fingerprint` (Stage 1 normalizer) + baseline policy resolver with platform defaults & provenance, centralized Go state machine, `/quarantine-manifest`, `/effective-policy`, `/ingest/runs` (returning authoritative `ci_verdict` + policy override metadata), `/quarantines` handlers + integration tests.
-- [ ] **`1C` — Zero-Friction Playwright CI Loop**: `packages/qctl` Go CLI binary (raw observation upload, obeys authoritative `ci_verdict` from `/ingest/runs` with fail-open fallback, logs active policy overrides, clean end-of-run summary separating blocking vs. masked `soft_fail` failures, and pre-run discovery-time exclusion for `skip` mode so excluded specs do NOT clutter native Playwright reports with hundreds of `skipped` rows while still reporting `skipped_by_manifest` + `manifest_version` to `/ingest/runs`), `packages/gha-action`, GitHub App Check Run annotations (collapsed masked-flake section), verified against live sandbox Playwright repo.
+- [x] **`1C` — Zero-Friction Playwright CI Loop**: `packages/qctl` Go CLI binary (raw observation upload, obeys authoritative `ci_verdict` from `/ingest/runs` with fail-open fallback, logs active policy overrides, clean end-of-run summary separating blocking vs. masked `soft_fail` failures, and pre-run discovery-time exclusion for `skip` mode so excluded specs do NOT clutter native Playwright reports with hundreds of `skipped` rows while still reporting `skipped_by_manifest` + `manifest_version` to `/ingest/runs`), `packages/gha-action`, GitHub App Check Run annotations (collapsed masked-flake section), verified against live sandbox Playwright repo.
 - [ ] **`1D` — Web UI + Phase 1 Checkpoint**: Next.js scaffold (Clerk org switcher, API key setup, Quarantine Queue, Spec Detail), Playwright E2E smoke test, Phase 1 "Train the Human" checkpoint, and `docs/adr/001-multitenant-rls-and-go-stack.md`.
 
 ### Phase 2 — River Orchestration, Stage 2 Drift, Playwright Tier 1 & Integrations
@@ -36,6 +36,26 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-20
+- **Completed (`1C`)**:
+  - Extended `IngestResultItem` in `pkg/api/openapi.yaml` and `apps/api/internal/quarantine/service.go` with additive server-normalized `file_path` so CLI summaries and GitHub Check Run annotations are self-contained.
+  - Implemented `packages/qctl` Go CLI binary (`packages/qctl/cmd/qctl/main.go`) and orchestration package (`packages/qctl/runner/`):
+    - `client.go`: strict-timeout (`3s` default) HTTP client for `GET /api/v1/repos/{id}/quarantine-manifest?mode=skip` and `POST /api/v1/ingest/runs` with zero local quarantine caching (Invariants #6, #11).
+    - `skipfilter.go`: discovery-time Playwright `--grep-invert` injection with regex metacharacter escaping, trailing `@tag` tolerance (`(?:\s+@\S+)*$`), merging with existing user `--grep-invert` flags without duplication, single-project vs. multi-project safety (never over-excluding other browser projects), and deduplicated `skipped_by_manifest` observation synthesis.
+    - `runner.go`: pre-run stale report removal, automatic `PLAYWRIGHT_JSON_OUTPUT_NAME` injection for zero-config Playwright JSON runs, live stdout/stderr streaming, shared `pkg/report` parsing (`playwright-json` + `junit`), server-authoritative `ci_verdict` exit code obedience, strict fail-open fallback on API timeout/5xx/missing report, plus `$GITHUB_STEP_SUMMARY` and `$GITHUB_OUTPUT` emission.
+    - `summary.go` & `ghchecks.go`: clean terminal + GitHub Markdown summaries separating Blocking Failures, Drift Warnings, Masked `soft_fail` Failures, Skipped-by-Manifest specs (with `manifest_version`), and active policy overrides; GitHub Checks API publisher (`Quarantine Guard`) with `failure` annotations only for blocking failures, `warning` annotations for drift, collapsed `<details>` masked-flake section, 50-annotation PATCH batching, and fail-open error handling (never called synchronously inside `/ingest/runs` — Invariant #12).
+    - `cmdsplit.go`: quote-aware command string tokenizer powering `--command` / `QUARANTINE_COMMAND` with zero shell `eval` injection while preserving direct `--grep-invert` argv rewriting.
+  - Implemented `packages/gha-action/action.yml` (composite GitHub Action wrapping `qctl` with safe `env:` input binding and action outputs) and `packages/gha-action/README.md`, plus updated `Makefile` (`build-qctl`, `test-unit`).
+  - Added full-stack `testcontainers-go` + `httptest.NewServer` + stub GitHub Checks integration tests (`apps/api/test/integration/qctl_ci_loop_test.go`) covering `soft_fail` masking, blocking unquarantined failures, discovery-time `skip` exclusion + `manifest_version` validation, active policy override logging (`drift_blocks_ci: true`), all fail-open guarantees, and negative cross-tenant RLS isolation (`Org A` vs. `Org B`), plus unit tests in `packages/qctl/runner/*_test.go`.
+  - Verified live end-to-end against a real temporary Playwright 1.66.1 sandbox project + live `apps/api` binary (`app_user`) + Postgres 16 (`pgvector`): confirmed Scenario A (unquarantined failures exit `1`), Scenario B (`soft_fail` masked + `skip` excluded at discovery time with `0` native `skipped` rows in Playwright JSON, exit `0`), and Scenario C (unreachable API fails open preserving native exit `1`).
+- **Gotchas / Edge Cases Discovered**:
+  - **Shell wrapper opacity vs. discovery-time `--grep-invert`**: Wrapping `inputs.command` inside `bash -c "$INPUT_COMMAND"` in `action.yml` would prevent `qctl` from inspecting `--project` / `--grep-invert` flags and injecting discovery-time exclusions. Solved cleanly with a quote-aware `SplitCommandLine` parser via `--command` / `QUARANTINE_COMMAND` (zero `eval`, full argv visibility).
+  - **Playwright `--grep-invert` trailing `@tags` and relative `file_path`**: Real Playwright 1.66.1 reports `spec.file` relative to `testDir` (`checkout.spec.mjs`) and matches `--grep-invert` against `<file> <describe...> <title> [@tags...]`. Escaping both full path and basename plus anchoring with `(?:\s+@\S+)*$` excludes targeted specs accurately without substring collisions.
+  - **Stale report file hygiene**: Removing any pre-existing file at `--report-path` before spawning the child runner guarantees a runner crash before report generation always fails open rather than accidentally ingesting a stale passing report from an earlier run.
+  - **Playwright `Error` vs. `TimeoutError` extraction**: `pkg/report/playwright.go`'s `extractPlaywrightErrorType` intentionally ignores bare `Error:` prefixes and classifies timeout+exceeded messages as `TimeoutError`; when creating quarantines via API from an observed run in `1D` Web UI, the UI should copy the recorded `test_run_results.error_type` (or supply `test_spec_id` + observed failure fields directly) so primary signatures always match Stage 1.
+- **Next Session Prompt Suggestion**: *"Start Slice 1D from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`1B`) Summary
 - **Date**: 2026-12-20
 - **Completed (`1B`)**:
   - Added migration `apps/api/internal/db/migrations/00002_core_quarantine_domain.sql` creating `test_specs`, `quarantine_records`, `failure_signatures`, `test_runs`, `test_run_results`, and `domain_events` — all with `ENABLE + FORCE ROW LEVEL SECURITY`, composite `(org_id, ...)` foreign keys, `org_id`-first indexes (including hot-path partial manifest index and partial unique active-record-per-spec index), and least-privilege grants omitting `DELETE` on historical/audit tables for `app_user`.

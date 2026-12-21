@@ -167,6 +167,7 @@ type IngestRunInput struct {
 type IngestResultItem struct {
 	TestSpecID       uuid.UUID `json:"test_spec_id"`
 	TestKey          string    `json:"test_key"`
+	FilePath         string    `json:"file_path"`
 	CanonicalName    string    `json:"canonical_name"`
 	VariantKey       string    `json:"variant_key"`
 	RawOutcome       string    `json:"raw_outcome"`
@@ -1211,6 +1212,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			resultItems = append(resultItems, IngestResultItem{
 				TestSpecID:       ev.spec.ID,
 				TestKey:          ev.spec.TestKey,
+				FilePath:         ev.spec.FilePath,
 				CanonicalName:    ev.spec.CanonicalName,
 				VariantKey:       ev.spec.VariantKey,
 				RawOutcome:       string(ev.obs.RawOutcome),

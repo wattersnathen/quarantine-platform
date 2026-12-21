@@ -807,12 +807,14 @@ components:
 
     IngestResultItem:
       type: object
-      required: [test_spec_id, test_key, canonical_name, variant_key, raw_outcome, effective_outcome, spec_state]
+      required: [test_spec_id, test_key, file_path, canonical_name, variant_key, raw_outcome, effective_outcome, spec_state]
       properties:
         test_spec_id:
           type: string
           format: uuid
         test_key:
+          type: string
+        file_path:
           type: string
         canonical_name:
           type: string
