@@ -35,25 +35,37 @@ export function SettingsView() {
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const { data: org } = useQuery({
+  const { data: org, error: orgError } = useQuery({
     queryKey: ['current-org'],
     queryFn: () => platformAPI.getCurrentOrg(),
   });
 
-  const { data: reposData } = useQuery({
+  const {
+    data: reposData,
+    isLoading: reposLoading,
+    error: reposError,
+  } = useQuery({
     queryKey: ['repos'],
     queryFn: () => platformAPI.listRepos(),
   });
   const repos = reposData?.items ?? [];
   const activePolicyRepoId = selectedRepoId || repos[0]?.id || '';
 
-  const { data: effectivePolicy } = useQuery({
+  const {
+    data: effectivePolicy,
+    isLoading: policyLoading,
+    error: policyError,
+  } = useQuery({
     queryKey: ['effective-policy', activePolicyRepoId],
     queryFn: () => platformAPI.getEffectivePolicy(activePolicyRepoId),
     enabled: Boolean(activePolicyRepoId),
   });
 
-  const { data: apiKeysData } = useQuery({
+  const {
+    data: apiKeysData,
+    isLoading: apiKeysLoading,
+    error: apiKeysError,
+  } = useQuery({
     queryKey: ['api-keys'],
     queryFn: () => platformAPI.listAPIKeys(),
   });
@@ -113,12 +125,12 @@ export function SettingsView() {
   const ghaSnippet = `- name: Run Playwright Tests with Quarantine Guard
   uses: your-org/quarantine-action@v1
   with:
-    api-url: https://api.quarantine.example.com
-    api-key: \${{ secrets.QUARANTINE_API_KEY }}
+    quarantine-api-url: https://api.quarantine.example.com
+    quarantine-api-key: \${{ secrets.QUARANTINE_API_KEY }}
     repo-id: ${activePolicyRepoId || '<your-repo-uuid>'}
     report-format: playwright-json
     suite: web-e2e
-    command: npx playwright test`;
+    command: npx playwright test --reporter=json`;
 
   const copyText = async (text: string, onDone: (v: boolean) => void) => {
     try {
@@ -142,9 +154,9 @@ export function SettingsView() {
         </p>
       </div>
 
-      {formError && (
+      {(formError || orgError) && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
-          {formError}
+          {formError ?? (orgError instanceof Error ? orgError.message : 'Failed to load organization')}
         </div>
       )}
 
@@ -178,39 +190,57 @@ export function SettingsView() {
           </div>
 
           <form
-            className="flex gap-2"
+            className="space-y-1.5"
             onSubmit={(e) => {
               e.preventDefault();
               createRepoMutation.mutate();
             }}
           >
-            <input
-              required
-              value={repoName}
-              onChange={(e) => setRepoName(e.target.value)}
-              placeholder="acme/web-e2e"
-              data-testid="repo-name-input"
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
-            />
-            <button
-              type="submit"
-              disabled={createRepoMutation.isPending}
-              data-testid="register-repo-btn"
-              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            <label
+              htmlFor="register-repo-input"
+              className="block text-xs font-medium text-slate-300"
             >
-              <Plus className="h-3.5 w-3.5" />
-              Register
-            </button>
+              GitHub Repository Full Name
+            </label>
+            <div className="flex gap-2">
+              <input
+                id="register-repo-input"
+                required
+                value={repoName}
+                onChange={(e) => setRepoName(e.target.value)}
+                placeholder="acme/web-e2e"
+                data-testid="repo-name-input"
+                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+              />
+              <button
+                type="submit"
+                disabled={createRepoMutation.isPending}
+                data-testid="register-repo-btn"
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Register
+              </button>
+            </div>
           </form>
 
-          {repos.length > 0 && (
+          {reposError ? (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+              {reposError instanceof Error ? reposError.message : 'Failed to load repositories'}
+            </div>
+          ) : reposLoading ? (
+            <div className="text-xs text-slate-400">Loading repositories...</div>
+          ) : repos.length > 0 ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-medium text-slate-300">
+                <label
+                  htmlFor="policy-repo-select"
+                  className="text-xs font-medium text-slate-300"
+                >
                   Effective Policy Inspector
                 </label>
                 <select
-                  aria-label="Inspect policy for repository"
+                  id="policy-repo-select"
                   value={activePolicyRepoId}
                   onChange={(e) => setSelectedRepoId(e.target.value)}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
@@ -223,37 +253,47 @@ export function SettingsView() {
                 </select>
               </div>
 
-              {effectivePolicy && (
-                <div
-                  className="rounded-lg border border-slate-800 bg-slate-950/80 divide-y divide-slate-800/80 text-xs"
-                  data-testid="effective-policy-panel"
-                >
-                  {Object.entries(effectivePolicy.effective).map(([key, value]) => {
-                    const prov = effectivePolicy.provenance[key];
-                    const isOverridden = effectivePolicy.non_default_keys.includes(key);
-                    return (
-                      <div key={key} className="flex items-center justify-between px-3 py-2">
-                        <div>
-                          <span className="font-mono text-slate-200">{key}</span>
-                          {isOverridden && (
-                            <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                              Overridden from default
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <code className="font-semibold text-indigo-300">{String(value)}</code>
-                          <span className="text-[10px] text-slate-500">
-                            {prov?.source ?? 'platform_default'}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
+              {policyError ? (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                  {policyError instanceof Error
+                    ? policyError.message
+                    : 'Failed to load effective policy'}
                 </div>
+              ) : policyLoading ? (
+                <div className="text-xs text-slate-400">Loading resolved policy...</div>
+              ) : (
+                effectivePolicy && (
+                  <div
+                    className="rounded-lg border border-slate-800 bg-slate-950/80 divide-y divide-slate-800/80 text-xs"
+                    data-testid="effective-policy-panel"
+                  >
+                    {Object.entries(effectivePolicy.effective).map(([key, value]) => {
+                      const prov = effectivePolicy.provenance[key];
+                      const isOverridden = effectivePolicy.non_default_keys.includes(key);
+                      return (
+                        <div key={key} className="flex items-center justify-between px-3 py-2">
+                          <div>
+                            <span className="font-mono text-slate-200">{key}</span>
+                            {isOverridden && (
+                              <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                                Overridden from default
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <code className="font-semibold text-indigo-300">{String(value)}</code>
+                            <span className="text-[10px] text-slate-500">
+                              {prov?.source ?? 'platform_default'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
               )}
             </div>
-          )}
+          ) : null}
         </section>
 
         {/* GitHub Actions Quickstart */}
@@ -337,8 +377,14 @@ export function SettingsView() {
           }}
         >
           <div>
-            <label className="block text-xs font-medium text-slate-300">Key Name</label>
+            <label
+              htmlFor="api-key-name-input"
+              className="block text-xs font-medium text-slate-300"
+            >
+              Key Name
+            </label>
             <input
+              id="api-key-name-input"
               required
               value={keyName}
               onChange={(e) => setKeyName(e.target.value)}
@@ -349,8 +395,14 @@ export function SettingsView() {
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300">Actor Type</label>
+            <label
+              htmlFor="api-key-actor-select"
+              className="block text-xs font-medium text-slate-300"
+            >
+              Actor Type
+            </label>
             <select
+              id="api-key-actor-select"
               value={actorType}
               onChange={(e) => handleActorTypeChange(e.target.value as 'ci' | 'agent' | 'user')}
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
@@ -362,10 +414,14 @@ export function SettingsView() {
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300">
+            <label
+              htmlFor="api-key-repo-select"
+              className="block text-xs font-medium text-slate-300"
+            >
               Repository Scope (optional)
             </label>
             <select
+              id="api-key-repo-select"
               value={keyRepoId}
               onChange={(e) => setKeyRepoId(e.target.value)}
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
@@ -415,58 +471,70 @@ export function SettingsView() {
         </form>
 
         {/* Existing Keys Table */}
-        <div className="overflow-x-auto rounded-lg border border-slate-800">
-          <table className="w-full text-left text-xs" data-testid="api-keys-table">
-            <thead className="border-b border-slate-800 bg-slate-950/60 uppercase tracking-wider text-slate-400">
-              <tr>
-                <th className="px-4 py-2.5">Name</th>
-                <th className="px-4 py-2.5">Prefix</th>
-                <th className="px-4 py-2.5">Actor</th>
-                <th className="px-4 py-2.5">Scopes</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/80">
-              {apiKeys.length === 0 ? (
+        {apiKeysError ? (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200">
+            {apiKeysError instanceof Error ? apiKeysError.message : 'Failed to load API keys'}
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-slate-800">
+            <table className="w-full text-left text-xs" data-testid="api-keys-table">
+              <thead className="border-b border-slate-800 bg-slate-950/60 uppercase tracking-wider text-slate-400">
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                    No API keys minted yet.
-                  </td>
+                  <th className="px-4 py-2.5">Name</th>
+                  <th className="px-4 py-2.5">Prefix</th>
+                  <th className="px-4 py-2.5">Actor</th>
+                  <th className="px-4 py-2.5">Scopes</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5 text-right">Action</th>
                 </tr>
-              ) : (
-                apiKeys.map((k) => (
-                  <tr key={k.id}>
-                    <td className="px-4 py-2.5 font-medium text-white">{k.name}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-300">{k.key_prefix}…</td>
-                    <td className="px-4 py-2.5 font-mono text-indigo-300">{k.actor_type}</td>
-                    <td className="px-4 py-2.5 font-mono text-slate-400">{k.scopes.join(', ')}</td>
-                    <td className="px-4 py-2.5">
-                      {k.revoked_at ? (
-                        <span className="text-rose-400">Revoked</span>
-                      ) : (
-                        <span className="text-emerald-400">Active</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-right">
-                      {!k.revoked_at && (
-                        <button
-                          type="button"
-                          onClick={() => revokeKeyMutation.mutate(k.id)}
-                          data-testid={`revoke-key-${k.id}`}
-                          className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-rose-300 hover:bg-rose-500/15"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          Revoke
-                        </button>
-                      )}
+              </thead>
+              <tbody className="divide-y divide-slate-800/80">
+                {apiKeysLoading ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
+                      Loading API keys...
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ) : apiKeys.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                      No API keys minted yet.
+                    </td>
+                  </tr>
+                ) : (
+                  apiKeys.map((k) => (
+                    <tr key={k.id}>
+                      <td className="px-4 py-2.5 font-medium text-white">{k.name}</td>
+                      <td className="px-4 py-2.5 font-mono text-slate-300">{k.key_prefix}…</td>
+                      <td className="px-4 py-2.5 font-mono text-indigo-300">{k.actor_type}</td>
+                      <td className="px-4 py-2.5 font-mono text-slate-400">{k.scopes.join(', ')}</td>
+                      <td className="px-4 py-2.5">
+                        {k.revoked_at ? (
+                          <span className="text-rose-400">Revoked</span>
+                        ) : (
+                          <span className="text-emerald-400">Active</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        {!k.revoked_at && (
+                          <button
+                            type="button"
+                            onClick={() => revokeKeyMutation.mutate(k.id)}
+                            data-testid={`revoke-key-${k.id}`}
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-rose-300 hover:bg-rose-500/15"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Revoke
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   );

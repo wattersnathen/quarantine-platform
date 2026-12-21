@@ -44,20 +44,40 @@ export function QuarantineQueue() {
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Create modal form state
+  const [createSource, setCreateSource] = useState<'observed' | 'manual'>('observed');
+  const [selectedObservedSpecId, setSelectedObservedSpecId] = useState<string>('');
   const [formRepoId, setFormRepoId] = useState<string>('');
   const [formSuite, setFormSuite] = useState<string>('web-e2e');
   const [formFilePath, setFormFilePath] = useState<string>('');
+  const [formDescribeHierarchy, setFormDescribeHierarchy] = useState<string>('');
   const [formTestTitle, setFormTestTitle] = useState<string>('');
   const [formVariant, setFormVariant] = useState<string>('chromium');
   const [formMode, setFormMode] = useState<EnforcementMode>('soft_fail');
   const [formReason, setFormReason] = useState<string>('');
   const [formOwner, setFormOwner] = useState<string>('');
+  const [formErrorType, setFormErrorType] = useState<string>('');
+  const [formErrorMessage, setFormErrorMessage] = useState<string>('');
+  const [formFailedLocator, setFormFailedLocator] = useState<string>('');
 
   const { data: reposData } = useQuery({
     queryKey: ['repos'],
     queryFn: () => platformAPI.listRepos(),
   });
   const repos = reposData?.items ?? [];
+
+  const activeModalRepoId = formRepoId || repos[0]?.id || '';
+
+  const { data: healthySpecsData } = useQuery({
+    queryKey: ['specs-healthy-for-modal', activeModalRepoId],
+    queryFn: () =>
+      platformAPI.listSpecs({
+        repo_id: activeModalRepoId || undefined,
+        state: 'HEALTHY',
+        limit: 100,
+      }),
+    enabled: showCreateModal && Boolean(activeModalRepoId),
+  });
+  const healthySpecs = healthySpecsData?.items ?? [];
 
   const {
     data: quarantinesData,
@@ -93,26 +113,103 @@ export function QuarantineQueue() {
   });
 
   const createMutation = useMutation({
-    mutationFn: () =>
-      platformAPI.createQuarantine({
-        repo_id: formRepoId || repos[0]?.id,
+    mutationFn: async () => {
+      if (createSource === 'observed') {
+        if (!selectedObservedSpecId) {
+          throw new Error('Select an observed HEALTHY spec or switch to Manual Entry.');
+        }
+        // Fetch latest observed failure from the server so Stage 1 primary signature matches accurately.
+        const detail = await platformAPI.getSpecDetail(selectedObservedSpecId);
+        const latestFailure = detail.recent_results.find(
+          (r) =>
+            r.raw_outcome === 'failed' ||
+            r.raw_outcome === 'timed_out' ||
+            r.effective_outcome === 'UNQUARANTINED_FAILURE',
+        );
+        const manualFailureProvided =
+          formErrorType.trim() !== '' ||
+          formErrorMessage.trim() !== '' ||
+          formFailedLocator.trim() !== '';
+
+        const failure = latestFailure
+          ? {
+              error_type: latestFailure.error_type,
+              error_message: latestFailure.error_message,
+              stack_trace: latestFailure.stack_trace,
+              failed_locator: latestFailure.failed_locator,
+            }
+          : manualFailureProvided
+            ? {
+                error_type: formErrorType.trim(),
+                error_message: formErrorMessage.trim(),
+                failed_locator: formFailedLocator.trim(),
+              }
+            : undefined;
+
+        if (formMode === 'soft_fail' && !failure) {
+          throw new Error(
+            'No prior failure run was found for this spec. Provide an error type/message below for soft_fail, or switch enforcement mode to skip.',
+          );
+        }
+
+        return platformAPI.createQuarantine({
+          test_spec_id: selectedObservedSpecId,
+          enforcement_mode: formMode,
+          reason_summary: formReason.trim(),
+          owner_handle: formOwner.trim(),
+          failure,
+        });
+      }
+
+      const hierarchy = formDescribeHierarchy
+        .split('>')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const hasFailureInput =
+        formErrorType.trim() !== '' ||
+        formErrorMessage.trim() !== '' ||
+        formFailedLocator.trim() !== '';
+
+      if (formMode === 'soft_fail' && !hasFailureInput) {
+        throw new Error(
+          'For soft_fail quarantines, supply failure details (error type, message, or locator) so Stage 1 matches known flakes instead of flagging drift, or use skip mode.',
+        );
+      }
+
+      return platformAPI.createQuarantine({
+        repo_id: activeModalRepoId,
         enforcement_mode: formMode,
         reason_summary: formReason.trim(),
         owner_handle: formOwner.trim(),
         identity: {
           suite: formSuite.trim() || 'default',
           file_path: formFilePath.trim(),
+          describe_hierarchy: hierarchy,
           test_title: formTestTitle.trim(),
           variant: formVariant.trim(),
         },
-      }),
+        failure: hasFailureInput
+          ? {
+              error_type: formErrorType.trim(),
+              error_message: formErrorMessage.trim(),
+              failed_locator: formFailedLocator.trim(),
+            }
+          : undefined,
+      });
+    },
     onSuccess: async () => {
       setActionError(null);
       setShowCreateModal(false);
+      setSelectedObservedSpecId('');
       setFormFilePath('');
+      setFormDescribeHierarchy('');
       setFormTestTitle('');
       setFormReason('');
       setFormOwner('');
+      setFormErrorType('');
+      setFormErrorMessage('');
+      setFormFailedLocator('');
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
     },
@@ -188,6 +285,7 @@ export function QuarantineQueue() {
             disabled={repos.length === 0}
             onClick={() => {
               if (!formRepoId && repos[0]) setFormRepoId(repos[0].id);
+              setActionError(null);
               setShowCreateModal(true);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
@@ -296,6 +394,7 @@ export function QuarantineQueue() {
 
         <input
           type="search"
+          aria-label="Search quarantine records"
           placeholder="Search spec, file, owner, reason..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
@@ -304,7 +403,7 @@ export function QuarantineQueue() {
       </div>
 
       {/* Errors */}
-      {(error || actionError) && (
+      {(error || actionError) && !showCreateModal && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
           {actionError ??
             (error instanceof PlatformAPIError
@@ -470,12 +569,43 @@ export function QuarantineQueue() {
       {/* Create Quarantine Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
             <h2 className="text-lg font-semibold text-white">Quarantine a Test Spec</h2>
             <p className="mt-1 text-xs text-slate-400">
-              The server authoritatively computes <code className="text-indigo-300">test_key</code>{' '}
-              and enforces repo budget & SLA policy.
+              Select an observed spec (preserves exact server <code className="text-indigo-300">test_key</code>{' '}
+              and failure signature) or enter spec identity manually.
             </p>
+
+            {actionError && (
+              <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {actionError}
+              </div>
+            )}
+
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setCreateSource('observed')}
+                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  createSource === 'observed'
+                    ? 'bg-indigo-600 text-white'
+                    : 'border border-slate-700 bg-slate-950 text-slate-300'
+                }`}
+              >
+                Observed Spec
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreateSource('manual')}
+                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  createSource === 'manual'
+                    ? 'bg-indigo-600 text-white'
+                    : 'border border-slate-700 bg-slate-950 text-slate-300'
+                }`}
+              >
+                Manual Entry
+              </button>
+            </div>
 
             <form
               className="mt-4 space-y-3"
@@ -485,11 +615,20 @@ export function QuarantineQueue() {
               }}
             >
               <div>
-                <label className="block text-xs font-medium text-slate-300">Repository</label>
+                <label
+                  htmlFor="modal-repo-select"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  Repository
+                </label>
                 <select
+                  id="modal-repo-select"
                   required
-                  value={formRepoId || repos[0]?.id || ''}
-                  onChange={(e) => setFormRepoId(e.target.value)}
+                  value={activeModalRepoId}
+                  onChange={(e) => {
+                    setFormRepoId(e.target.value);
+                    setSelectedObservedSpecId('');
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 >
                   {repos.map((r) => (
@@ -500,68 +639,147 @@ export function QuarantineQueue() {
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              {createSource === 'observed' ? (
                 <div>
-                  <label className="block text-xs font-medium text-slate-300">Suite</label>
-                  <input
-                    required
-                    value={formSuite}
-                    onChange={(e) => setFormSuite(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-300">
-                    Browser / Variant
+                  <label
+                    htmlFor="modal-observed-spec"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    Observed HEALTHY Spec
                   </label>
-                  <input
-                    value={formVariant}
-                    onChange={(e) => setFormVariant(e.target.value)}
-                    placeholder="chromium, webkit, or *"
+                  <select
+                    id="modal-observed-spec"
+                    required
+                    value={selectedObservedSpecId}
+                    onChange={(e) => setSelectedObservedSpecId(e.target.value)}
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  />
+                  >
+                    <option value="">Select a spec...</option>
+                    {healthySpecs.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.canonical_name} ({s.file_path}
+                        {s.variant_key ? ` · ${s.variant_key}` : ''})
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Automatically binds the spec&apos;s latest observed failure signature when available.
+                  </p>
                 </div>
-              </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="modal-suite-input"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        Suite
+                      </label>
+                      <input
+                        id="modal-suite-input"
+                        required
+                        value={formSuite}
+                        onChange={(e) => setFormSuite(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="modal-variant-input"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        Browser / Variant
+                      </label>
+                      <input
+                        id="modal-variant-input"
+                        value={formVariant}
+                        onChange={(e) => setFormVariant(e.target.value)}
+                        placeholder="chromium, webkit, or *"
+                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                      />
+                    </div>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300">Spec File Path</label>
-                <input
-                  required
-                  value={formFilePath}
-                  onChange={(e) => setFormFilePath(e.target.value)}
-                  placeholder="tests/checkout.spec.ts"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                />
-              </div>
+                  <div>
+                    <label
+                      htmlFor="modal-filepath-input"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      Spec File Path
+                    </label>
+                    <input
+                      id="modal-filepath-input"
+                      required
+                      value={formFilePath}
+                      onChange={(e) => setFormFilePath(e.target.value)}
+                      placeholder="tests/checkout.spec.ts"
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300">Test Title</label>
-                <input
-                  required
-                  value={formTestTitle}
-                  onChange={(e) => setFormTestTitle(e.target.value)}
-                  placeholder="completes payment"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                />
-              </div>
+                  <div>
+                    <label
+                      htmlFor="modal-describe-input"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      Describe Hierarchy (optional, separate nested blocks with <code>&gt;</code>)
+                    </label>
+                    <input
+                      id="modal-describe-input"
+                      value={formDescribeHierarchy}
+                      onChange={(e) => setFormDescribeHierarchy(e.target.value)}
+                      placeholder="Checkout > Payment Modal"
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="modal-title-input"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      Test Title
+                    </label>
+                    <input
+                      id="modal-title-input"
+                      required
+                      value={formTestTitle}
+                      onChange={(e) => setFormTestTitle(e.target.value)}
+                      placeholder="completes payment"
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                </>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-300">
+                  <label
+                    htmlFor="modal-mode-select"
+                    className="block text-xs font-medium text-slate-300"
+                  >
                     Enforcement Mode
                   </label>
                   <select
+                    id="modal-mode-select"
                     value={formMode}
                     onChange={(e) => setFormMode(e.target.value as EnforcementMode)}
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   >
-                    <option value="soft_fail">soft_fail (recommended)</option>
+                    <option value="soft_fail">soft_fail (matches known signature)</option>
                     <option value="skip">skip (discovery exclusion)</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-300">Owner Handle</label>
+                  <label
+                    htmlFor="modal-owner-input"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    Owner Handle
+                  </label>
                   <input
+                    id="modal-owner-input"
                     value={formOwner}
                     onChange={(e) => setFormOwner(e.target.value)}
                     placeholder="@checkout-team"
@@ -570,9 +788,73 @@ export function QuarantineQueue() {
                 </div>
               </div>
 
+              {(createSource === 'manual' || formMode === 'soft_fail') && (
+                <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                  <div className="text-[11px] font-medium text-slate-300">
+                    Known Failure Signature{' '}
+                    {formMode === 'soft_fail' && createSource === 'manual'
+                      ? '(required for manual soft_fail)'
+                      : '(optional fallback)'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label
+                        htmlFor="modal-error-type"
+                        className="block text-[11px] text-slate-400"
+                      >
+                        Error Type
+                      </label>
+                      <input
+                        id="modal-error-type"
+                        value={formErrorType}
+                        onChange={(e) => setFormErrorType(e.target.value)}
+                        placeholder="TimeoutError"
+                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="modal-failed-locator"
+                        className="block text-[11px] text-slate-400"
+                      >
+                        Failed Locator
+                      </label>
+                      <input
+                        id="modal-failed-locator"
+                        value={formFailedLocator}
+                        onChange={(e) => setFormFailedLocator(e.target.value)}
+                        placeholder="getByTestId('pay-btn')"
+                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="modal-error-message"
+                      className="block text-[11px] text-slate-400"
+                    >
+                      Error Message
+                    </label>
+                    <input
+                      id="modal-error-message"
+                      value={formErrorMessage}
+                      onChange={(e) => setFormErrorMessage(e.target.value)}
+                      placeholder="locator.click: Timeout 30000ms exceeded"
+                      className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                    />
+                  </div>
+                </div>
+              )}
+
               <div>
-                <label className="block text-xs font-medium text-slate-300">Reason Summary</label>
+                <label
+                  htmlFor="modal-reason-textarea"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  Reason Summary
+                </label>
                 <textarea
+                  id="modal-reason-textarea"
                   required
                   rows={2}
                   value={formReason}

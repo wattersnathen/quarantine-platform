@@ -506,25 +506,75 @@ func TestSpecsEndpoints_TimelineHistoryAndCrossTenantIsolation(t *testing.T) {
 	var noRunQ quarantine.QuarantineDetailDTO
 	_ = json.Unmarshal(body, &noRunQ)
 
-	// 5. GET /api/v1/specs orders DRIFT_DETECTED first and handles nullable latest_run_at
-	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String(), keyA, nil)
+	// 5. GET /api/v1/specs orders DRIFT_DETECTED first, handles nullable latest_run_at,
+	// caps huge limits safely without int32 wraparound, and supports pagination + search.
+	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String()+"&limit=4294967297", keyA, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/specs failed: %d: %s", resp.StatusCode, string(body))
 	}
-	var listResp struct {
-		Items []quarantine.TestSpecSummary `json:"items"`
-	}
+	var listResp quarantine.ListSpecsPage
 	if err := json.Unmarshal(body, &listResp); err != nil {
 		t.Fatalf("unmarshal specs list: %v", err)
 	}
-	if len(listResp.Items) != 3 {
-		t.Fatalf("expected 3 specs, got %d", len(listResp.Items))
+	if len(listResp.Items) != 3 || listResp.HasMore {
+		t.Fatalf("expected 3 specs with has_more=false (no int32 wraparound), got len=%d has_more=%v", len(listResp.Items), listResp.HasMore)
 	}
 	if listResp.Items[0].ID != checkoutSpecID || listResp.Items[0].CurrentState != "DRIFT_DETECTED" {
 		t.Fatalf("expected DRIFT_DETECTED checkout spec pinned first, got %+v", listResp.Items[0])
 	}
 	if listResp.Items[0].LatestEffectiveOutcome == nil || *listResp.Items[0].LatestEffectiveOutcome != "QUARANTINED_DRIFT" {
 		t.Fatalf("expected latest_effective_outcome=QUARANTINED_DRIFT, got %+v", listResp.Items[0].LatestEffectiveOutcome)
+	}
+
+	// Pagination: page 1 (limit=2, offset=0) -> has_more=true, next_offset=2; page 2 -> 1 item, has_more=false
+	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String()+"&limit=2&offset=0", keyA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/specs page 1 failed: %d: %s", resp.StatusCode, string(body))
+	}
+	var page1 quarantine.ListSpecsPage
+	_ = json.Unmarshal(body, &page1)
+	if len(page1.Items) != 2 || !page1.HasMore || page1.NextOffset == nil || *page1.NextOffset != 2 {
+		t.Fatalf("unexpected page 1: %+v", page1)
+	}
+	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String()+"&limit=2&offset=2", keyA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/specs page 2 failed: %d: %s", resp.StatusCode, string(body))
+	}
+	var page2 quarantine.ListSpecsPage
+	_ = json.Unmarshal(body, &page2)
+	if len(page2.Items) != 1 || page2.HasMore {
+		t.Fatalf("unexpected page 2: %+v", page2)
+	}
+
+	// Search query parameter
+	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String()+"&q=empty-history", keyA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/specs search failed: %d: %s", resp.StatusCode, string(body))
+	}
+	var searchPage quarantine.ListSpecsPage
+	_ = json.Unmarshal(body, &searchPage)
+	if len(searchPage.Items) != 1 || searchPage.Items[0].ID != noRunQ.TestSpecID {
+		t.Fatalf("expected search to match noRunQ spec, got %+v", searchPage.Items)
+	}
+
+	// Retire noRunQ and verify resolved quarantine_history still exposes its audit events
+	resp, body = doJSONRequest(t, http.MethodPatch, "/api/v1/quarantines/"+noRunQ.ID.String(), keyA, map[string]any{
+		"target_state": "RETIRED",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("retire noRunQ failed: %d: %s", resp.StatusCode, string(body))
+	}
+	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs/"+noRunQ.TestSpecID.String(), keyA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET retired spec detail failed: %d: %s", resp.StatusCode, string(body))
+	}
+	var retiredDetail quarantine.TestSpecDetail
+	_ = json.Unmarshal(body, &retiredDetail)
+	if retiredDetail.ActiveQuarantine != nil {
+		t.Fatalf("expected nil active_quarantine after RETIRED, got %+v", retiredDetail.ActiveQuarantine)
+	}
+	if len(retiredDetail.QuarantineHistory) != 1 || len(retiredDetail.QuarantineHistory[0].Events) == 0 {
+		t.Fatalf("expected resolved quarantine history to retain audit events, got %+v", retiredDetail.QuarantineHistory)
 	}
 
 	// 6. GET /api/v1/specs/{id} returns full detail + active quarantine + signatures + events + reverse-chronological run strip

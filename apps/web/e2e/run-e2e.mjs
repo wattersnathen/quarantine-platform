@@ -141,6 +141,11 @@ async function main() {
       },
     });
     children.push(apiProc);
+    apiProc.on('error', (err) => {
+      console.error('[e2e] failed to start API binary:', err);
+      cleanup();
+      process.exit(1);
+    });
     await waitForHTTP(`http://127.0.0.1:${API_PORT}/healthz`);
 
     // 3. Launch Next.js web app pointing at Go API with two fresh tenant orgs
@@ -168,6 +173,9 @@ async function main() {
       env: {
         ...process.env,
         NODE_ENV: 'development',
+        NEXT_DIST_DIR: '.next-e2e',
+        NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: '',
+        CLERK_SECRET_KEY: '',
         QUARANTINE_API_URL: `http://127.0.0.1:${API_PORT}`,
         LOCAL_E2E_AUTH_ENABLED: 'true',
         LOCAL_E2E_PRIVATE_KEY_PEM: privateKeyPem,
@@ -177,6 +185,11 @@ async function main() {
       },
     });
     children.push(webProc);
+    webProc.on('error', (err) => {
+      console.error('[e2e] failed to start web app:', err);
+      cleanup();
+      process.exit(1);
+    });
     await waitForHTTP(`http://localhost:${WEB_PORT}/settings`, 60_000);
 
     // 4. Run Playwright smoke test
@@ -191,6 +204,10 @@ async function main() {
     });
 
     const exitCode = await new Promise((resolve) => {
+      pwProc.on('error', (err) => {
+        console.error('[e2e] failed to start playwright:', err);
+        resolve(1);
+      });
       pwProc.on('exit', (code) => resolve(code ?? 1));
     });
     cleanup();

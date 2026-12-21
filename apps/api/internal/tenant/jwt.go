@@ -59,6 +59,7 @@ type JWKSJWTVerifier struct {
 	mu          sync.RWMutex
 	keys        map[string]*rsa.PublicKey
 	fetchedAt   time.Time
+	refreshMu   sync.Mutex
 	lastRefresh time.Time
 }
 
@@ -264,11 +265,17 @@ func lookupKeyLocked(keys map[string]*rsa.PublicKey, kid string) (*rsa.PublicKey
 }
 
 func (v *JWKSJWTVerifier) refreshJWKS(ctx context.Context) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	// Serialize network refreshes separately from v.mu so cache readers never block
+	// waiting on slow upstream JWKS HTTP calls.
+	v.refreshMu.Lock()
+	defer v.refreshMu.Unlock()
+
+	v.mu.RLock()
+	hasKeys := len(v.keys) > 0
+	v.mu.RUnlock()
 
 	// Cooldown prevents hammering JWKS on forged unknown kids.
-	if len(v.keys) > 0 && time.Since(v.lastRefresh) < 5*time.Second {
+	if hasKeys && time.Since(v.lastRefresh) < 5*time.Second {
 		return nil
 	}
 	v.lastRefresh = time.Now()
@@ -311,8 +318,10 @@ func (v *JWKSJWTVerifier) refreshJWKS(ctx context.Context) error {
 		return errors.New("jwks contained no valid RSA signing keys")
 	}
 
+	v.mu.Lock()
 	v.keys = parsed
 	v.fetchedAt = time.Now()
+	v.mu.Unlock()
 	return nil
 }
 

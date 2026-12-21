@@ -3,6 +3,7 @@ package quarantine
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,7 +18,16 @@ import (
 type ListSpecsFilter struct {
 	RepoID *uuid.UUID
 	State  *string
+	Search string
 	Limit  int32
+	Offset int32
+}
+
+// ListSpecsPage is the paginated response for GET /api/v1/specs.
+type ListSpecsPage struct {
+	Items      []TestSpecSummary `json:"items"`
+	HasMore    bool              `json:"has_more"`
+	NextOffset *int32            `json:"next_offset"`
 }
 
 // TestSpecSummary represents a tracked test specification with active quarantine
@@ -79,17 +89,17 @@ type TestSpecDetail struct {
 	RecentResults     []SpecRunResult       `json:"recent_results"`
 }
 
-// ListSpecs returns observed specs in the authenticated tenant ordered with DRIFT_DETECTED first.
-func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) ([]TestSpecSummary, error) {
+// ListSpecs returns paginated observed specs in the authenticated tenant ordered with DRIFT_DETECTED first.
+func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) (ListSpecsPage, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
-		return nil, tenant.ErrMissingTenantContext
+		return ListSpecsPage{}, tenant.ErrMissingTenantContext
 	}
 
 	repoFilter := filter.RepoID
 	if tc.RepoID != nil {
 		if repoFilter != nil && *repoFilter != *tc.RepoID {
-			return nil, ErrRepoScopeMismatch
+			return ListSpecsPage{}, ErrRepoScopeMismatch
 		}
 		repoFilter = tc.RepoID
 	}
@@ -97,9 +107,14 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) ([]Test
 	var stateParam pgtype.Text
 	if filter.State != nil && *filter.State != "" {
 		if !ValidState(State(*filter.State)) {
-			return nil, ErrInvalidState
+			return ListSpecsPage{}, ErrInvalidState
 		}
 		stateParam = pgtype.Text{String: *filter.State, Valid: true}
+	}
+
+	var searchParam pgtype.Text
+	if trimmed := strings.TrimSpace(filter.Search); trimmed != "" {
+		searchParam = pgtype.Text{String: trimmed, Valid: true}
 	}
 
 	limit := filter.Limit
@@ -109,22 +124,33 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) ([]Test
 	if limit > 200 {
 		limit = 200
 	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
 
-	var out []TestSpecSummary
+	var page ListSpecsPage
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		rows, err := q.ListTestSpecs(ctx, sqlcdb.ListTestSpecsParams{
 			OrgID:  tc.OrgID,
-			Limit:  limit,
+			Limit:  limit + 1,
+			Offset: offset,
 			RepoID: repoFilter,
 			State:  stateParam,
+			Search: searchParam,
 		})
 		if err != nil {
 			return err
 		}
 
-		out = make([]TestSpecSummary, 0, len(rows))
+		hasMore := len(rows) > int(limit)
+		if hasMore {
+			rows = rows[:limit]
+		}
+
+		items := make([]TestSpecSummary, 0, len(rows))
 		for _, r := range rows {
-			out = append(out, TestSpecSummary{
+			items = append(items, TestSpecSummary{
 				ID:                     r.ID,
 				OrgID:                  r.OrgID,
 				RepoID:                 r.RepoID,
@@ -150,9 +176,20 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) ([]Test
 				LatestRunAt:            r.LatestRunAt,
 			})
 		}
+
+		var nextOffset *int32
+		if hasMore {
+			n := offset + limit
+			nextOffset = &n
+		}
+		page = ListSpecsPage{
+			Items:      items,
+			HasMore:    hasMore,
+			NextOffset: nextOffset,
+		}
 		return nil
 	})
-	return out, err
+	return page, err
 }
 
 // GetSpecDetail returns a single test spec with its active quarantine, historical quarantine records,
@@ -190,8 +227,8 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 		history := make([]QuarantineDetailDTO, 0, len(qRows))
 		var active *QuarantineDetailDTO
 		for _, qr := range qRows {
-			includeEvents := qr.ResolvedAt == nil
-			item, err := loadQuarantineDetailTx(ctx, q, tc.OrgID, qr.ID, includeEvents)
+			// Include audit events for both active and resolved historical records (Invariant #10).
+			item, err := loadQuarantineDetailTx(ctx, q, tc.OrgID, qr.ID, true)
 			if err != nil {
 				return err
 			}

@@ -1,7 +1,7 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Filter } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Filter } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
@@ -22,9 +22,13 @@ const SPEC_STATES: Array<SpecState | 'ALL'> = [
   'RETIRED',
 ];
 
+const PAGE_SIZE = 50;
+
 export function SpecsList() {
   const [repoId, setRepoId] = useState<string>('');
   const [state, setState] = useState<string>('ALL');
+  const [search, setSearch] = useState<string>('');
+  const [offset, setOffset] = useState<number>(0);
 
   const { data: reposData } = useQuery({
     queryKey: ['repos'],
@@ -33,16 +37,20 @@ export function SpecsList() {
   const repos = reposData?.items ?? [];
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ['specs', repoId, state],
+    queryKey: ['specs', repoId, state, search.trim(), offset],
     queryFn: () =>
       platformAPI.listSpecs({
         repo_id: repoId || undefined,
         state: state !== 'ALL' ? state : undefined,
-        limit: 100,
+        q: search.trim() || undefined,
+        limit: PAGE_SIZE,
+        offset,
       }),
   });
 
   const specs = data?.items ?? [];
+  const hasMore = data?.has_more ?? false;
+  const nextOffset = data?.next_offset ?? null;
 
   return (
     <div className="space-y-6">
@@ -62,7 +70,10 @@ export function SpecsList() {
         <select
           aria-label="Filter specs by repository"
           value={repoId}
-          onChange={(e) => setRepoId(e.target.value)}
+          onChange={(e) => {
+            setRepoId(e.target.value);
+            setOffset(0);
+          }}
           className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
         >
           <option value="">All repositories</option>
@@ -76,7 +87,10 @@ export function SpecsList() {
         <select
           aria-label="Filter specs by state"
           value={state}
-          onChange={(e) => setState(e.target.value)}
+          onChange={(e) => {
+            setState(e.target.value);
+            setOffset(0);
+          }}
           className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
         >
           {SPEC_STATES.map((st) => (
@@ -85,6 +99,18 @@ export function SpecsList() {
             </option>
           ))}
         </select>
+
+        <input
+          type="search"
+          aria-label="Search specs by name, file path, or suite"
+          placeholder="Search spec name, file, suite..."
+          value={search}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setOffset(0);
+          }}
+          className="ml-auto min-w-[220px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+        />
       </div>
 
       {error && (
@@ -98,7 +124,7 @@ export function SpecsList() {
           <div className="p-10 text-center text-sm text-slate-400">Loading specs...</div>
         ) : specs.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-400">
-            No observed specs yet in this organization.
+            No observed specs match your filters.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -169,6 +195,37 @@ export function SpecsList() {
           </div>
         )}
       </div>
+
+      {/* Pagination Controls */}
+      {(offset > 0 || hasMore) && (
+        <div className="flex items-center justify-between text-xs text-slate-400">
+          <span>
+            Showing {offset + 1}–{offset + specs.length}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={offset === 0}
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={!hasMore || nextOffset === null}
+              onClick={() => {
+                if (nextOffset !== null) setOffset(nextOffset);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            >
+              Next
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -72,8 +72,25 @@ async function handleProxy(
   if (!path || path.length < 2 || !ALLOWED_FIRST_SEGMENT.has(path[0])) {
     return NextResponse.json({ code: 'not_found', error: 'Unsupported API path' }, { status: 404 });
   }
-  if (path.some((seg) => seg === '..' || seg.includes('/') || seg.includes('\\'))) {
-    return NextResponse.json({ code: 'bad_request', error: 'Invalid API path' }, { status: 400 });
+  for (const seg of path) {
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return NextResponse.json({ code: 'bad_request', error: 'Invalid API path' }, { status: 400 });
+    }
+    if (
+      seg === '.' ||
+      seg === '..' ||
+      decoded === '.' ||
+      decoded === '..' ||
+      seg.includes('/') ||
+      seg.includes('\\') ||
+      decoded.includes('/') ||
+      decoded.includes('\\')
+    ) {
+      return NextResponse.json({ code: 'bad_request', error: 'Invalid API path' }, { status: 400 });
+    }
   }
 
   const { token, errorResponse } = await getBearerToken();
@@ -82,7 +99,11 @@ async function handleProxy(
   }
 
   const apiBase = (process.env.QUARANTINE_API_URL ?? 'http://127.0.0.1:8080').replace(/\/+$/, '');
-  const targetURL = new URL(`${apiBase}/api/${path.join('/')}`);
+  const encodedPath = path.map((seg) => encodeURIComponent(seg)).join('/');
+  const targetURL = new URL(`${apiBase}/api/${encodedPath}`);
+  if (!targetURL.pathname.startsWith('/api/v1/')) {
+    return NextResponse.json({ code: 'bad_request', error: 'Invalid API path' }, { status: 400 });
+  }
   req.nextUrl.searchParams.forEach((value, key) => {
     targetURL.searchParams.append(key, value);
   });

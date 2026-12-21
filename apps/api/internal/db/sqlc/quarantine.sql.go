@@ -1353,19 +1353,29 @@ LEFT JOIN test_run_results lr
     LIMIT 1
  )
 WHERE ts.org_id = $1
-  AND ($3::uuid IS NULL OR ts.repo_id = $3)
-  AND ($4::text IS NULL OR ts.current_state = $4)
+  AND ($4::uuid IS NULL OR ts.repo_id = $4)
+  AND ($5::text IS NULL OR ts.current_state = $5)
+  AND (
+    $6::text IS NULL
+    OR ts.canonical_name ILIKE '%' || $6 || '%'
+    OR ts.file_path ILIKE '%' || $6 || '%'
+    OR ts.suite ILIKE '%' || $6 || '%'
+  )
 ORDER BY
     CASE WHEN ts.current_state = 'DRIFT_DETECTED' THEN 0 ELSE 1 END ASC,
-    ts.last_seen_at DESC
+    ts.last_seen_at DESC,
+    ts.id DESC
 LIMIT $2
+OFFSET $3
 `
 
 type ListTestSpecsParams struct {
 	OrgID  uuid.UUID   `json:"org_id"`
 	Limit  int32       `json:"limit"`
+	Offset int32       `json:"offset"`
 	RepoID *uuid.UUID  `json:"repo_id"`
 	State  pgtype.Text `json:"state"`
+	Search pgtype.Text `json:"search"`
 }
 
 type ListTestSpecsRow struct {
@@ -1398,8 +1408,10 @@ func (q *Queries) ListTestSpecs(ctx context.Context, arg ListTestSpecsParams) ([
 	rows, err := q.db.Query(ctx, listTestSpecs,
 		arg.OrgID,
 		arg.Limit,
+		arg.Offset,
 		arg.RepoID,
 		arg.State,
+		arg.Search,
 	)
 	if err != nil {
 		return nil, err

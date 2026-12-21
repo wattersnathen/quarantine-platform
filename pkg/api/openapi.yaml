@@ -402,19 +402,34 @@ paths:
             minimum: 1
             maximum: 200
             default: 100
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: q
+          in: query
+          description: Optional case-insensitive substring filter over canonical_name, file_path, or suite
+          schema:
+            type: string
       responses:
         "200":
-          description: List of observed test specs with latest run and active quarantine metadata
+          description: Paginated list of observed test specs with latest run and active quarantine metadata
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, has_more]
                 properties:
                   items:
                     type: array
                     items:
                       $ref: "#/components/schemas/TestSpecSummary"
+                  has_more:
+                    type: boolean
+                  next_offset:
+                    type: [integer, "null"]
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":

@@ -367,10 +367,18 @@ LEFT JOIN test_run_results lr
 WHERE ts.org_id = $1
   AND (sqlc.narg('repo_id')::uuid IS NULL OR ts.repo_id = sqlc.narg('repo_id'))
   AND (sqlc.narg('state')::text IS NULL OR ts.current_state = sqlc.narg('state'))
+  AND (
+    sqlc.narg('search')::text IS NULL
+    OR ts.canonical_name ILIKE '%' || sqlc.narg('search') || '%'
+    OR ts.file_path ILIKE '%' || sqlc.narg('search') || '%'
+    OR ts.suite ILIKE '%' || sqlc.narg('search') || '%'
+  )
 ORDER BY
     CASE WHEN ts.current_state = 'DRIFT_DETECTED' THEN 0 ELSE 1 END ASC,
-    ts.last_seen_at DESC
-LIMIT $2;
+    ts.last_seen_at DESC,
+    ts.id DESC
+LIMIT $2
+OFFSET $3;
 
 -- name: GetTestSpecDetailByID :one
 SELECT

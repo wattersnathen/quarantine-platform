@@ -128,13 +128,23 @@ export const platformAPI = {
       body: JSON.stringify(body),
     }),
 
-  listSpecs: (params?: { repo_id?: string; state?: string; limit?: number }) => {
+  listSpecs: (params?: {
+    repo_id?: string;
+    state?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.repo_id) qs.set('repo_id', params.repo_id);
     if (params?.state) qs.set('state', params.state);
+    if (params?.q) qs.set('q', params.q);
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<{ items: TestSpecSummary[] }>(`v1/specs${suffix}`);
+    return request<{ items: TestSpecSummary[]; has_more: boolean; next_offset: number | null }>(
+      `v1/specs${suffix}`,
+    );
   },
 
   getSpecDetail: (id: string) => request<TestSpecDetail>(`v1/specs/${id}`),

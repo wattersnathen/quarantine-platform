@@ -61,11 +61,16 @@ export function formatSLACountdown(slaDueAt: string | null): {
     return { label: 'No SLA', urgent: false };
   }
   const diffMs = new Date(slaDueAt).getTime() - Date.now();
-  const hours = Math.round(diffMs / (1000 * 60 * 60));
-  if (hours < 0) {
-    const overdueDays = Math.max(1, Math.ceil(Math.abs(hours) / 24));
+  if (diffMs < 0) {
+    const overdueHours = Math.abs(diffMs) / (1000 * 60 * 60);
+    if (overdueHours < 24) {
+      const roundedHours = Math.max(1, Math.ceil(overdueHours));
+      return { label: `Overdue ${roundedHours}h`, urgent: true };
+    }
+    const overdueDays = Math.max(1, Math.ceil(overdueHours / 24));
     return { label: `Overdue ${overdueDays}d`, urgent: true };
   }
+  const hours = Math.ceil(diffMs / (1000 * 60 * 60));
   if (hours < 48) {
     return { label: `${hours}h left`, urgent: true };
   }

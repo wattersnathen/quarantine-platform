@@ -19,6 +19,7 @@ coverage.txt
 node_modules/
 .pnpm-store/
 .next/
+.next-e2e/
 out/
 *.tsbuildinfo
 playwright-report/

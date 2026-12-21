@@ -12,7 +12,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import Link from 'next/link';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import {
   allowedNextStates,
@@ -22,11 +22,11 @@ import {
   StateBadge,
 } from '@/components/StateBadge';
 import { platformAPI } from '@/lib/api-client';
-import type { EnforcementMode, SpecState } from '@/lib/types';
+import type { DomainEvent, EnforcementMode, SpecState } from '@/lib/types';
 
 export function SpecDetailView({ specId }: { specId: string }) {
   const queryClient = useQueryClient();
-  const [selectedRunIdx, setSelectedRunIdx] = useState<number>(0);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
   const [reason, setReason] = useState<string>('');
   const [owner, setOwner] = useState<string>('');
@@ -95,6 +95,20 @@ export function SpecDetailView({ specId }: { specId: string }) {
     },
   });
 
+  const allAuditEvents = useMemo<DomainEvent[]>(() => {
+    if (!data) return [];
+    const seen = new Map<string, DomainEvent>();
+    for (const ev of data.active_quarantine?.events ?? []) {
+      seen.set(ev.event_id, ev);
+    }
+    for (const rec of data.quarantine_history) {
+      for (const ev of rec.events ?? []) {
+        seen.set(ev.event_id, ev);
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => b.seq - a.seq);
+  }, [data]);
+
   if (isLoading) {
     return <div className="p-10 text-center text-sm text-slate-400">Loading spec detail...</div>;
   }
@@ -114,7 +128,8 @@ export function SpecDetailView({ specId }: { specId: string }) {
 
   const { spec, active_quarantine: activeQ, quarantine_history: history, recent_results: runs } =
     data;
-  const selectedRun = runs[selectedRunIdx] ?? runs[0] ?? null;
+  const selectedRun =
+    (selectedRunId ? runs.find((r) => r.id === selectedRunId) : null) ?? runs[0] ?? null;
   const sla = formatSLACountdown(activeQ?.sla_due_at ?? null);
   const nextStates = activeQ ? allowedNextStates(activeQ.status) : [];
 
@@ -230,13 +245,13 @@ export function SpecDetailView({ specId }: { specId: string }) {
           <>
             <div className="mt-4 flex flex-wrap items-center gap-2" data-testid="run-timeline-strip">
               {runs.map((run, idx) => {
-                const isSelected = idx === selectedRunIdx;
+                const isSelected = selectedRun?.id === run.id;
                 return (
                   <button
                     key={run.id}
                     type="button"
                     data-testid={`run-pill-${idx}`}
-                    onClick={() => setSelectedRunIdx(idx)}
+                    onClick={() => setSelectedRunId(run.id)}
                     className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
                       isSelected
                         ? 'border-indigo-400 bg-indigo-500/15 text-white'
@@ -322,7 +337,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
         )}
       </div>
 
-      {/* Active Quarantine + Signatures OR 1-Click Quarantine Form */}
+      {/* Active Quarantine + Signatures OR 1-Click Quarantine Form (HEALTHY only) */}
       {activeQ ? (
         <div className="grid gap-6 lg:grid-cols-2">
           {/* Lifecycle & Transitions */}
@@ -427,7 +442,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
             )}
           </div>
         </div>
-      ) : (
+      ) : spec.current_state === 'HEALTHY' ? (
         <div className="rounded-xl border border-indigo-500/30 bg-slate-900/70 p-6">
           <h2 className="text-sm font-semibold text-white">1-Click Quarantine This Spec</h2>
           <p className="mt-1 text-xs text-slate-400">
@@ -444,8 +459,14 @@ export function SpecDetailView({ specId }: { specId: string }) {
             }}
           >
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-300">Reason Summary</label>
+              <label
+                htmlFor="spec-quarantine-reason"
+                className="block text-xs font-medium text-slate-300"
+              >
+                Reason Summary
+              </label>
               <input
+                id="spec-quarantine-reason"
                 required
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
@@ -455,8 +476,14 @@ export function SpecDetailView({ specId }: { specId: string }) {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-300">Enforcement Mode</label>
+              <label
+                htmlFor="spec-quarantine-mode"
+                className="block text-xs font-medium text-slate-300"
+              >
+                Enforcement Mode
+              </label>
               <select
+                id="spec-quarantine-mode"
                 value={mode}
                 onChange={(e) => setMode(e.target.value as EnforcementMode)}
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
@@ -466,8 +493,14 @@ export function SpecDetailView({ specId }: { specId: string }) {
               </select>
             </div>
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-300">Owner Handle</label>
+              <label
+                htmlFor="spec-quarantine-owner"
+                className="block text-xs font-medium text-slate-300"
+              >
+                Owner Handle
+              </label>
               <input
+                id="spec-quarantine-owner"
                 value={owner}
                 onChange={(e) => setOwner(e.target.value)}
                 placeholder="@team-checkout"
@@ -486,6 +519,12 @@ export function SpecDetailView({ specId }: { specId: string }) {
             </div>
           </form>
         </div>
+      ) : (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs text-slate-300">
+          This spec is currently in state <code className="text-slate-100">{spec.current_state}</code>.
+          {spec.current_state === 'RETIRED' &&
+            ' Ingesting a new test run for this spec automatically restores it to HEALTHY before it can be quarantined again.'}
+        </div>
       )}
 
       {/* Immutable Audit Events & Quarantine History (Invariant #10) */}
@@ -493,11 +532,13 @@ export function SpecDetailView({ specId }: { specId: string }) {
         <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-6">
           <div className="flex items-center gap-2">
             <History className="h-4 w-4 text-slate-400" />
-            <h2 className="text-sm font-semibold text-white">Audit Event Trail</h2>
+            <h2 className="text-sm font-semibold text-white">
+              Audit Event Trail ({allAuditEvents.length})
+            </h2>
           </div>
-          {activeQ?.events && activeQ.events.length > 0 ? (
+          {allAuditEvents.length > 0 ? (
             <ul className="mt-4 space-y-2.5 text-xs" data-testid="audit-events-list">
-              {activeQ.events.map((ev) => (
+              {allAuditEvents.map((ev) => (
                 <li
                   key={ev.event_id}
                   className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"

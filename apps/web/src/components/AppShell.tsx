@@ -206,7 +206,7 @@ export function AppShell({
             </p>
           </div>
         ) : (
-          children
+          <div key={currentOrg?.id ?? 'org-loading'}>{children}</div>
         )}
       </main>
     </div>
