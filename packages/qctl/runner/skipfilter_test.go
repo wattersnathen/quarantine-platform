@@ -260,6 +260,8 @@ func TestPlanPlaywrightDiscoverySkip_DefersOnFilteredOrShardedRuns(t *testing.T)
 
 	filteredCmds := [][]string{
 		{"npx", "playwright", "test", "tests/search.spec.ts", "--reporter=json"},
+		{"npx", "playwright", "test", "--project", "webkit", "tests/search.spec.ts", "--reporter=json"},
+		{"npx", "playwright", "test", "--project", "webkit", "search.spec.ts:12", "--reporter=json"},
 		{"npx", "playwright", "test", "--shard=1/4", "--reporter=json"},
 		{"npx", "playwright", "test", "--grep", "@smoke", "--reporter=json"},
 		{"npx", "playwright", "test", "--last-failed", "--reporter=json"},

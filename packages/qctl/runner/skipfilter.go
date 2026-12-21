@@ -304,9 +304,17 @@ func hasPlaywrightScopeFilter(cmd []string) (bool, string) {
 		case arg == "--only-changed" || strings.HasPrefix(arg, "--only-changed="):
 			return true, "--only-changed"
 		case arg == "--project":
-			// Skip all variadic project values.
-			for i+1 < len(cmd) && !strings.HasPrefix(cmd[i+1], "-") {
+			// First non-flag token is the project name; subsequent non-flag tokens may be
+			// variadic project names OR positional file/line filters (e.g. "tests/search.spec.ts").
+			if i+1 < len(cmd) && !strings.HasPrefix(cmd[i+1], "-") {
 				i++
+				for i+1 < len(cmd) && !strings.HasPrefix(cmd[i+1], "-") {
+					next := cmd[i+1]
+					if strings.ContainsAny(next, `/\.:`) {
+						return true, "positional test filter (" + next + ")"
+					}
+					i++
+				}
 			}
 		case strings.HasPrefix(arg, "--project="):
 			continue
