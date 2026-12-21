@@ -369,9 +369,9 @@ WHERE ts.org_id = $1
   AND (sqlc.narg('state')::text IS NULL OR ts.current_state = sqlc.narg('state'))
   AND (
     sqlc.narg('search')::text IS NULL
-    OR ts.canonical_name ILIKE '%' || sqlc.narg('search') || '%'
-    OR ts.file_path ILIKE '%' || sqlc.narg('search') || '%'
-    OR ts.suite ILIKE '%' || sqlc.narg('search') || '%'
+    OR ts.canonical_name ILIKE '%' || sqlc.narg('search') || '%' ESCAPE '\'
+    OR ts.file_path ILIKE '%' || sqlc.narg('search') || '%' ESCAPE '\'
+    OR ts.suite ILIKE '%' || sqlc.narg('search') || '%' ESCAPE '\'
   )
 ORDER BY
     CASE WHEN ts.current_state = 'DRIFT_DETECTED' THEN 0 ELSE 1 END ASC,

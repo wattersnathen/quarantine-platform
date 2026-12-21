@@ -109,7 +109,11 @@ export function AppShell({
     pathname.startsWith('/sign-up') ||
     pathname.startsWith('/session-tasks');
 
-  const { data: currentOrg } = useQuery({
+  const {
+    data: currentOrg,
+    isLoading: orgLoading,
+    error: orgError,
+  } = useQuery({
     queryKey: ['current-org'],
     queryFn: () => platformAPI.getCurrentOrg(),
     enabled: !isAuthPage && authMode !== 'unconfigured',
@@ -205,8 +209,18 @@ export function AppShell({
               session tokens and enforces PostgreSQL Row-Level Security per organization.
             </p>
           </div>
+        ) : orgLoading && !currentOrg ? (
+          <div className="p-10 text-center text-sm text-slate-400">
+            Resolving active organization...
+          </div>
+        ) : orgError && !currentOrg ? (
+          <div className="mx-auto mt-10 max-w-2xl rounded-xl border border-amber-500/30 bg-slate-900/80 p-6 text-sm text-amber-200">
+            {orgError instanceof Error
+              ? orgError.message
+              : 'Select or create an organization in the top-right switcher to continue.'}
+          </div>
         ) : (
-          <div key={currentOrg?.id ?? 'org-loading'}>{children}</div>
+          <div key={currentOrg?.id}>{children}</div>
         )}
       </main>
     </div>

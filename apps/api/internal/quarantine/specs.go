@@ -114,7 +114,7 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) (ListSp
 
 	var searchParam pgtype.Text
 	if trimmed := strings.TrimSpace(filter.Search); trimmed != "" {
-		searchParam = pgtype.Text{String: trimmed, Valid: true}
+		searchParam = pgtype.Text{String: escapeILIKEPattern(trimmed), Valid: true}
 	}
 
 	limit := filter.Limit
@@ -334,4 +334,9 @@ func pgInt4Ptr(v pgtype.Int4) *int32 {
 	}
 	n := v.Int32
 	return &n
+}
+
+func escapeILIKEPattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }

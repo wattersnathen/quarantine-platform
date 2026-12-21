@@ -546,7 +546,7 @@ func TestSpecsEndpoints_TimelineHistoryAndCrossTenantIsolation(t *testing.T) {
 		t.Fatalf("unexpected page 2: %+v", page2)
 	}
 
-	// Search query parameter
+	// Search query parameter (literal substring — "_" must not act as a wildcard)
 	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String()+"&q=empty-history", keyA, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/specs search failed: %d: %s", resp.StatusCode, string(body))
@@ -555,6 +555,15 @@ func TestSpecsEndpoints_TimelineHistoryAndCrossTenantIsolation(t *testing.T) {
 	_ = json.Unmarshal(body, &searchPage)
 	if len(searchPage.Items) != 1 || searchPage.Items[0].ID != noRunQ.TestSpecID {
 		t.Fatalf("expected search to match noRunQ spec, got %+v", searchPage.Items)
+	}
+	resp, body = doJSONRequest(t, http.MethodGet, "/api/v1/specs?repo_id="+repoA.String()+"&q=empty_history", keyA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/specs literal underscore search failed: %d: %s", resp.StatusCode, string(body))
+	}
+	var underscorePage quarantine.ListSpecsPage
+	_ = json.Unmarshal(body, &underscorePage)
+	if len(underscorePage.Items) != 0 {
+		t.Fatalf("expected literal underscore search not to match empty-history, got %+v", underscorePage.Items)
 	}
 
 	// Retire noRunQ and verify resolved quarantine_history still exposes its audit events

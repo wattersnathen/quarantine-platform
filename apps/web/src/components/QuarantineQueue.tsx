@@ -68,7 +68,7 @@ export function QuarantineQueue() {
   const activeModalRepoId = formRepoId || repos[0]?.id || '';
 
   const { data: healthySpecsData } = useQuery({
-    queryKey: ['specs-healthy-for-modal', activeModalRepoId],
+    queryKey: ['specs', 'healthy-for-modal', activeModalRepoId],
     queryFn: () =>
       platformAPI.listSpecs({
         repo_id: activeModalRepoId || undefined,
@@ -118,13 +118,19 @@ export function QuarantineQueue() {
         if (!selectedObservedSpecId) {
           throw new Error('Select an observed HEALTHY spec or switch to Manual Entry.');
         }
-        // Fetch latest observed failure from the server so Stage 1 primary signature matches accurately.
+        // Fetch latest observed failure with an actual Stage 1 signal so primary signature matches accurately.
         const detail = await platformAPI.getSpecDetail(selectedObservedSpecId);
         const latestFailure = detail.recent_results.find(
           (r) =>
-            r.raw_outcome === 'failed' ||
-            r.raw_outcome === 'timed_out' ||
-            r.effective_outcome === 'UNQUARANTINED_FAILURE',
+            (r.raw_outcome === 'failed' ||
+              r.raw_outcome === 'timed_out' ||
+              r.effective_outcome === 'UNQUARANTINED_FAILURE') &&
+            Boolean(
+              r.error_type.trim() ||
+                r.error_message.trim() ||
+                r.stack_trace.trim() ||
+                r.failed_locator.trim(),
+            ),
         );
         const manualFailureProvided =
           formErrorType.trim() !== '' ||

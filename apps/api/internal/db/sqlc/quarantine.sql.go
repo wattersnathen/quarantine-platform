@@ -1357,9 +1357,9 @@ WHERE ts.org_id = $1
   AND ($5::text IS NULL OR ts.current_state = $5)
   AND (
     $6::text IS NULL
-    OR ts.canonical_name ILIKE '%' || $6 || '%'
-    OR ts.file_path ILIKE '%' || $6 || '%'
-    OR ts.suite ILIKE '%' || $6 || '%'
+    OR ts.canonical_name ILIKE '%' || $6 || '%' ESCAPE '\'
+    OR ts.file_path ILIKE '%' || $6 || '%' ESCAPE '\'
+    OR ts.suite ILIKE '%' || $6 || '%' ESCAPE '\'
   )
 ORDER BY
     CASE WHEN ts.current_state = 'DRIFT_DETECTED' THEN 0 ELSE 1 END ASC,
