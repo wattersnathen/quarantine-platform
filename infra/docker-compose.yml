@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: postgres_dev_password
       POSTGRES_DB: quarantine_platform
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5434}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/init-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
@@ -19,7 +19,8 @@ services:
       retries: 10
 
   minio:
-    image: minio/minio:latest
+    image: quay.io/minio/minio:latest
+    profiles: ["storage"]
     container_name: quarantine-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
