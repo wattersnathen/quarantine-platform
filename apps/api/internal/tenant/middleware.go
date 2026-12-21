@@ -6,16 +6,23 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 )
 
-// AuthMiddleware authenticates incoming Bearer tokens and attaches a validated
-// tenant.Context to the request context. Always fails closed with 401 on missing,
-// malformed, unknown, or revoked credentials.
+// AuthMiddleware authenticates incoming Bearer tokens using API keys only.
 func AuthMiddleware(pool *pgxpool.Pool) func(http.Handler) http.Handler {
+	return AuthMiddlewareWithVerifier(pool, nil)
+}
+
+// AuthMiddlewareWithVerifier authenticates incoming Bearer tokens (either scoped
+// qtk_live_ API keys or verified RS256 Clerk session JWTs) and attaches a validated
+// tenant.Context to the request context. Always fails closed on missing, malformed,
+// expired, unknown, or org-less credentials.
+func AuthMiddlewareWithVerifier(pool *pgxpool.Pool, verifier JWTVerifier) func(http.Handler) http.Handler {
 	queries := sqlcdb.New(pool)
 
 	return func(next http.Handler) http.Handler {
@@ -26,37 +33,66 @@ func AuthMiddleware(pool *pgxpool.Pool) func(http.Handler) http.Handler {
 				return
 			}
 
-			if !strings.HasPrefix(token, APIKeyTokenPrefix) {
-				// Clerk JWT verification will be wired in Slice 1D; fail closed for unknown token formats.
+			if strings.HasPrefix(token, APIKeyTokenPrefix) {
+				keyHash := HashAPIKey(token)
+				row, err := queries.LookupAPIKeyByHash(r.Context(), keyHash)
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						writeAuthError(w, http.StatusUnauthorized, "unauthorized", "invalid or revoked API key")
+						return
+					}
+					writeAuthError(w, http.StatusInternalServerError, "internal_error", "authentication lookup failed")
+					return
+				}
+
+				// Defense-in-depth: even if somehow corrupted, never permit agent + quarantine:approve.
+				if err := ValidateActorAndScopes(row.ActorType, row.Scopes); err != nil {
+					writeAuthError(w, http.StatusForbidden, "forbidden", err.Error())
+					return
+				}
+
+				tc := Context{
+					OrgID:     row.OrgID,
+					RepoID:    row.RepoID,
+					ActorID:   "api_key:" + row.ID.String(),
+					ActorType: row.ActorType,
+					Scopes:    row.Scopes,
+				}
+				next.ServeHTTP(w, r.WithContext(WithContext(r.Context(), tc)))
+				return
+			}
+
+			if verifier == nil {
 				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "unsupported or invalid token format")
 				return
 			}
 
-			keyHash := HashAPIKey(token)
-			row, err := queries.LookupAPIKeyByHash(r.Context(), keyHash)
+			claims, err := verifier.Verify(r.Context(), token)
 			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					writeAuthError(w, http.StatusUnauthorized, "unauthorized", "invalid or revoked API key")
-					return
-				}
-				writeAuthError(w, http.StatusInternalServerError, "internal_error", "authentication lookup failed")
+				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session token")
+				return
+			}
+			if claims.ExternalOrgID == "" {
+				writeAuthError(w, http.StatusForbidden, "org_required", "an active organization is required")
 				return
 			}
 
-			// Defense-in-depth: even if somehow corrupted, never permit agent + quarantine:approve.
-			if err := ValidateActorAndScopes(row.ActorType, row.Scopes); err != nil {
-				writeAuthError(w, http.StatusForbidden, "forbidden", err.Error())
+			orgID, err := queries.ResolveExternalOrg(r.Context(), sqlcdb.ResolveExternalOrgParams{
+				ExternalOrgID: claims.ExternalOrgID,
+				OrgSlug:       claims.OrgSlug,
+				OrgName:       claims.OrgName,
+			})
+			if err != nil || orgID == uuid.Nil {
+				writeAuthError(w, http.StatusInternalServerError, "internal_error", "failed to resolve tenant organization")
 				return
 			}
 
 			tc := Context{
-				OrgID:     row.OrgID,
-				RepoID:    row.RepoID,
-				ActorID:   "api_key:" + row.ID.String(),
-				ActorType: row.ActorType,
-				Scopes:    row.Scopes,
+				OrgID:     orgID,
+				ActorID:   "user:" + claims.Subject,
+				ActorType: "user",
+				Scopes:    ScopesForClerkRole(claims.OrgRole),
 			}
-
 			next.ServeHTTP(w, r.WithContext(WithContext(r.Context(), tc)))
 		})
 	}

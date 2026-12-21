@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -300,6 +301,69 @@ func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request)
 		OwnerHandle:     req.OwnerHandle,
 		AppendFailure:   appendFail,
 	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (h *handler) handleListSpecs(w http.ResponseWriter, r *http.Request) {
+	var filter quarantine.ListSpecsFilter
+
+	if repoStr := strings.TrimSpace(r.URL.Query().Get("repo_id")); repoStr != "" {
+		parsed, err := uuid.Parse(repoStr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid repo_id query parameter")
+			return
+		}
+		filter.RepoID = &parsed
+	}
+	if st := strings.TrimSpace(r.URL.Query().Get("state")); st != "" {
+		filter.State = &st
+	}
+	if qStr := strings.TrimSpace(r.URL.Query().Get("q")); qStr != "" {
+		filter.Search = qStr
+	}
+	if limStr := strings.TrimSpace(r.URL.Query().Get("limit")); limStr != "" {
+		parsed, err := strconv.ParseInt(limStr, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid limit query parameter")
+			return
+		}
+		// Cap before narrowing to int32 to avoid CWE-190 integer overflow wraparound.
+		if parsed > 200 {
+			parsed = 200
+		}
+		filter.Limit = int32(parsed)
+	}
+	if offStr := strings.TrimSpace(r.URL.Query().Get("offset")); offStr != "" {
+		parsed, err := strconv.ParseInt(offStr, 10, 32)
+		if err != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid offset query parameter")
+			return
+		}
+		filter.Offset = int32(parsed)
+	}
+
+	page, err := h.qSvc.ListSpecs(r.Context(), filter)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, page)
+}
+
+func (h *handler) handleGetSpec(w http.ResponseWriter, r *http.Request) {
+	specID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid spec id")
+		return
+	}
+
+	detail, err := h.qSvc.GetSpecDetail(r.Context(), specID)
 	if err != nil {
 		writeDomainError(w, err)
 		return

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.2.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 1B — Core Quarantine Domain & Ingestion).
+  version: 0.3.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 1D — Clerk JWT Auth, Spec Detail & Web UI).
 servers:
   - url: http://localhost:8080
 security:
@@ -381,6 +381,83 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+
+  /api/v1/specs:
+    get:
+      summary: List observed test specs in the authenticated organization
+      parameters:
+        - name: repo_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: state
+          in: query
+          schema:
+            $ref: "#/components/schemas/SpecState"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: q
+          in: query
+          description: Optional case-insensitive substring filter over canonical_name, file_path, or suite
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paginated list of observed test specs with latest run and active quarantine metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, has_more]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TestSpecSummary"
+                  has_more:
+                    type: boolean
+                  next_offset:
+                    type: [integer, "null"]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/specs/{id}:
+    get:
+      summary: Fetch a test spec with active quarantine, quarantine history, signatures, and recent run timeline
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Spec detail and failure timeline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TestSpecDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
 components:
   securitySchemes:
@@ -1053,3 +1130,132 @@ components:
           type: string
         append_failure:
           $ref: "#/components/schemas/FailureInput"
+
+    TestSpecSummary:
+      type: object
+      required: [id, org_id, repo_id, repo_github_full_name, test_key, suite, file_path, describe_hierarchy, test_title, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        repo_github_full_name:
+          type: string
+        test_key:
+          type: string
+        suite:
+          type: string
+        file_path:
+          type: string
+        describe_hierarchy:
+          type: array
+          items:
+            type: string
+        test_title:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        owner_team:
+          type: string
+        current_state:
+          $ref: "#/components/schemas/SpecState"
+        last_seen_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        active_quarantine_id:
+          type: [string, "null"]
+          format: uuid
+        active_enforcement_mode:
+          type: [string, "null"]
+        active_masked_ci_hits:
+          type: [integer, "null"]
+        active_sla_due_at:
+          type: [string, "null"]
+          format: date-time
+        latest_raw_outcome:
+          type: [string, "null"]
+        latest_effective_outcome:
+          type: [string, "null"]
+        latest_run_at:
+          type: [string, "null"]
+          format: date-time
+
+    SpecRunResult:
+      type: object
+      required: [id, test_run_id, test_spec_id, raw_outcome, effective_outcome, error_type, error_message, stack_trace, failed_locator, duration_ms, retry_count, run_type, branch, commit_sha, ci_verdict, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        test_run_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        raw_outcome:
+          type: string
+        effective_outcome:
+          type: string
+        structural_hash:
+          type: [string, "null"]
+        error_type:
+          type: string
+        error_message:
+          type: string
+        stack_trace:
+          type: string
+        failed_locator:
+          type: string
+        duration_ms:
+          type: integer
+        retry_count:
+          type: integer
+        run_type:
+          type: string
+        github_run_id:
+          type: [string, "null"]
+        branch:
+          type: string
+        commit_sha:
+          type: string
+        pr_number:
+          type: [integer, "null"]
+        ci_verdict:
+          type: string
+          enum: [pass, fail]
+        created_at:
+          type: string
+          format: date-time
+
+    TestSpecDetail:
+      type: object
+      required: [spec, quarantine_history, recent_results]
+      properties:
+        spec:
+          $ref: "#/components/schemas/TestSpecSummary"
+        active_quarantine:
+          oneOf:
+            - $ref: "#/components/schemas/QuarantineDetail"
+            - type: "null"
+        quarantine_history:
+          type: array
+          items:
+            $ref: "#/components/schemas/QuarantineDetail"
+        recent_results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecRunResult"

@@ -15,10 +15,13 @@ coverage.txt
 .env.local
 .env.*.local
 
-# Node / Next.js (future slices)
+# Node / Next.js
 node_modules/
+.pnpm-store/
 .next/
+.next-e2e/
 out/
+*.tsbuildinfo
 playwright-report/
 test-results/
 

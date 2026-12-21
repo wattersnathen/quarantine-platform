@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -11,13 +12,28 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
-// NewRouter constructs the HTTP router for the Quarantine Platform API.
+// Config holds optional HTTP router configuration such as Clerk JWT verification and CORS.
+type Config struct {
+	JWTVerifier        tenant.JWTVerifier
+	CORSAllowedOrigins []string
+}
+
+// NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
 // pool MUST connect as the non-superuser app_user role (NOBYPASSRLS).
 func NewRouter(pool *pgxpool.Pool) http.Handler {
+	return NewRouterWithConfig(pool, Config{})
+}
+
+// NewRouterWithConfig constructs the HTTP router for the Quarantine Platform API.
+// pool MUST connect as the non-superuser app_user role (NOBYPASSRLS).
+func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	if len(cfg.CORSAllowedOrigins) > 0 {
+		r.Use(corsMiddleware(cfg.CORSAllowedOrigins))
+	}
 
 	h := &handler{
 		pool: pool,
@@ -27,7 +43,7 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 	r.Get("/healthz", h.handleHealthz)
 
 	r.Route("/api/v1", func(r chi.Router) {
-		r.Use(tenant.AuthMiddleware(pool))
+		r.Use(tenant.AuthMiddlewareWithVerifier(pool, cfg.JWTVerifier))
 
 		r.With(tenant.RequireScope("org:read")).Get("/orgs/current", h.handleGetCurrentOrg)
 
@@ -56,7 +72,39 @@ func NewRouter(pool *pgxpool.Pool) http.Handler {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetQuarantine)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Patch("/{id}", h.handleUpdateQuarantine)
 		})
+
+		r.Route("/specs", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListSpecs)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetSpec)
+		})
 	})
 
 	return r
+}
+
+func corsMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
+	allowed := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			if origin != "" {
+				if _, ok := allowed[origin]; ok {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Vary", "Origin")
+					w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+				}
+			}
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
