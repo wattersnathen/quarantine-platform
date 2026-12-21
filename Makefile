@@ -1,4 +1,4 @@
-.PHONY: up down sqlc build-qctl test test-unit test-integration
+.PHONY: up down sqlc build-qctl web-build test test-unit test-integration test-web-e2e
 
 up:
 	docker compose -f infra/docker-compose.yml up -d
@@ -12,6 +12,9 @@ sqlc:
 build-qctl:
 	go build -o bin/qctl ./packages/qctl/cmd/qctl
 
+web-build:
+	pnpm --dir apps/web typecheck && pnpm --dir apps/web build
+
 test:
 	go test -v -race ./...
 
@@ -20,3 +23,6 @@ test-unit:
 
 test-integration:
 	go test -v -race ./apps/api/test/integration/...
+
+test-web-e2e:
+	node apps/web/e2e/run-e2e.mjs

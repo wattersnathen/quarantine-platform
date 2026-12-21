@@ -1,0 +1,165 @@
+import { expect, test } from '@playwright/test';
+
+const API_URL = process.env.E2E_API_URL ?? 'http://127.0.0.1:18080';
+
+test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
+  test('onboarding, API key minting, ingestion, 1-click quarantine, mode toggle, and multi-tenant org switching', async ({
+    page,
+    request,
+  }) => {
+    const uniqueSuffix = Date.now().toString(36);
+    const repoName = `acme/shop-${uniqueSuffix}`;
+
+    // 1. Navigate to Setup & API Keys under Acme Engineering
+    await page.goto('/settings');
+    await expect(page.getByTestId('org-summary')).toContainText('Acme Engineering');
+
+    // 2. Register a new repository and verify Effective Policy Inspector renders platform defaults
+    await page.getByTestId('repo-name-input').fill(repoName);
+    await page.getByTestId('register-repo-btn').click();
+    await expect(page.getByTestId('effective-policy-panel')).toContainText('soft_fail');
+    await expect(page.getByTestId('effective-policy-panel')).toContainText('platform_default');
+
+    // 3. Mint a CI API key and capture its one-time plaintext token
+    await page.getByTestId('api-key-name-input').fill(`Playwright CI ${uniqueSuffix}`);
+    await page.getByTestId('mint-api-key-btn').click();
+    const keyBanner = page.getByTestId('minted-api-key-banner');
+    await expect(keyBanner).toBeVisible();
+    const plaintextKey = (await page.getByTestId('minted-api-key-value').innerText()).trim();
+    expect(plaintextKey.startsWith('qtk_live_')).toBe(true);
+
+    // Fetch repo ID via the freshly minted CI key directly against Go API
+    const reposResp = await request.get(`${API_URL}/api/v1/repos`, {
+      headers: { Authorization: `Bearer ${plaintextKey}` },
+    });
+    expect(reposResp.status()).toBe(200);
+    const reposJson = (await reposResp.json()) as {
+      items: Array<{ id: string; github_full_name: string }>;
+    };
+    const createdRepo = reposJson.items.find((r) => r.github_full_name === repoName);
+    expect(createdRepo).toBeDefined();
+
+    // 4. Ingest Run #1 via minted API key: failing checkout spec + passing login spec -> ci_verdict: fail
+    const ingest1 = await request.post(`${API_URL}/api/v1/ingest/runs`, {
+      headers: { Authorization: `Bearer ${plaintextKey}` },
+      data: {
+        repo_id: createdRepo!.id,
+        branch: 'feat/e2e-smoke',
+        commit_sha: '111aaaa',
+        pr_number: 101,
+        observations: [
+          {
+            suite: 'web-e2e',
+            file_path: 'tests/checkout.spec.ts',
+            describe_hierarchy: ['Checkout'],
+            test_title: 'completes payment',
+            variant: 'chromium',
+            raw_outcome: 'failed',
+            duration_ms: 3400,
+            error_type: 'TimeoutError',
+            error_message: 'locator.click: Timeout 30000ms exceeded',
+            stack_trace: 'at tests/checkout.spec.ts:24:11',
+            failed_locator: "getByTestId('pay-btn')",
+          },
+          {
+            suite: 'web-e2e',
+            file_path: 'tests/login.spec.ts',
+            test_title: 'signs in cleanly',
+            variant: 'chromium',
+            raw_outcome: 'passed',
+            duration_ms: 600,
+          },
+        ],
+      },
+    });
+    expect(ingest1.status()).toBe(201);
+    const ingest1Body = (await ingest1.json()) as { ci_verdict: string };
+    expect(ingest1Body.ci_verdict).toBe('fail');
+
+    // 5. Browse Specs Explorer -> open Spec Detail for the failing checkout spec
+    await page.getByRole('link', { name: 'Specs Explorer' }).click();
+    await expect(page.getByTestId('specs-table')).toContainText('Checkout > completes payment');
+    await page.getByRole('link', { name: 'Checkout > completes payment' }).click();
+
+    await expect(page.getByTestId('spec-title')).toHaveText('Checkout > completes payment');
+    await expect(page.getByTestId('run-timeline-strip')).toContainText('UNQUARANTINED_FAILURE');
+    await expect(page.getByTestId('selected-run-inspector')).toContainText('TimeoutError');
+    await expect(page.getByTestId('selected-run-inspector')).toContainText("getByTestId('pay-btn')");
+
+    // 6. 1-Click Quarantine using observed failure signature
+    await page
+      .getByTestId('quarantine-reason-input')
+      .fill('Known Stripe iframe hydration flake');
+    await page.getByTestId('quarantine-submit-btn').click();
+
+    await expect(page.getByTestId('signatures-list')).toContainText('TimeoutError');
+    await expect(page.getByTestId('signatures-list')).toContainText('PRIMARY');
+    await expect(page.getByTestId('audit-events-list')).toContainText('quarantine.activated');
+
+    // 7. Ingest Run #2 with the same failure -> server masks it (ci_verdict: pass)
+    const ingest2 = await request.post(`${API_URL}/api/v1/ingest/runs`, {
+      headers: { Authorization: `Bearer ${plaintextKey}` },
+      data: {
+        repo_id: createdRepo!.id,
+        branch: 'feat/e2e-smoke',
+        commit_sha: '222bbbb',
+        pr_number: 101,
+        observations: [
+          {
+            suite: 'web-e2e',
+            file_path: 'tests/checkout.spec.ts',
+            describe_hierarchy: ['Checkout'],
+            test_title: 'completes payment',
+            variant: 'chromium',
+            raw_outcome: 'failed',
+            duration_ms: 2900,
+            error_type: 'TimeoutError',
+            error_message: 'locator.click: Timeout 30000ms exceeded',
+            stack_trace: 'at tests/checkout.spec.ts:24:11',
+            failed_locator: "getByTestId('pay-btn')",
+          },
+        ],
+      },
+    });
+    expect(ingest2.status()).toBe(201);
+    const ingest2Body = (await ingest2.json()) as { ci_verdict: string };
+    expect(ingest2Body.ci_verdict).toBe('pass');
+
+    await page.reload();
+    await expect(page.getByTestId('run-timeline-strip')).toContainText('QUARANTINED_KNOWN');
+
+    // 8. Quarantine Queue: verify spec appears with 1 masked hit & toggle soft_fail -> skip
+    await page.getByRole('link', { name: 'Quarantine Queue', exact: true }).click();
+    await expect(page.getByTestId('quarantine-table')).toContainText('Checkout > completes payment');
+    await expect(page.getByTestId('quarantine-table')).toContainText('1 masked hit');
+    await expect(page.getByTestId('quarantine-table')).toContainText('soft_fail');
+
+    await page.getByRole('button', { name: 'Switch to skip' }).first().click();
+    await expect(page.getByTestId('quarantine-table')).toContainText('skip');
+
+    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records leak (RLS verified)
+    const switcher = page.getByTestId('org-switcher');
+    const globexOption = await switcher.locator('option', { hasText: 'Globex Corp' }).getAttribute('value');
+    expect(globexOption).toBeTruthy();
+    await switcher.selectOption(globexOption!);
+
+    await expect(page.getByText('No quarantine records match your filters.')).toBeVisible();
+
+    await page.getByRole('link', { name: 'Setup & API Keys' }).click();
+    await expect(page.getByTestId('org-summary')).toContainText('Globex Corp');
+    await expect(page.getByTestId('api-keys-table')).not.toContainText(`Playwright CI ${uniqueSuffix}`);
+
+    // 10. Switch back to Acme Engineering and revoke the minted API key
+    const acmeOption = await switcher.locator('option', { hasText: 'Acme Engineering' }).getAttribute('value');
+    expect(acmeOption).toBeTruthy();
+    await switcher.selectOption(acmeOption!);
+    await expect(page.getByTestId('org-summary')).toContainText('Acme Engineering');
+
+    const keyRow = page.getByTestId('api-keys-table').locator('tr', {
+      hasText: `Playwright CI ${uniqueSuffix}`,
+    });
+    await expect(keyRow).toContainText('Active');
+    await keyRow.getByRole('button', { name: 'Revoke' }).click();
+    await expect(keyRow).toContainText('Revoked');
+  });
+});

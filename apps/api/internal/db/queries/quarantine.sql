@@ -324,3 +324,131 @@ ON CONFLICT (org_id, repo_id, manifest_version) DO NOTHING;
 SELECT id, org_id, repo_id, manifest_version, spec_keys, created_at
 FROM quarantine_manifest_snapshots
 WHERE org_id = $1 AND repo_id = $2 AND manifest_version = $3;
+
+-- name: ListTestSpecs :many
+SELECT
+    ts.id,
+    ts.org_id,
+    ts.repo_id,
+    r.github_full_name AS repo_github_full_name,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.describe_hierarchy,
+    ts.test_title,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.owner_team,
+    ts.current_state,
+    ts.last_seen_at,
+    ts.created_at,
+    ts.updated_at,
+    qr.id AS active_quarantine_id,
+    qr.enforcement_mode AS active_enforcement_mode,
+    qr.masked_ci_hits AS active_masked_ci_hits,
+    qr.sla_due_at AS active_sla_due_at,
+    lr.raw_outcome AS latest_raw_outcome,
+    lr.effective_outcome AS latest_effective_outcome,
+    lr.created_at AS latest_run_at
+FROM test_specs ts
+JOIN repositories r
+  ON r.org_id = ts.org_id AND r.id = ts.repo_id
+LEFT JOIN quarantine_records qr
+  ON qr.org_id = ts.org_id AND qr.test_spec_id = ts.id AND qr.resolved_at IS NULL
+LEFT JOIN test_run_results lr
+  ON lr.org_id = ts.org_id
+ AND lr.id = (
+    SELECT trr.id
+    FROM test_run_results trr
+    WHERE trr.org_id = ts.org_id AND trr.test_spec_id = ts.id
+    ORDER BY trr.created_at DESC
+    LIMIT 1
+ )
+WHERE ts.org_id = $1
+  AND (sqlc.narg('repo_id')::uuid IS NULL OR ts.repo_id = sqlc.narg('repo_id'))
+  AND (sqlc.narg('state')::text IS NULL OR ts.current_state = sqlc.narg('state'))
+ORDER BY
+    CASE WHEN ts.current_state = 'DRIFT_DETECTED' THEN 0 ELSE 1 END ASC,
+    ts.last_seen_at DESC
+LIMIT $2;
+
+-- name: GetTestSpecDetailByID :one
+SELECT
+    ts.id,
+    ts.org_id,
+    ts.repo_id,
+    r.github_full_name AS repo_github_full_name,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.describe_hierarchy,
+    ts.test_title,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.owner_team,
+    ts.current_state,
+    ts.last_seen_at,
+    ts.created_at,
+    ts.updated_at
+FROM test_specs ts
+JOIN repositories r
+  ON r.org_id = ts.org_id AND r.id = ts.repo_id
+WHERE ts.org_id = $1 AND ts.id = $2;
+
+-- name: ListQuarantinesBySpecID :many
+SELECT
+    qr.id,
+    qr.org_id,
+    qr.test_spec_id,
+    qr.status,
+    qr.enforcement_mode,
+    qr.reason_summary,
+    qr.owner_handle,
+    qr.created_by_actor,
+    qr.approved_by_user,
+    qr.masked_ci_hits,
+    qr.sla_due_at,
+    qr.quarantined_at,
+    qr.resolved_at,
+    qr.created_at,
+    qr.updated_at,
+    ts.repo_id,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.current_state AS spec_current_state
+FROM quarantine_records qr
+JOIN test_specs ts
+  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+WHERE qr.org_id = $1 AND qr.test_spec_id = $2
+ORDER BY qr.created_at DESC;
+
+-- name: ListRecentResultsBySpecID :many
+SELECT
+    trr.id,
+    trr.test_run_id,
+    trr.test_spec_id,
+    trr.raw_outcome,
+    trr.effective_outcome,
+    trr.structural_hash,
+    trr.error_type,
+    trr.error_message,
+    trr.stack_trace,
+    trr.failed_locator,
+    trr.duration_ms,
+    trr.retry_count,
+    trr.created_at,
+    tr.run_type,
+    tr.github_run_id,
+    tr.branch,
+    tr.commit_sha,
+    tr.pr_number,
+    tr.ci_verdict
+FROM test_run_results trr
+JOIN test_runs tr
+  ON tr.org_id = trr.org_id AND tr.id = trr.test_run_id
+WHERE trr.org_id = $1 AND trr.test_spec_id = $2
+ORDER BY trr.created_at DESC
+LIMIT $3;

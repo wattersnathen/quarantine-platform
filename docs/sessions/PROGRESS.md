@@ -3,9 +3,9 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 1 — Multi-Tenant Foundation (`1C` Complete — Ready for Session `1D`)
-- **Next Recommended Slice**: `1D — Web UI + Phase 1 Checkpoint`
-- **Completed ADRs**: None yet (ADR 001 scheduled at `1D` Phase 1 Checkpoint)
+- **Active Phase**: Phase 1 Complete — Ready for Phase 2 (`2A — River Queue & Re-Run Orchestrator`)
+- **Next Recommended Slice**: `2A — River Queue & Re-Run Orchestrator`
+- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`
 
 ---
 
@@ -15,7 +15,7 @@
 - [x] **`1A` — Tenancy & Go Test Harness**: Monorepo bootstrap (`apps/api`, `infra/docker-compose.yml`), Postgres 16 (`pgvector`) + `app_user` non-superuser role, `goose` migrations (`organizations`, `org_memberships`, `api_keys`, `repositories`) with `FORCE ROW LEVEL SECURITY`, `sqlc`, `WithTenantTx`, auth/tenant middleware, and first `testcontainers-go` + `httptest` cross-tenant RLS isolation tests.
 - [x] **`1B` — Core Quarantine Domain & Ingestion**: Migrations (`test_specs`, `quarantine_records`, `failure_signatures`, `test_runs` with `ci_verdict`/`resolved_policy`/`manifest_version`, `test_run_results`, `domain_events`) with RLS, shared `pkg/report` (Playwright JSON + JUnit parsers) & server-authoritative `pkg/fingerprint` (Stage 1 normalizer) + baseline policy resolver with platform defaults & provenance, centralized Go state machine, `/quarantine-manifest`, `/effective-policy`, `/ingest/runs` (returning authoritative `ci_verdict` + policy override metadata), `/quarantines` handlers + integration tests.
 - [x] **`1C` — Zero-Friction Playwright CI Loop**: `packages/qctl` Go CLI binary (raw observation upload, obeys authoritative `ci_verdict` from `/ingest/runs` with fail-open fallback, logs active policy overrides, clean end-of-run summary separating blocking vs. masked `soft_fail` failures, and pre-run discovery-time exclusion for `skip` mode so excluded specs do NOT clutter native Playwright reports with hundreds of `skipped` rows while still reporting `skipped_by_manifest` + `manifest_version` to `/ingest/runs`), `packages/gha-action`, GitHub App Check Run annotations (collapsed masked-flake section), verified against live sandbox Playwright repo.
-- [ ] **`1D` — Web UI + Phase 1 Checkpoint**: Next.js scaffold (Clerk org switcher, API key setup, Quarantine Queue, Spec Detail), Playwright E2E smoke test, Phase 1 "Train the Human" checkpoint, and `docs/adr/001-multitenant-rls-and-go-stack.md`.
+- [x] **`1D` — Web UI + Phase 1 Checkpoint**: Next.js scaffold (Clerk org switcher, API key setup, Quarantine Queue, Spec Detail), Playwright E2E smoke test, Phase 1 "Train the Human" checkpoint, and `docs/adr/001-multitenant-rls-and-go-stack.md`.
 
 ### Phase 2 — River Orchestration, Stage 2 Drift, Playwright Tier 1 & Integrations
 - [ ] **`2A` — River Queue & Re-Run Orchestrator**: Integrate `River` on existing `pgx/v5` pool, transactional `InsertTx` job dispatch, GitHub `workflow_dispatch` Heartbeat & Burn-In orchestration + `infra/workflows/quarantine-rerun.yml`, bind `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` to verified `rerun_jobs` (`passed_iterations >= resolved_policy.burn_in_runs`), integration tests.
@@ -37,7 +37,25 @@
 
 ## Last Session Handoff
 - **Date**: 2026-12-20
-- **Completed (`1C`)**:
+- **Completed (`1D`)**:
+  - Added migration `apps/api/internal/db/migrations/00004_clerk_auth_org_resolution.sql` with narrow `SECURITY DEFINER` boundary function `auth_resolve_external_org` (mirroring `auth_lookup_api_key`) so verified Clerk JWTs resolve/provision `organizations.external_auth_org_id -> organizations.id` without weakening `FORCE ROW LEVEL SECURITY` on `app_user`.
+  - Implemented stdlib RS256 JWKS JWT verifier (`apps/api/internal/tenant/jwt.go`) supporting both Clerk v1 (`org_id`, `org_slug`, `org_role`) and Clerk v2 compact `o` (`o.id`, `o.slg`, `o.rol`) session tokens, strict `alg == "RS256"` / `exp` / `nbf` / `iss` / `azp` validation, fail-closed `403 org_required` on org-less tokens, and role-to-scope RBAC mapping (`org:admin` / `org:member` / `org:viewer`). Wired into `tenant.AuthMiddlewareWithVerifier`, `httpapi.NewRouterWithConfig` (with optional CORS), and `apps/api/cmd/server/main.go`.
+  - Added `GET /api/v1/specs` and `GET /api/v1/specs/{id}` (`apps/api/internal/quarantine/specs.go`, `sqlc` queries in `quarantine.sql`, and `pkg/api/openapi.yaml` v0.3.0) returning observed specs (with `DRIFT_DETECTED` pinned first), active quarantine, historical quarantine records, bound Stage 1 signatures, immutable `domain_events`, and reverse-chronological `recent_results` run timelines.
+  - Added `testcontainers-go` + `httptest.NewServer` integration tests (`apps/api/test/integration/clerk_jwt_and_specs_test.go`) covering Clerk v1/v2 JWT auth, negative cross-tenant RLS isolation, expired/tampered/wrong-issuer/`alg=none`/org-less rejection, role RBAC, and Spec Detail timelines.
+  - Scaffolded Next.js 16 App Router web application (`apps/web`) with TypeScript, Tailwind CSS v4, TanStack Query, `@clerk/nextjs` v7 (`src/proxy.ts`, `<ClerkProvider>` inside `<body>`, `<OrganizationSwitcher hidePersonal />`, `<TaskChooseOrganization />`), server-side API proxy (`/api/platform/[...path]/route.ts`), and full Phase 1 views:
+    - **Quarantine Queue (`/`)**: KPI strip, repo/state/active filters, `DRIFT_DETECTED` pinning, inline `soft_fail`/`skip` toggle, SLA countdown, quick state transitions, and Quarantine Spec modal.
+    - **Specs Explorer (`/specs`) & Spec Detail (`/specs/[id]`)**: Run-by-run failure timeline strip with per-run error/locator/stack inspector, active quarantine lifecycle transitions, bound Stage 1 signatures, immutable audit trail & quarantine history, and 1-click quarantine preserving observed `error_type`/failure fields.
+    - **Setup, API Keys & Effective Policy (`/settings`)**: Repo registration, Effective Policy Inspector with per-field provenance & "Overridden from default" badges, scoped API key minting (one-time `qtk_live_...` banner, Invariant #15 agent guardrail) & revocation, and copy-paste GitHub Actions Playwright snippet.
+  - Added hermetic Playwright E2E smoke test (`apps/web/e2e/smoke.spec.ts` + `apps/web/e2e/run-e2e.mjs` + `make test-web-e2e`) running against live Next.js + live Go API (`app_user`) + ephemeral `pgvector/pgvector:pg16` container + ephemeral RS256 JWKS server, verifying end-to-end onboarding, API key minting, ingestion, 1-click quarantine, Stage 1 masking, `soft_fail -> skip` toggle, live multi-tenant org switching RLS isolation, and key revocation.
+  - Authored Phase 1 ADR: `docs/adr/001-multitenant-rls-and-go-stack.md`.
+- **Gotchas / Edge Cases Discovered**:
+  - **`sqlc` `LEFT JOIN LATERAL` nullability inference**: `sqlc v1.31.1` inferred non-nullable Go types (`string` / `time.Time`) for columns projected from `LEFT JOIN LATERAL (...) ON true`. Rewriting `ListTestSpecs` to a standard `LEFT JOIN test_run_results lr ON lr.org_id = ts.org_id AND lr.id = (...)` produced exact nullable `pgtype.Text` and `*time.Time` fields while still using the covering `(org_id, test_spec_id, created_at DESC)` index.
+  - **TanStack Query race on multi-tenant org switching**: Calling only `invalidateQueries()` on an org switch allowed an in-flight request from the previous org to resolve *after* the switch. Calling `await queryClient.cancelQueries(); await queryClient.resetQueries();` in both `ClerkOrgCacheGuard` and `LocalOrgSwitcher` eliminates cross-org stale-cache races completely.
+  - **Next.js 16 `allowedDevOrigins` & `agentRules`**: Next.js 16 blocks `/_next/*` dev assets if accessed via `127.0.0.1` instead of `localhost` unless `allowedDevOrigins` is set, and auto-generates `apps/web/AGENTS.md` unless `agentRules: false` is set in `next.config.ts`.
+  - **Clerk Core 3 (`@clerk/nextjs` v7) + Next.js 16**: Uses `src/proxy.ts` (not `middleware.ts`), requires `<ClerkProvider>` inside `<body>`, and avoids deprecated `createRouteMatcher`. Auth pages (`/sign-in`, `/sign-up`, `/session-tasks/choose-organization`) must set `dynamic = 'force-dynamic'` so `next build` succeeds before Clerk keys are provided.
+- **Next Session Prompt Suggestion**: *"Start Slice 2A from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`1C`) Summary
   - Extended `IngestResultItem` in `pkg/api/openapi.yaml` and `apps/api/internal/quarantine/service.go` with additive server-normalized `file_path` so CLI summaries and GitHub Check Run annotations are self-contained.
   - Implemented `packages/qctl` Go CLI binary (`packages/qctl/cmd/qctl/main.go`) and orchestration package (`packages/qctl/runner/`):
     - `client.go`: strict-timeout (`3s` default) HTTP client for `GET /api/v1/repos/{id}/quarantine-manifest?mode=skip` and `POST /api/v1/ingest/runs` with zero local quarantine caching (Invariants #6, #11).

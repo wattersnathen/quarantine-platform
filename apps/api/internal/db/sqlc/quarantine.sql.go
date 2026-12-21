@@ -552,6 +552,78 @@ func (q *Queries) GetTestSpecByKey(ctx context.Context, arg GetTestSpecByKeyPara
 	return i, err
 }
 
+const getTestSpecDetailByID = `-- name: GetTestSpecDetailByID :one
+SELECT
+    ts.id,
+    ts.org_id,
+    ts.repo_id,
+    r.github_full_name AS repo_github_full_name,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.describe_hierarchy,
+    ts.test_title,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.owner_team,
+    ts.current_state,
+    ts.last_seen_at,
+    ts.created_at,
+    ts.updated_at
+FROM test_specs ts
+JOIN repositories r
+  ON r.org_id = ts.org_id AND r.id = ts.repo_id
+WHERE ts.org_id = $1 AND ts.id = $2
+`
+
+type GetTestSpecDetailByIDParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	ID    uuid.UUID `json:"id"`
+}
+
+type GetTestSpecDetailByIDRow struct {
+	ID                 uuid.UUID `json:"id"`
+	OrgID              uuid.UUID `json:"org_id"`
+	RepoID             uuid.UUID `json:"repo_id"`
+	RepoGithubFullName string    `json:"repo_github_full_name"`
+	TestKey            string    `json:"test_key"`
+	Suite              string    `json:"suite"`
+	FilePath           string    `json:"file_path"`
+	DescribeHierarchy  []string  `json:"describe_hierarchy"`
+	TestTitle          string    `json:"test_title"`
+	CanonicalName      string    `json:"canonical_name"`
+	VariantKey         string    `json:"variant_key"`
+	OwnerTeam          string    `json:"owner_team"`
+	CurrentState       string    `json:"current_state"`
+	LastSeenAt         time.Time `json:"last_seen_at"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+func (q *Queries) GetTestSpecDetailByID(ctx context.Context, arg GetTestSpecDetailByIDParams) (GetTestSpecDetailByIDRow, error) {
+	row := q.db.QueryRow(ctx, getTestSpecDetailByID, arg.OrgID, arg.ID)
+	var i GetTestSpecDetailByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.RepoID,
+		&i.RepoGithubFullName,
+		&i.TestKey,
+		&i.Suite,
+		&i.FilePath,
+		&i.DescribeHierarchy,
+		&i.TestTitle,
+		&i.CanonicalName,
+		&i.VariantKey,
+		&i.OwnerTeam,
+		&i.CurrentState,
+		&i.LastSeenAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getTestSpecRepoByID = `-- name: GetTestSpecRepoByID :one
 SELECT id, repo_id
 FROM test_specs
@@ -905,6 +977,207 @@ func (q *Queries) ListQuarantines(ctx context.Context, arg ListQuarantinesParams
 	return items, nil
 }
 
+const listQuarantinesBySpecID = `-- name: ListQuarantinesBySpecID :many
+SELECT
+    qr.id,
+    qr.org_id,
+    qr.test_spec_id,
+    qr.status,
+    qr.enforcement_mode,
+    qr.reason_summary,
+    qr.owner_handle,
+    qr.created_by_actor,
+    qr.approved_by_user,
+    qr.masked_ci_hits,
+    qr.sla_due_at,
+    qr.quarantined_at,
+    qr.resolved_at,
+    qr.created_at,
+    qr.updated_at,
+    ts.repo_id,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.current_state AS spec_current_state
+FROM quarantine_records qr
+JOIN test_specs ts
+  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+WHERE qr.org_id = $1 AND qr.test_spec_id = $2
+ORDER BY qr.created_at DESC
+`
+
+type ListQuarantinesBySpecIDParams struct {
+	OrgID      uuid.UUID `json:"org_id"`
+	TestSpecID uuid.UUID `json:"test_spec_id"`
+}
+
+type ListQuarantinesBySpecIDRow struct {
+	ID               uuid.UUID   `json:"id"`
+	OrgID            uuid.UUID   `json:"org_id"`
+	TestSpecID       uuid.UUID   `json:"test_spec_id"`
+	Status           string      `json:"status"`
+	EnforcementMode  string      `json:"enforcement_mode"`
+	ReasonSummary    string      `json:"reason_summary"`
+	OwnerHandle      string      `json:"owner_handle"`
+	CreatedByActor   string      `json:"created_by_actor"`
+	ApprovedByUser   pgtype.Text `json:"approved_by_user"`
+	MaskedCiHits     int32       `json:"masked_ci_hits"`
+	SlaDueAt         *time.Time  `json:"sla_due_at"`
+	QuarantinedAt    *time.Time  `json:"quarantined_at"`
+	ResolvedAt       *time.Time  `json:"resolved_at"`
+	CreatedAt        time.Time   `json:"created_at"`
+	UpdatedAt        time.Time   `json:"updated_at"`
+	RepoID           uuid.UUID   `json:"repo_id"`
+	TestKey          string      `json:"test_key"`
+	Suite            string      `json:"suite"`
+	FilePath         string      `json:"file_path"`
+	CanonicalName    string      `json:"canonical_name"`
+	VariantKey       string      `json:"variant_key"`
+	SpecCurrentState string      `json:"spec_current_state"`
+}
+
+func (q *Queries) ListQuarantinesBySpecID(ctx context.Context, arg ListQuarantinesBySpecIDParams) ([]ListQuarantinesBySpecIDRow, error) {
+	rows, err := q.db.Query(ctx, listQuarantinesBySpecID, arg.OrgID, arg.TestSpecID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListQuarantinesBySpecIDRow{}
+	for rows.Next() {
+		var i ListQuarantinesBySpecIDRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.TestSpecID,
+			&i.Status,
+			&i.EnforcementMode,
+			&i.ReasonSummary,
+			&i.OwnerHandle,
+			&i.CreatedByActor,
+			&i.ApprovedByUser,
+			&i.MaskedCiHits,
+			&i.SlaDueAt,
+			&i.QuarantinedAt,
+			&i.ResolvedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.RepoID,
+			&i.TestKey,
+			&i.Suite,
+			&i.FilePath,
+			&i.CanonicalName,
+			&i.VariantKey,
+			&i.SpecCurrentState,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentResultsBySpecID = `-- name: ListRecentResultsBySpecID :many
+SELECT
+    trr.id,
+    trr.test_run_id,
+    trr.test_spec_id,
+    trr.raw_outcome,
+    trr.effective_outcome,
+    trr.structural_hash,
+    trr.error_type,
+    trr.error_message,
+    trr.stack_trace,
+    trr.failed_locator,
+    trr.duration_ms,
+    trr.retry_count,
+    trr.created_at,
+    tr.run_type,
+    tr.github_run_id,
+    tr.branch,
+    tr.commit_sha,
+    tr.pr_number,
+    tr.ci_verdict
+FROM test_run_results trr
+JOIN test_runs tr
+  ON tr.org_id = trr.org_id AND tr.id = trr.test_run_id
+WHERE trr.org_id = $1 AND trr.test_spec_id = $2
+ORDER BY trr.created_at DESC
+LIMIT $3
+`
+
+type ListRecentResultsBySpecIDParams struct {
+	OrgID      uuid.UUID `json:"org_id"`
+	TestSpecID uuid.UUID `json:"test_spec_id"`
+	Limit      int32     `json:"limit"`
+}
+
+type ListRecentResultsBySpecIDRow struct {
+	ID               uuid.UUID   `json:"id"`
+	TestRunID        uuid.UUID   `json:"test_run_id"`
+	TestSpecID       uuid.UUID   `json:"test_spec_id"`
+	RawOutcome       string      `json:"raw_outcome"`
+	EffectiveOutcome string      `json:"effective_outcome"`
+	StructuralHash   pgtype.Text `json:"structural_hash"`
+	ErrorType        string      `json:"error_type"`
+	ErrorMessage     string      `json:"error_message"`
+	StackTrace       string      `json:"stack_trace"`
+	FailedLocator    string      `json:"failed_locator"`
+	DurationMs       int32       `json:"duration_ms"`
+	RetryCount       int32       `json:"retry_count"`
+	CreatedAt        time.Time   `json:"created_at"`
+	RunType          string      `json:"run_type"`
+	GithubRunID      pgtype.Text `json:"github_run_id"`
+	Branch           string      `json:"branch"`
+	CommitSha        string      `json:"commit_sha"`
+	PrNumber         pgtype.Int4 `json:"pr_number"`
+	CiVerdict        string      `json:"ci_verdict"`
+}
+
+func (q *Queries) ListRecentResultsBySpecID(ctx context.Context, arg ListRecentResultsBySpecIDParams) ([]ListRecentResultsBySpecIDRow, error) {
+	rows, err := q.db.Query(ctx, listRecentResultsBySpecID, arg.OrgID, arg.TestSpecID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentResultsBySpecIDRow{}
+	for rows.Next() {
+		var i ListRecentResultsBySpecIDRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TestRunID,
+			&i.TestSpecID,
+			&i.RawOutcome,
+			&i.EffectiveOutcome,
+			&i.StructuralHash,
+			&i.ErrorType,
+			&i.ErrorMessage,
+			&i.StackTrace,
+			&i.FailedLocator,
+			&i.DurationMs,
+			&i.RetryCount,
+			&i.CreatedAt,
+			&i.RunType,
+			&i.GithubRunID,
+			&i.Branch,
+			&i.CommitSha,
+			&i.PrNumber,
+			&i.CiVerdict,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRepoQuarantineManifest = `-- name: ListRepoQuarantineManifest :many
 SELECT
     qr.id AS quarantine_record_id,
@@ -1029,6 +1302,136 @@ func (q *Queries) ListTestRunResultsByRun(ctx context.Context, arg ListTestRunRe
 			&i.DurationMs,
 			&i.RetryCount,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTestSpecs = `-- name: ListTestSpecs :many
+SELECT
+    ts.id,
+    ts.org_id,
+    ts.repo_id,
+    r.github_full_name AS repo_github_full_name,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.describe_hierarchy,
+    ts.test_title,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.owner_team,
+    ts.current_state,
+    ts.last_seen_at,
+    ts.created_at,
+    ts.updated_at,
+    qr.id AS active_quarantine_id,
+    qr.enforcement_mode AS active_enforcement_mode,
+    qr.masked_ci_hits AS active_masked_ci_hits,
+    qr.sla_due_at AS active_sla_due_at,
+    lr.raw_outcome AS latest_raw_outcome,
+    lr.effective_outcome AS latest_effective_outcome,
+    lr.created_at AS latest_run_at
+FROM test_specs ts
+JOIN repositories r
+  ON r.org_id = ts.org_id AND r.id = ts.repo_id
+LEFT JOIN quarantine_records qr
+  ON qr.org_id = ts.org_id AND qr.test_spec_id = ts.id AND qr.resolved_at IS NULL
+LEFT JOIN test_run_results lr
+  ON lr.org_id = ts.org_id
+ AND lr.id = (
+    SELECT trr.id
+    FROM test_run_results trr
+    WHERE trr.org_id = ts.org_id AND trr.test_spec_id = ts.id
+    ORDER BY trr.created_at DESC
+    LIMIT 1
+ )
+WHERE ts.org_id = $1
+  AND ($3::uuid IS NULL OR ts.repo_id = $3)
+  AND ($4::text IS NULL OR ts.current_state = $4)
+ORDER BY
+    CASE WHEN ts.current_state = 'DRIFT_DETECTED' THEN 0 ELSE 1 END ASC,
+    ts.last_seen_at DESC
+LIMIT $2
+`
+
+type ListTestSpecsParams struct {
+	OrgID  uuid.UUID   `json:"org_id"`
+	Limit  int32       `json:"limit"`
+	RepoID *uuid.UUID  `json:"repo_id"`
+	State  pgtype.Text `json:"state"`
+}
+
+type ListTestSpecsRow struct {
+	ID                     uuid.UUID   `json:"id"`
+	OrgID                  uuid.UUID   `json:"org_id"`
+	RepoID                 uuid.UUID   `json:"repo_id"`
+	RepoGithubFullName     string      `json:"repo_github_full_name"`
+	TestKey                string      `json:"test_key"`
+	Suite                  string      `json:"suite"`
+	FilePath               string      `json:"file_path"`
+	DescribeHierarchy      []string    `json:"describe_hierarchy"`
+	TestTitle              string      `json:"test_title"`
+	CanonicalName          string      `json:"canonical_name"`
+	VariantKey             string      `json:"variant_key"`
+	OwnerTeam              string      `json:"owner_team"`
+	CurrentState           string      `json:"current_state"`
+	LastSeenAt             time.Time   `json:"last_seen_at"`
+	CreatedAt              time.Time   `json:"created_at"`
+	UpdatedAt              time.Time   `json:"updated_at"`
+	ActiveQuarantineID     *uuid.UUID  `json:"active_quarantine_id"`
+	ActiveEnforcementMode  pgtype.Text `json:"active_enforcement_mode"`
+	ActiveMaskedCiHits     pgtype.Int4 `json:"active_masked_ci_hits"`
+	ActiveSlaDueAt         *time.Time  `json:"active_sla_due_at"`
+	LatestRawOutcome       pgtype.Text `json:"latest_raw_outcome"`
+	LatestEffectiveOutcome pgtype.Text `json:"latest_effective_outcome"`
+	LatestRunAt            *time.Time  `json:"latest_run_at"`
+}
+
+func (q *Queries) ListTestSpecs(ctx context.Context, arg ListTestSpecsParams) ([]ListTestSpecsRow, error) {
+	rows, err := q.db.Query(ctx, listTestSpecs,
+		arg.OrgID,
+		arg.Limit,
+		arg.RepoID,
+		arg.State,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTestSpecsRow{}
+	for rows.Next() {
+		var i ListTestSpecsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.RepoID,
+			&i.RepoGithubFullName,
+			&i.TestKey,
+			&i.Suite,
+			&i.FilePath,
+			&i.DescribeHierarchy,
+			&i.TestTitle,
+			&i.CanonicalName,
+			&i.VariantKey,
+			&i.OwnerTeam,
+			&i.CurrentState,
+			&i.LastSeenAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ActiveQuarantineID,
+			&i.ActiveEnforcementMode,
+			&i.ActiveMaskedCiHits,
+			&i.ActiveSlaDueAt,
+			&i.LatestRawOutcome,
+			&i.LatestEffectiveOutcome,
+			&i.LatestRunAt,
 		); err != nil {
 			return nil, err
 		}

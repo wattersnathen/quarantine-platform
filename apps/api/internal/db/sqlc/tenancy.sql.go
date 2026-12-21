@@ -331,6 +331,27 @@ func (q *Queries) LookupAPIKeyByHash(ctx context.Context, pKeyHash string) (Look
 	return i, err
 }
 
+const resolveExternalOrg = `-- name: ResolveExternalOrg :one
+SELECT auth_resolve_external_org(
+    $1::text,
+    $2::text,
+    $3::text
+)::uuid AS org_id
+`
+
+type ResolveExternalOrgParams struct {
+	ExternalOrgID string `json:"external_org_id"`
+	OrgSlug       string `json:"org_slug"`
+	OrgName       string `json:"org_name"`
+}
+
+func (q *Queries) ResolveExternalOrg(ctx context.Context, arg ResolveExternalOrgParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, resolveExternalOrg, arg.ExternalOrgID, arg.OrgSlug, arg.OrgName)
+	var org_id uuid.UUID
+	err := row.Scan(&org_id)
+	return org_id, err
+}
+
 const revokeAPIKey = `-- name: RevokeAPIKey :one
 UPDATE api_keys
 SET revoked_at = now()

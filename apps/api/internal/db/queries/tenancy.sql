@@ -2,6 +2,13 @@
 SELECT id, org_id, repo_id, actor_type, scopes
 FROM auth_lookup_api_key($1);
 
+-- name: ResolveExternalOrg :one
+SELECT auth_resolve_external_org(
+    sqlc.arg('external_org_id')::text,
+    sqlc.arg('org_slug')::text,
+    sqlc.arg('org_name')::text
+)::uuid AS org_id;
+
 -- name: GetOrganizationByID :one
 SELECT id, slug, name, external_auth_org_id, plan_limits, created_at
 FROM organizations

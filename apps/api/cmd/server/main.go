@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
 func main() {
@@ -63,9 +65,34 @@ func main() {
 		port = "8080"
 	}
 
+	var routerCfg httpapi.Config
+	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
+		var azp []string
+		if rawAzp := strings.TrimSpace(os.Getenv("CLERK_AUTHORIZED_PARTIES")); rawAzp != "" {
+			for _, part := range strings.Split(rawAzp, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					azp = append(azp, trimmed)
+				}
+			}
+		}
+		routerCfg.JWTVerifier = tenant.NewJWKSJWTVerifier(tenant.JWKSConfig{
+			JWKSURL:           jwksURL,
+			Issuer:            strings.TrimSpace(os.Getenv("CLERK_ISSUER")),
+			AuthorizedParties: azp,
+		})
+		logger.Info("clerk RS256 JWKS verifier enabled", "jwks_url", jwksURL)
+	}
+	if rawOrigins := strings.TrimSpace(os.Getenv("CORS_ALLOWED_ORIGINS")); rawOrigins != "" {
+		for _, part := range strings.Split(rawOrigins, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				routerCfg.CORSAllowedOrigins = append(routerCfg.CORSAllowedOrigins, trimmed)
+			}
+		}
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           httpapi.NewRouter(pool),
+		Handler:           httpapi.NewRouterWithConfig(pool, routerCfg),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

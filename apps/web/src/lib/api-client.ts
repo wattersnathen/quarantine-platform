@@ -1,0 +1,141 @@
+import type {
+  APIErrorPayload,
+  APIKey,
+  CreateAPIKeyResponse,
+  EnforcementMode,
+  Organization,
+  QuarantineDetail,
+  Repository,
+  ResolvedPolicySnapshot,
+  SpecState,
+  TestSpecDetail,
+  TestSpecSummary,
+} from './types';
+
+export class PlatformAPIError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'PlatformAPIError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`/api/platform/${path.replace(/^\/+/, '')}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    cache: 'no-store',
+  });
+
+  if (!res.ok) {
+    let payload: APIErrorPayload = { error: `Request failed (${res.status})` };
+    try {
+      payload = (await res.json()) as APIErrorPayload;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new PlatformAPIError(res.status, payload.error || res.statusText, payload.code);
+  }
+
+  return (await res.json()) as T;
+}
+
+export const platformAPI = {
+  getCurrentOrg: () => request<Organization>('v1/orgs/current'),
+
+  listRepos: () => request<{ items: Repository[] }>('v1/repos'),
+
+  createRepo: (body: { github_full_name: string; policy_config?: Record<string, unknown> }) =>
+    request<Repository>('v1/repos', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getEffectivePolicy: (repoId: string) =>
+    request<ResolvedPolicySnapshot>(`v1/repos/${repoId}/effective-policy`),
+
+  listAPIKeys: () => request<{ items: APIKey[] }>('v1/api-keys'),
+
+  createAPIKey: (body: {
+    name: string;
+    repo_id?: string | null;
+    actor_type: 'ci' | 'agent' | 'user';
+    scopes: string[];
+  }) =>
+    request<CreateAPIKeyResponse>('v1/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  revokeAPIKey: (id: string) =>
+    request<APIKey>(`v1/api-keys/${id}`, {
+      method: 'DELETE',
+    }),
+
+  listQuarantines: (params?: { repo_id?: string; status?: string; active_only?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.active_only) qs.set('active_only', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ items: QuarantineDetail[] }>(`v1/quarantines${suffix}`);
+  },
+
+  createQuarantine: (body: {
+    action?: 'quarantine' | 'propose';
+    test_spec_id?: string;
+    repo_id?: string;
+    identity?: {
+      suite: string;
+      file_path: string;
+      describe_hierarchy?: string[];
+      test_title: string;
+      variant?: string;
+    };
+    enforcement_mode?: EnforcementMode;
+    reason_summary: string;
+    owner_handle?: string;
+    failure?: {
+      error_type?: string;
+      error_message?: string;
+      stack_trace?: string;
+      failed_locator?: string;
+    };
+  }) =>
+    request<QuarantineDetail>('v1/quarantines', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateQuarantine: (
+    id: string,
+    body: {
+      target_state?: SpecState;
+      enforcement_mode?: EnforcementMode;
+      reason_summary?: string;
+      owner_handle?: string;
+    },
+  ) =>
+    request<QuarantineDetail>(`v1/quarantines/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  listSpecs: (params?: { repo_id?: string; state?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    if (params?.state) qs.set('state', params.state);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ items: TestSpecSummary[] }>(`v1/specs${suffix}`);
+  },
+
+  getSpecDetail: (id: string) => request<TestSpecDetail>(`v1/specs/${id}`),
+};
