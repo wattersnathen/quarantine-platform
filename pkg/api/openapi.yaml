@@ -671,7 +671,7 @@ components:
 
     QuarantineManifestItem:
       type: object
-      required: [quarantine_record_id, test_spec_id, test_key, suite, file_path, canonical_name, variant_key, current_state, enforcement_mode]
+      required: [quarantine_record_id, test_spec_id, test_key, suite, file_path, describe_hierarchy, test_title, canonical_name, variant_key, current_state, enforcement_mode]
       properties:
         quarantine_record_id:
           type: string
@@ -685,6 +685,12 @@ components:
           type: string
         file_path:
           type: string
+        describe_hierarchy:
+          type: array
+          items:
+            type: string
+        test_title:
+          type: string
         canonical_name:
           type: string
         variant_key:
@@ -696,11 +702,13 @@ components:
 
     QuarantineManifest:
       type: object
-      required: [repo_id, manifest_version, generated_at, items]
+      required: [repo_id, repo_github_full_name, manifest_version, generated_at, items]
       properties:
         repo_id:
           type: string
           format: uuid
+        repo_github_full_name:
+          type: string
         manifest_version:
           type: string
         generated_at:
@@ -807,12 +815,14 @@ components:
 
     IngestResultItem:
       type: object
-      required: [test_spec_id, test_key, canonical_name, variant_key, raw_outcome, effective_outcome, spec_state]
+      required: [test_spec_id, test_key, file_path, canonical_name, variant_key, raw_outcome, effective_outcome, spec_state]
       properties:
         test_spec_id:
           type: string
           format: uuid
         test_key:
+          type: string
+        file_path:
           type: string
         canonical_name:
           type: string
@@ -830,7 +840,7 @@ components:
 
     IngestRunResponse:
       type: object
-      required: [run_id, repo_id, ci_verdict, policy_overrides_active, resolved_policy, summary, results]
+      required: [run_id, repo_id, repo_github_full_name, ci_verdict, policy_overrides_active, resolved_policy, summary, results]
       properties:
         run_id:
           type: string
@@ -838,6 +848,8 @@ components:
         repo_id:
           type: string
           format: uuid
+        repo_github_full_name:
+          type: string
         ci_verdict:
           type: string
           enum: [pass, fail]

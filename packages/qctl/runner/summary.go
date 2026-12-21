@@ -1,0 +1,333 @@
+package runner
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
+	"github.com/wattersnathen/quarantine-platform/pkg/report"
+)
+
+type classifiedResult struct {
+	Item        IngestResultItem
+	Observation *report.TestObservation
+}
+
+func classifyResults(resp *IngestRunResponse, observations []report.TestObservation) (blocking, masked, drift, skippedByManifest []classifiedResult) {
+	if resp == nil {
+		return nil, nil, nil, nil
+	}
+	for i, item := range resp.Results {
+		cr := classifiedResult{
+			Item:        item,
+			Observation: matchObservation(item, i, observations),
+		}
+		switch item.EffectiveOutcome {
+		case EffectiveUnquarFail, EffectiveRegEscFail:
+			blocking = append(blocking, cr)
+		case EffectiveQuarKnown:
+			masked = append(masked, cr)
+		case EffectiveQuarDrift:
+			drift = append(drift, cr)
+		case EffectiveSkippedMan:
+			skippedByManifest = append(skippedByManifest, cr)
+		}
+	}
+	return blocking, masked, drift, skippedByManifest
+}
+
+func matchObservation(item IngestResultItem, idx int, observations []report.TestObservation) *report.TestObservation {
+	if idx >= 0 && idx < len(observations) {
+		obs := &observations[idx]
+		canon := fingerprint.CanonicalName(obs.DescribeHierarchy, obs.TestTitle)
+		if canon == item.CanonicalName && strings.TrimSpace(obs.Variant) == strings.TrimSpace(item.VariantKey) {
+			return obs
+		}
+		// Fallback check when DescribeHierarchy wasn't populated in unit test fixtures.
+		if strings.TrimSpace(obs.TestTitle) != "" && strings.HasSuffix(item.CanonicalName, obs.TestTitle) {
+			return obs
+		}
+	}
+	for i := range observations {
+		obs := &observations[i]
+		canon := fingerprint.CanonicalName(obs.DescribeHierarchy, obs.TestTitle)
+		if canon == item.CanonicalName && strings.TrimSpace(obs.Variant) == strings.TrimSpace(item.VariantKey) {
+			return obs
+		}
+	}
+	return nil
+}
+
+// FormatTerminalSummary renders a concise, developer-friendly CLI summary clearly
+// separating blocking failures from masked soft_fail flakes, drift warnings, and
+// manifest-skipped specs.
+func FormatTerminalSummary(resp *IngestRunResponse, observations []report.TestObservation) string {
+	if resp == nil {
+		return ""
+	}
+	blocking, masked, drift, skippedMan := classifyResults(resp, observations)
+
+	var b strings.Builder
+	verdictLabel := "PASS"
+	if resp.CIVerdict != VerdictPass {
+		verdictLabel = "FAIL"
+	}
+
+	fmt.Fprintf(&b, "\n=== Quarantine Guard Verdict: %s ===\n", verdictLabel)
+	fmt.Fprintf(&b, "Run ID: %s | Total: %d | Passed: %d | Blocking: %d | Masked (soft_fail): %d | Drift: %d | Skipped (manifest): %d",
+		resp.RunID,
+		resp.Summary.Total,
+		resp.Summary.Passed,
+		resp.Summary.UnquarantinedFailures+resp.Summary.RegressionEscalatedFailures,
+		resp.Summary.QuarantinedKnown,
+		resp.Summary.QuarantinedDrift,
+		resp.Summary.SkippedByManifest,
+	)
+	if resp.Summary.RunErrors > 0 {
+		fmt.Fprintf(&b, " | Run Errors: %d", resp.Summary.RunErrors)
+	}
+	b.WriteString("\n")
+
+	if len(resp.PolicyOverridesActive.NonDefaultKeys) > 0 {
+		rev := resp.PolicyOverridesActive.ConfigRevision
+		if rev == "" {
+			rev = "custom"
+		}
+		fmt.Fprintf(&b, "Policy overrides active (%s): %s\n",
+			rev, strings.Join(resp.PolicyOverridesActive.NonDefaultKeys, ", "))
+	}
+
+	if len(blocking) > 0 {
+		fmt.Fprintf(&b, "\nBlocking Failures (%d):\n", len(blocking))
+		for _, cr := range blocking {
+			fmt.Fprintf(&b, "  [FAIL] %s%s (%s)\n",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+			if msg := firstLineError(cr.Observation); msg != "" {
+				fmt.Fprintf(&b, "         %s\n", msg)
+			}
+		}
+	}
+
+	if len(resp.RunErrors) > 0 {
+		fmt.Fprintf(&b, "\nRunner Errors (%d):\n", len(resp.RunErrors))
+		for _, re := range resp.RunErrors {
+			fmt.Fprintf(&b, "  [ERR]  %s\n", truncateSnippet(re.Message, 200))
+		}
+	}
+
+	if len(drift) > 0 {
+		fmt.Fprintf(&b, "\nDrift Warnings (%d):\n", len(drift))
+		for _, cr := range drift {
+			fmt.Fprintf(&b, "  [DRIFT] %s%s (%s) — new unrecognized failure signature\n",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+			if msg := firstLineError(cr.Observation); msg != "" {
+				fmt.Fprintf(&b, "          %s\n", msg)
+			}
+		}
+	}
+
+	if len(masked) > 0 {
+		fmt.Fprintf(&b, "\nMasked Quarantined Failures (soft_fail) (%d):\n", len(masked))
+		for _, cr := range masked {
+			fmt.Fprintf(&b, "  [MASKED] %s%s (%s)\n",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+		}
+	}
+
+	if len(skippedMan) > 0 {
+		mv := ""
+		if resp.ManifestVersion != nil && *resp.ManifestVersion != "" {
+			mv = fmt.Sprintf(" [manifest %s]", *resp.ManifestVersion)
+		}
+		fmt.Fprintf(&b, "\nSkipped by Manifest (%d)%s:\n", len(skippedMan), mv)
+		for _, cr := range skippedMan {
+			fmt.Fprintf(&b, "  [SKIP] %s%s (%s)\n",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+		}
+	}
+
+	return b.String()
+}
+
+// FormatMarkdownSummary renders GitHub-flavored Markdown for both GitHub Check Runs
+// and $GITHUB_STEP_SUMMARY, keeping masked known flakes collapsed inside <details>.
+func FormatMarkdownSummary(resp *IngestRunResponse, observations []report.TestObservation, dashboardURL string) (title, summary, text string) {
+	if resp == nil {
+		return "Quarantine Guard", "", ""
+	}
+	blocking, masked, drift, skippedMan := classifyResults(resp, observations)
+	blockingCount := len(blocking) + len(resp.RunErrors)
+
+	if resp.CIVerdict == VerdictPass {
+		title = fmt.Sprintf("Passed — %d passed", resp.Summary.Passed)
+		if resp.Summary.QuarantinedKnown > 0 {
+			title += fmt.Sprintf(", %d quarantined masked", resp.Summary.QuarantinedKnown)
+		}
+		if resp.Summary.SkippedByManifest > 0 {
+			title += fmt.Sprintf(", %d skipped by manifest", resp.Summary.SkippedByManifest)
+		}
+	} else {
+		title = fmt.Sprintf("Failed — %d blocking", blockingCount)
+		if resp.Summary.QuarantinedDrift > 0 && blockingCount == 0 {
+			title = fmt.Sprintf("Failed — %d drift failure(s) blocked CI", resp.Summary.QuarantinedDrift)
+		}
+		if resp.Summary.QuarantinedKnown > 0 {
+			title += fmt.Sprintf(", %d quarantined masked", resp.Summary.QuarantinedKnown)
+		}
+	}
+
+	var sum strings.Builder
+	verdictBadge := "**PASS**"
+	if resp.CIVerdict != VerdictPass {
+		verdictBadge = "**FAIL**"
+	}
+	fmt.Fprintf(&sum, "### Quarantine Guard: %s\n\n", verdictBadge)
+	sum.WriteString("| Passed | Blocking Failures | Masked (`soft_fail`) | Drift Warnings | Skipped by Manifest | Run Errors |\n")
+	sum.WriteString("| :---: | :---: | :---: | :---: | :---: | :---: |\n")
+	fmt.Fprintf(&sum, "| %d | %d | %d | %d | %d | %d |\n",
+		resp.Summary.Passed,
+		resp.Summary.UnquarantinedFailures+resp.Summary.RegressionEscalatedFailures,
+		resp.Summary.QuarantinedKnown,
+		resp.Summary.QuarantinedDrift,
+		resp.Summary.SkippedByManifest,
+		resp.Summary.RunErrors,
+	)
+
+	if len(resp.PolicyOverridesActive.NonDefaultKeys) > 0 {
+		rev := resp.PolicyOverridesActive.ConfigRevision
+		if rev == "" {
+			rev = "custom"
+		}
+		fmt.Fprintf(&sum, "\n> **Policy overrides active** (`%s`): `%s`\n",
+			rev, strings.Join(resp.PolicyOverridesActive.NonDefaultKeys, "`, `"))
+	}
+
+	if dashboardURL != "" {
+		base := strings.TrimRight(strings.TrimSpace(dashboardURL), "/")
+		fmt.Fprintf(&sum, "\n[Inspect Run `%s` in Quarantine Platform](%s/runs/%s)\n", resp.RunID, base, resp.RunID)
+	}
+
+	if len(blocking) > 0 {
+		sum.WriteString("\n#### Blocking Failures\n\n")
+		for _, cr := range blocking {
+			msg := firstLineError(cr.Observation)
+			if msg != "" {
+				fmt.Fprintf(&sum, "- **%s**%s (`%s`): %s\n",
+					cr.Item.CanonicalName,
+					formatVariantSuffix(cr.Item.VariantKey),
+					nonEmptyFilePath(cr.Item, cr.Observation),
+					msg,
+				)
+			} else {
+				fmt.Fprintf(&sum, "- **%s**%s (`%s`)\n",
+					cr.Item.CanonicalName,
+					formatVariantSuffix(cr.Item.VariantKey),
+					nonEmptyFilePath(cr.Item, cr.Observation),
+				)
+			}
+		}
+	}
+
+	if len(resp.RunErrors) > 0 {
+		sum.WriteString("\n#### Runner Errors\n\n")
+		for _, re := range resp.RunErrors {
+			fmt.Fprintf(&sum, "- `%s`\n", truncateSnippet(re.Message, 240))
+		}
+	}
+
+	var details strings.Builder
+
+	if len(drift) > 0 {
+		fmt.Fprintf(&details, "<details open>\n<summary>Drift Warnings (%d) — New Unrecognized Failure Signature</summary>\n\n", len(drift))
+		for _, cr := range drift {
+			fmt.Fprintf(&details, "- **%s**%s (`%s`)",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+			if msg := firstLineError(cr.Observation); msg != "" {
+				fmt.Fprintf(&details, ": %s", msg)
+			}
+			details.WriteString("\n")
+		}
+		details.WriteString("\n</details>\n\n")
+	}
+
+	if len(masked) > 0 {
+		fmt.Fprintf(&details, "<details>\n<summary>Masked Quarantined Failures (%d)</summary>\n\n", len(masked))
+		for _, cr := range masked {
+			fmt.Fprintf(&details, "- `%s`%s (`%s`)",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+			if msg := firstLineError(cr.Observation); msg != "" {
+				fmt.Fprintf(&details, " — %s", msg)
+			}
+			details.WriteString("\n")
+		}
+		details.WriteString("\n</details>\n\n")
+	}
+
+	if len(skippedMan) > 0 {
+		mv := ""
+		if resp.ManifestVersion != nil && *resp.ManifestVersion != "" {
+			mv = fmt.Sprintf(" (`%s`)", *resp.ManifestVersion)
+		}
+		fmt.Fprintf(&details, "<details>\n<summary>Skipped by Quarantine Manifest (%d)%s</summary>\n\n", len(skippedMan), mv)
+		for _, cr := range skippedMan {
+			fmt.Fprintf(&details, "- `%s`%s (`%s`)\n",
+				cr.Item.CanonicalName,
+				formatVariantSuffix(cr.Item.VariantKey),
+				nonEmptyFilePath(cr.Item, cr.Observation),
+			)
+		}
+		details.WriteString("\n</details>\n")
+	}
+
+	return title, strings.TrimSpace(sum.String()), strings.TrimSpace(details.String())
+}
+
+func formatVariantSuffix(variant string) string {
+	v := strings.TrimSpace(variant)
+	if v == "" || v == "*" {
+		return ""
+	}
+	return " [" + v + "]"
+}
+
+func nonEmptyFilePath(item IngestResultItem, obs *report.TestObservation) string {
+	if strings.TrimSpace(item.FilePath) != "" {
+		return item.FilePath
+	}
+	if obs != nil && strings.TrimSpace(obs.FilePath) != "" {
+		return obs.FilePath
+	}
+	return "unknown"
+}
+
+func firstLineError(obs *report.TestObservation) string {
+	if obs == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(obs.ErrorMessage)
+	if msg == "" {
+		return ""
+	}
+	if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
+		msg = msg[:nl]
+	}
+	return truncateSnippet(msg, 180)
+}

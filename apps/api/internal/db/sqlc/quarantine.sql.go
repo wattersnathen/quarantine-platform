@@ -484,7 +484,7 @@ func (q *Queries) GetTestRunByID(ctx context.Context, arg GetTestRunByIDParams) 
 }
 
 const getTestSpecByIDForUpdate = `-- name: GetTestSpecByIDForUpdate :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title
 FROM test_specs
 WHERE org_id = $1 AND id = $2
 FOR UPDATE
@@ -512,12 +512,14 @@ func (q *Queries) GetTestSpecByIDForUpdate(ctx context.Context, arg GetTestSpecB
 		&i.LastSeenAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DescribeHierarchy,
+		&i.TestTitle,
 	)
 	return i, err
 }
 
 const getTestSpecByKey = `-- name: GetTestSpecByKey :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title
 FROM test_specs
 WHERE org_id = $1 AND test_key = $2
 `
@@ -544,6 +546,8 @@ func (q *Queries) GetTestSpecByKey(ctx context.Context, arg GetTestSpecByKeyPara
 		&i.LastSeenAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DescribeHierarchy,
+		&i.TestTitle,
 	)
 	return i, err
 }
@@ -908,6 +912,8 @@ SELECT
     ts.test_key,
     ts.suite,
     ts.file_path,
+    ts.describe_hierarchy,
+    ts.test_title,
     ts.canonical_name,
     ts.variant_key,
     ts.current_state,
@@ -943,6 +949,8 @@ type ListRepoQuarantineManifestRow struct {
 	TestKey            string    `json:"test_key"`
 	Suite              string    `json:"suite"`
 	FilePath           string    `json:"file_path"`
+	DescribeHierarchy  []string  `json:"describe_hierarchy"`
+	TestTitle          string    `json:"test_title"`
 	CanonicalName      string    `json:"canonical_name"`
 	VariantKey         string    `json:"variant_key"`
 	CurrentState       string    `json:"current_state"`
@@ -965,6 +973,8 @@ func (q *Queries) ListRepoQuarantineManifest(ctx context.Context, arg ListRepoQu
 			&i.TestKey,
 			&i.Suite,
 			&i.FilePath,
+			&i.DescribeHierarchy,
+			&i.TestTitle,
 			&i.CanonicalName,
 			&i.VariantKey,
 			&i.CurrentState,
@@ -1116,7 +1126,7 @@ UPDATE test_specs
 SET current_state = $3,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title
 `
 
 type UpdateTestSpecStateParams struct {
@@ -1142,6 +1152,8 @@ func (q *Queries) UpdateTestSpecState(ctx context.Context, arg UpdateTestSpecSta
 		&i.LastSeenAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DescribeHierarchy,
+		&i.TestTitle,
 	)
 	return i, err
 }
@@ -1221,31 +1233,37 @@ INSERT INTO test_specs (
     test_key,
     suite,
     file_path,
+    describe_hierarchy,
+    test_title,
     canonical_name,
     variant_key,
     owner_team,
     last_seen_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
 ON CONFLICT (org_id, test_key) DO UPDATE
 SET suite = EXCLUDED.suite,
     file_path = EXCLUDED.file_path,
+    describe_hierarchy = EXCLUDED.describe_hierarchy,
+    test_title = EXCLUDED.test_title,
     canonical_name = EXCLUDED.canonical_name,
     variant_key = EXCLUDED.variant_key,
     last_seen_at = now(),
     updated_at = now()
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title
 `
 
 type UpsertTestSpecParams struct {
-	OrgID         uuid.UUID `json:"org_id"`
-	RepoID        uuid.UUID `json:"repo_id"`
-	TestKey       string    `json:"test_key"`
-	Suite         string    `json:"suite"`
-	FilePath      string    `json:"file_path"`
-	CanonicalName string    `json:"canonical_name"`
-	VariantKey    string    `json:"variant_key"`
-	OwnerTeam     string    `json:"owner_team"`
+	OrgID             uuid.UUID `json:"org_id"`
+	RepoID            uuid.UUID `json:"repo_id"`
+	TestKey           string    `json:"test_key"`
+	Suite             string    `json:"suite"`
+	FilePath          string    `json:"file_path"`
+	DescribeHierarchy []string  `json:"describe_hierarchy"`
+	TestTitle         string    `json:"test_title"`
+	CanonicalName     string    `json:"canonical_name"`
+	VariantKey        string    `json:"variant_key"`
+	OwnerTeam         string    `json:"owner_team"`
 }
 
 func (q *Queries) UpsertTestSpec(ctx context.Context, arg UpsertTestSpecParams) (TestSpec, error) {
@@ -1255,6 +1273,8 @@ func (q *Queries) UpsertTestSpec(ctx context.Context, arg UpsertTestSpecParams) 
 		arg.TestKey,
 		arg.Suite,
 		arg.FilePath,
+		arg.DescribeHierarchy,
+		arg.TestTitle,
 		arg.CanonicalName,
 		arg.VariantKey,
 		arg.OwnerTeam,
@@ -1274,6 +1294,8 @@ func (q *Queries) UpsertTestSpec(ctx context.Context, arg UpsertTestSpecParams) 
 		&i.LastSeenAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DescribeHierarchy,
+		&i.TestTitle,
 	)
 	return i, err
 }

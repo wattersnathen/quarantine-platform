@@ -107,6 +107,8 @@ type ManifestItem struct {
 	TestKey            string    `json:"test_key"`
 	Suite              string    `json:"suite"`
 	FilePath           string    `json:"file_path"`
+	DescribeHierarchy  []string  `json:"describe_hierarchy"`
+	TestTitle          string    `json:"test_title"`
 	CanonicalName      string    `json:"canonical_name"`
 	VariantKey         string    `json:"variant_key"`
 	CurrentState       State     `json:"current_state"`
@@ -115,10 +117,11 @@ type ManifestItem struct {
 
 // ManifestResponse is returned by GET /api/v1/repos/{id}/quarantine-manifest.
 type ManifestResponse struct {
-	RepoID          uuid.UUID      `json:"repo_id"`
-	ManifestVersion string         `json:"manifest_version"`
-	GeneratedAt     time.Time      `json:"generated_at"`
-	Items           []ManifestItem `json:"items"`
+	RepoID             uuid.UUID      `json:"repo_id"`
+	RepoGithubFullName string         `json:"repo_github_full_name"`
+	ManifestVersion    string         `json:"manifest_version"`
+	GeneratedAt        time.Time      `json:"generated_at"`
+	Items              []ManifestItem `json:"items"`
 }
 
 // CreateQuarantineInput captures parameters for POST /api/v1/quarantines.
@@ -167,6 +170,7 @@ type IngestRunInput struct {
 type IngestResultItem struct {
 	TestSpecID       uuid.UUID `json:"test_spec_id"`
 	TestKey          string    `json:"test_key"`
+	FilePath         string    `json:"file_path"`
 	CanonicalName    string    `json:"canonical_name"`
 	VariantKey       string    `json:"variant_key"`
 	RawOutcome       string    `json:"raw_outcome"`
@@ -198,6 +202,7 @@ type PolicyOverridesSummary struct {
 type IngestRunResponse struct {
 	RunID                 uuid.UUID                     `json:"run_id"`
 	RepoID                uuid.UUID                     `json:"repo_id"`
+	RepoGithubFullName    string                        `json:"repo_github_full_name"`
 	CIVerdict             string                        `json:"ci_verdict"`
 	ManifestVersion       *string                       `json:"manifest_version"`
 	PolicyOverridesActive PolicyOverridesSummary        `json:"policy_overrides_active"`
@@ -248,10 +253,11 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 
 	var resp ManifestResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		if _, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+		repo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
 			OrgID: tc.OrgID,
 			ID:    repoID,
-		}); err != nil {
+		})
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -278,6 +284,8 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 				TestKey:            row.TestKey,
 				Suite:              row.Suite,
 				FilePath:           row.FilePath,
+				DescribeHierarchy:  nonNilStringSlice(row.DescribeHierarchy),
+				TestTitle:          row.TestTitle,
 				CanonicalName:      row.CanonicalName,
 				VariantKey:         row.VariantKey,
 				CurrentState:       State(row.CurrentState),
@@ -310,10 +318,11 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 		}
 
 		resp = ManifestResponse{
-			RepoID:          repoID,
-			ManifestVersion: version,
-			GeneratedAt:     time.Now().UTC(),
-			Items:           items,
+			RepoID:             repoID,
+			RepoGithubFullName: repo.GithubFullName,
+			ManifestVersion:    version,
+			GeneratedAt:        time.Now().UTC(),
+			Items:              items,
 		}
 		return nil
 	})
@@ -904,7 +913,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	var resp IngestRunResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		// 1. Resolve repository & effective policy snapshot with provenance.
-		resolvedPolicy, err := resolveRepoPolicyTx(ctx, q, tc.OrgID, in.RepoID)
+		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, in.RepoID)
 		if err != nil {
 			return err
 		}
@@ -1211,6 +1220,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			resultItems = append(resultItems, IngestResultItem{
 				TestSpecID:       ev.spec.ID,
 				TestKey:          ev.spec.TestKey,
+				FilePath:         ev.spec.FilePath,
 				CanonicalName:    ev.spec.CanonicalName,
 				VariantKey:       ev.spec.VariantKey,
 				RawOutcome:       string(ev.obs.RawOutcome),
@@ -1246,10 +1256,11 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		}
 
 		resp = IngestRunResponse{
-			RunID:           run.ID,
-			RepoID:          in.RepoID,
-			CIVerdict:       ciVerdict,
-			ManifestVersion: manifestVerPtr,
+			RunID:              run.ID,
+			RepoID:             in.RepoID,
+			RepoGithubFullName: repoRow.GithubFullName,
+			CIVerdict:          ciVerdict,
+			ManifestVersion:    manifestVerPtr,
 			PolicyOverridesActive: PolicyOverridesSummary{
 				NonDefaultKeys: resolvedPolicy.NonDefaultKeys,
 				ConfigRevision: resolvedPolicy.ConfigRevision,
@@ -1266,12 +1277,17 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 }
 
 func resolveRepoPolicyTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID) (policy.ResolvedPolicySnapshot, error) {
+	snap, _, err := resolveRepoPolicyWithRepoTx(ctx, q, orgID, repoID)
+	return snap, err
+}
+
+func resolveRepoPolicyWithRepoTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID) (policy.ResolvedPolicySnapshot, sqlcdb.Repository, error) {
 	org, err := q.GetOrganizationByID(ctx, orgID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return policy.ResolvedPolicySnapshot{}, ErrNotFound
+			return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, ErrNotFound
 		}
-		return policy.ResolvedPolicySnapshot{}, err
+		return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, err
 	}
 	repo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
 		OrgID: orgID,
@@ -1279,9 +1295,9 @@ func resolveRepoPolicyTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID u
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return policy.ResolvedPolicySnapshot{}, ErrNotFound
+			return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, ErrNotFound
 		}
-		return policy.ResolvedPolicySnapshot{}, err
+		return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, err
 	}
 	return policy.Resolve(
 		org.PlanLimits,
@@ -1289,7 +1305,7 @@ func resolveRepoPolicyTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID u
 		repo.PolicyConfig,
 		"repo:"+repo.GithubFullName,
 		nil,
-	), nil
+	), repo, nil
 }
 
 func upsertSpecTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID, id fingerprint.TestIdentity) (sqlcdb.TestSpec, error) {
@@ -1298,19 +1314,28 @@ func upsertSpecTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUI
 		suite = "default"
 	}
 	normFile := fingerprint.NormalizeFilePath(id.FilePath)
-	canonicalName := fingerprint.CanonicalName(id.DescribeHierarchy, id.TestTitle)
+	describeParts := make([]string, 0, len(id.DescribeHierarchy))
+	for _, d := range id.DescribeHierarchy {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
+			describeParts = append(describeParts, trimmed)
+		}
+	}
+	testTitle := strings.TrimSpace(id.TestTitle)
+	canonicalName := fingerprint.CanonicalName(describeParts, testTitle)
 	variant := strings.TrimSpace(id.Variant)
 	testKey := fingerprint.ComputeTestKey(orgID, repoID, id)
 
 	return q.UpsertTestSpec(ctx, sqlcdb.UpsertTestSpecParams{
-		OrgID:         orgID,
-		RepoID:        repoID,
-		TestKey:       testKey,
-		Suite:         suite,
-		FilePath:      normFile,
-		CanonicalName: canonicalName,
-		VariantKey:    variant,
-		OwnerTeam:     "",
+		OrgID:             orgID,
+		RepoID:            repoID,
+		TestKey:           testKey,
+		Suite:             suite,
+		FilePath:          normFile,
+		DescribeHierarchy: describeParts,
+		TestTitle:         testTitle,
+		CanonicalName:     canonicalName,
+		VariantKey:        variant,
+		OwnerTeam:         "",
 	})
 }
 
