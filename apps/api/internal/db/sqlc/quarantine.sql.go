@@ -51,7 +51,7 @@ INSERT INTO quarantine_records (
     resolved_at
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle
 `
 
 type CreateQuarantineRecordParams struct {
@@ -101,6 +101,7 @@ func (q *Queries) CreateQuarantineRecord(ctx context.Context, arg CreateQuaranti
 		&i.UpdatedAt,
 		&i.LastConfirmedAt,
 		&i.ConsecutivePasses,
+		&i.RecoveryCycle,
 	)
 	return i, err
 }
@@ -117,24 +118,26 @@ INSERT INTO test_runs (
     manifest_version,
     ci_verdict,
     resolved_policy,
-    rerun_job_id
+    rerun_job_id,
+    rerun_execution_key
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key
 `
 
 type CreateTestRunParams struct {
-	OrgID           uuid.UUID   `json:"org_id"`
-	RepoID          uuid.UUID   `json:"repo_id"`
-	RunType         string      `json:"run_type"`
-	GithubRunID     pgtype.Text `json:"github_run_id"`
-	Branch          string      `json:"branch"`
-	CommitSha       string      `json:"commit_sha"`
-	PrNumber        pgtype.Int4 `json:"pr_number"`
-	ManifestVersion pgtype.Text `json:"manifest_version"`
-	CiVerdict       string      `json:"ci_verdict"`
-	ResolvedPolicy  []byte      `json:"resolved_policy"`
-	RerunJobID      *uuid.UUID  `json:"rerun_job_id"`
+	OrgID             uuid.UUID   `json:"org_id"`
+	RepoID            uuid.UUID   `json:"repo_id"`
+	RunType           string      `json:"run_type"`
+	GithubRunID       pgtype.Text `json:"github_run_id"`
+	Branch            string      `json:"branch"`
+	CommitSha         string      `json:"commit_sha"`
+	PrNumber          pgtype.Int4 `json:"pr_number"`
+	ManifestVersion   pgtype.Text `json:"manifest_version"`
+	CiVerdict         string      `json:"ci_verdict"`
+	ResolvedPolicy    []byte      `json:"resolved_policy"`
+	RerunJobID        *uuid.UUID  `json:"rerun_job_id"`
+	RerunExecutionKey pgtype.Text `json:"rerun_execution_key"`
 }
 
 func (q *Queries) CreateTestRun(ctx context.Context, arg CreateTestRunParams) (TestRun, error) {
@@ -150,6 +153,7 @@ func (q *Queries) CreateTestRun(ctx context.Context, arg CreateTestRunParams) (T
 		arg.CiVerdict,
 		arg.ResolvedPolicy,
 		arg.RerunJobID,
+		arg.RerunExecutionKey,
 	)
 	var i TestRun
 	err := row.Scan(
@@ -166,6 +170,7 @@ func (q *Queries) CreateTestRun(ctx context.Context, arg CreateTestRunParams) (T
 		&i.ResolvedPolicy,
 		&i.CreatedAt,
 		&i.RerunJobID,
+		&i.RerunExecutionKey,
 	)
 	return i, err
 }
@@ -248,7 +253,7 @@ func (q *Queries) CreateTestRunResult(ctx context.Context, arg CreateTestRunResu
 }
 
 const getActiveQuarantineBySpecID = `-- name: GetActiveQuarantineBySpecID :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL
 `
@@ -279,6 +284,7 @@ func (q *Queries) GetActiveQuarantineBySpecID(ctx context.Context, arg GetActive
 		&i.UpdatedAt,
 		&i.LastConfirmedAt,
 		&i.ConsecutivePasses,
+		&i.RecoveryCycle,
 	)
 	return i, err
 }
@@ -406,7 +412,7 @@ func (q *Queries) GetQuarantineDetailByID(ctx context.Context, arg GetQuarantine
 }
 
 const getQuarantineRecordByIDForUpdate = `-- name: GetQuarantineRecordByIDForUpdate :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle
 FROM quarantine_records
 WHERE org_id = $1 AND id = $2
 FOR UPDATE
@@ -438,6 +444,7 @@ func (q *Queries) GetQuarantineRecordByIDForUpdate(ctx context.Context, arg GetQ
 		&i.UpdatedAt,
 		&i.LastConfirmedAt,
 		&i.ConsecutivePasses,
+		&i.RecoveryCycle,
 	)
 	return i, err
 }
@@ -469,7 +476,7 @@ func (q *Queries) GetQuarantineRecordMetaByID(ctx context.Context, arg GetQuaran
 }
 
 const getTestRunByID = `-- name: GetTestRunByID :one
-SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id
+SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key
 FROM test_runs
 WHERE org_id = $1 AND id = $2
 `
@@ -496,6 +503,7 @@ func (q *Queries) GetTestRunByID(ctx context.Context, arg GetTestRunByIDParams) 
 		&i.ResolvedPolicy,
 		&i.CreatedAt,
 		&i.RerunJobID,
+		&i.RerunExecutionKey,
 	)
 	return i, err
 }
@@ -1570,9 +1578,10 @@ SET status = $3,
     sla_due_at = $8,
     quarantined_at = $9,
     resolved_at = $10,
+    recovery_cycle = $11,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle
 `
 
 type UpdateQuarantineRecordTransitionParams struct {
@@ -1586,6 +1595,7 @@ type UpdateQuarantineRecordTransitionParams struct {
 	SlaDueAt        *time.Time  `json:"sla_due_at"`
 	QuarantinedAt   *time.Time  `json:"quarantined_at"`
 	ResolvedAt      *time.Time  `json:"resolved_at"`
+	RecoveryCycle   int32       `json:"recovery_cycle"`
 }
 
 func (q *Queries) UpdateQuarantineRecordTransition(ctx context.Context, arg UpdateQuarantineRecordTransitionParams) (QuarantineRecord, error) {
@@ -1600,6 +1610,7 @@ func (q *Queries) UpdateQuarantineRecordTransition(ctx context.Context, arg Upda
 		arg.SlaDueAt,
 		arg.QuarantinedAt,
 		arg.ResolvedAt,
+		arg.RecoveryCycle,
 	)
 	var i QuarantineRecord
 	err := row.Scan(
@@ -1620,6 +1631,7 @@ func (q *Queries) UpdateQuarantineRecordTransition(ctx context.Context, arg Upda
 		&i.UpdatedAt,
 		&i.LastConfirmedAt,
 		&i.ConsecutivePasses,
+		&i.RecoveryCycle,
 	)
 	return i, err
 }

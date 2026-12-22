@@ -83,19 +83,20 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBodyBytes)
 
 	var req struct {
-		RepoID          uuid.UUID                `json:"repo_id"`
-		RunType         string                   `json:"run_type"`
-		GithubRunID     string                   `json:"github_run_id"`
-		Branch          string                   `json:"branch"`
-		CommitSHA       string                   `json:"commit_sha"`
-		PRNumber        *int32                   `json:"pr_number"`
-		ManifestVersion string                   `json:"manifest_version"`
-		RerunJobID      *uuid.UUID               `json:"rerun_job_id"`
-		Suite           string                   `json:"suite"`
-		ReportFormat    string                   `json:"report_format"`
-		RawReport       string                   `json:"raw_report"`
-		Observations    []report.TestObservation `json:"observations"`
-		RunErrors       []report.RunError        `json:"run_errors"`
+		RepoID            uuid.UUID                `json:"repo_id"`
+		RunType           string                   `json:"run_type"`
+		GithubRunID       string                   `json:"github_run_id"`
+		Branch            string                   `json:"branch"`
+		CommitSHA         string                   `json:"commit_sha"`
+		PRNumber          *int32                   `json:"pr_number"`
+		ManifestVersion   string                   `json:"manifest_version"`
+		RerunJobID        *uuid.UUID               `json:"rerun_job_id"`
+		RerunExecutionKey string                   `json:"rerun_execution_key"`
+		Suite             string                   `json:"suite"`
+		ReportFormat      string                   `json:"report_format"`
+		RawReport         string                   `json:"raw_report"`
+		Observations      []report.TestObservation `json:"observations"`
+		RunErrors         []report.RunError        `json:"run_errors"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeDecodeError(w, err)
@@ -130,16 +131,17 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := h.qSvc.IngestRun(r.Context(), quarantine.IngestRunInput{
-		RepoID:          req.RepoID,
-		RunType:         req.RunType,
-		GithubRunID:     req.GithubRunID,
-		Branch:          req.Branch,
-		CommitSHA:       req.CommitSHA,
-		PRNumber:        req.PRNumber,
-		ManifestVersion: req.ManifestVersion,
-		RerunJobID:      req.RerunJobID,
-		Observations:    observations,
-		RunErrors:       runErrors,
+		RepoID:            req.RepoID,
+		RunType:           req.RunType,
+		GithubRunID:       req.GithubRunID,
+		Branch:            req.Branch,
+		CommitSHA:         req.CommitSHA,
+		PRNumber:          req.PRNumber,
+		ManifestVersion:   req.ManifestVersion,
+		RerunJobID:        req.RerunJobID,
+		RerunExecutionKey: req.RerunExecutionKey,
+		Observations:      observations,
+		RunErrors:         runErrors,
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -481,6 +483,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "burn_in_not_verified", err.Error())
 	case errors.Is(err, quarantine.ErrActiveRerunExists):
 		writeError(w, http.StatusConflict, "active_rerun_exists", err.Error())
+	case errors.Is(err, quarantine.ErrDuplicateRerunExecution):
+		writeError(w, http.StatusConflict, "duplicate_rerun_execution", err.Error())
+	case errors.Is(err, quarantine.ErrJobQueueUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "job_queue_unavailable", err.Error())
 	case errors.Is(err, quarantine.ErrValidation),
 		errors.Is(err, quarantine.ErrInvalidState),
 		errors.Is(err, quarantine.ErrInvalidEnforcementMode),

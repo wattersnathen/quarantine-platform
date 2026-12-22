@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -176,16 +177,17 @@ type ListQuarantinesFilter struct {
 
 // IngestRunInput captures parameters for POST /api/v1/ingest/runs.
 type IngestRunInput struct {
-	RepoID          uuid.UUID
-	RunType         string
-	GithubRunID     string
-	Branch          string
-	CommitSHA       string
-	PRNumber        *int32
-	ManifestVersion string
-	RerunJobID      *uuid.UUID
-	Observations    []report.TestObservation
-	RunErrors       []report.RunError
+	RepoID            uuid.UUID
+	RunType           string
+	GithubRunID       string
+	Branch            string
+	CommitSHA         string
+	PRNumber          *int32
+	ManifestVersion   string
+	RerunJobID        *uuid.UUID
+	RerunExecutionKey string
+	Observations      []report.TestObservation
+	RunErrors         []report.RunError
 }
 
 // IngestResultItem is the server-authoritative evaluation for one test observation.
@@ -693,18 +695,21 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 		}
 
 		// Slice 2A verification gate: CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE requires a
-		// verified BURN_IN rerun_jobs row meeting resolved_policy.burn_in_runs with zero failures.
+		// verified BURN_IN rerun_jobs row in the CURRENT recovery_cycle meeting
+		// resolved_policy.burn_in_runs with zero failures.
 		if stateChanged && fromState == StateCandidateRecovery && toState == StateProposedUnquarantine {
 			verified, err := q.HasVerifiedBurnInForRecord(ctx, sqlcdb.HasVerifiedBurnInForRecordParams{
 				OrgID:              tc.OrgID,
 				QuarantineRecordID: rec.ID,
 				PassedIterations:   int32(resolvedPolicy.Effective.BurnInRuns),
+				RecoveryCycle:      rec.RecoveryCycle,
 			})
 			if err != nil {
 				return err
 			}
 			if !verified {
-				return fmt.Errorf("%w: requires >= %d passing BURN_IN iterations with 0 failures", ErrBurnInNotVerified, resolvedPolicy.Effective.BurnInRuns)
+				return fmt.Errorf("%w: requires >= %d passing BURN_IN iterations in recovery cycle %d with 0 failures",
+					ErrBurnInNotVerified, resolvedPolicy.Effective.BurnInRuns, rec.RecoveryCycle)
 			}
 		}
 
@@ -739,6 +744,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 		quarantinedAt := rec.QuarantinedAt
 		slaDueAt := rec.SlaDueAt
 		resolvedAt := rec.ResolvedAt
+		nextRecoveryCycle := rec.RecoveryCycle
 		now := time.Now().UTC()
 
 		if stateChanged {
@@ -749,6 +755,9 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			}
 			if toState == StateQuarantined && !approvedBy.Valid {
 				approvedBy = pgtype.Text{String: tc.ActorID, Valid: true}
+			}
+			if toState == StateCandidateRecovery && fromState != StateCandidateRecovery {
+				nextRecoveryCycle++
 			}
 			if IsTerminalRecordState(toState) {
 				resolvedAt = &now
@@ -766,6 +775,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			SlaDueAt:        slaDueAt,
 			QuarantinedAt:   quarantinedAt,
 			ResolvedAt:      resolvedAt,
+			RecoveryCycle:   nextRecoveryCycle,
 		})
 		if err != nil {
 			return err
@@ -949,6 +959,9 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	if hasManifestSkips && strings.TrimSpace(in.ManifestVersion) == "" {
 		return IngestRunResponse{}, fmt.Errorf("%w: manifest_version is required when reporting skipped_by_manifest observations", ErrValidation)
 	}
+	if in.RerunJobID != nil && strings.TrimSpace(in.RerunExecutionKey) == "" {
+		return IngestRunResponse{}, fmt.Errorf("%w: rerun_execution_key is required when reporting rerun_job_id", ErrValidation)
+	}
 
 	var resp IngestRunResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
@@ -1030,7 +1043,12 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		}
 
 		var tally rerunTally
+		if len(in.RunErrors) > 0 {
+			tally.RunErrorCount = int32(len(in.RunErrors))
+			tally.RunErrorSummary = in.RunErrors[0].Message
+		}
 		passedQuarantinedSpecs := make(map[uuid.UUID]uuid.UUID) // quarantine_record_id -> test_spec_id
+		failedQuarantinedRecs := make(map[uuid.UUID]bool)       // records with failure/drift/flaky in this run
 
 		for _, obs := range in.Observations {
 			id := fingerprint.TestIdentity{
@@ -1092,10 +1110,31 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				if err != nil {
 					return err
 				}
-				if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || (activeRec != nil && activeRec.ID == boundRerun.QuarantineRecordID)) {
-					tally.Passed++
-				} else if boundRerun == nil && activeRec != nil && matchedSpecState == StateQuarantined {
-					passedQuarantinedSpecs[activeRec.ID] = activeRec.TestSpecID
+				matchesBoundRerun := boundRerun != nil && (spec.ID == boundRerun.TestSpecID || (activeRec != nil && activeRec.ID == boundRerun.QuarantineRecordID))
+
+				if obs.RawOutcome == report.OutcomePassed {
+					// Strictly clean pass (zero failed attempts): eligible for burn-in / recovery credit.
+					if matchesBoundRerun {
+						tally.recordCleanPass(obs.Variant)
+					} else if boundRerun == nil && activeRec != nil && matchedSpecState == StateQuarantined {
+						passedQuarantinedSpecs[activeRec.ID] = activeRec.TestSpecID
+					}
+				} else {
+					// OutcomeFlaky passed only on retry: keep CI verdict green, but NEVER credit as
+					// a clean recovery pass and fail bound burn-in / reset passive consecutive passes.
+					if matchesBoundRerun {
+						tally.Failed++
+						tally.SawKnownFailure = true
+					}
+					if activeRec != nil {
+						failedQuarantinedRecs[activeRec.ID] = true
+						if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+							OrgID: tc.OrgID,
+							ID:    activeRec.ID,
+						}); err != nil {
+							return err
+						}
+					}
 				}
 
 			case obs.RawOutcome == report.OutcomeSkippedByManifest:
@@ -1140,10 +1179,17 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					ev.effectiveOutcome = EffectiveRegressionEscalatedFailure
 					summary.RegressionEscalatedFailures++
 					ciVerdict = VerdictFail
+					if activeRec != nil {
+						failedQuarantinedRecs[activeRec.ID] = true
+					}
+					if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || (activeRec != nil && activeRec.ID == boundRerun.QuarantineRecordID)) {
+						tally.Failed++
+					}
 
 				case activeRec != nil && IsActiveQuarantineState(specState):
 					recID := activeRec.ID
 					ev.quarantineRecordID = &recID
+					failedQuarantinedRecs[activeRec.ID] = true
 					matched, err := q.HasMatchingFailureSignature(ctx, sqlcdb.HasMatchingFailureSignatureParams{
 						OrgID:              tc.OrgID,
 						QuarantineRecordID: activeRec.ID,
@@ -1214,20 +1260,30 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			manifestVerPtr = &mv
 		}
 
+		var rerunExecKey pgtype.Text
+		if rk := strings.TrimSpace(in.RerunExecutionKey); rk != "" {
+			rerunExecKey = pgtype.Text{String: rk, Valid: true}
+		}
+
 		run, err := q.CreateTestRun(ctx, sqlcdb.CreateTestRunParams{
-			OrgID:           tc.OrgID,
-			RepoID:          in.RepoID,
-			RunType:         runType,
-			GithubRunID:     ghRunID,
-			Branch:          strings.TrimSpace(in.Branch),
-			CommitSha:       strings.TrimSpace(in.CommitSHA),
-			PrNumber:        prNum,
-			ManifestVersion: manifestVer,
-			CiVerdict:       ciVerdict,
-			ResolvedPolicy:  resolvedPolicyBytes,
-			RerunJobID:      in.RerunJobID,
+			OrgID:             tc.OrgID,
+			RepoID:            in.RepoID,
+			RunType:           runType,
+			GithubRunID:       ghRunID,
+			Branch:            strings.TrimSpace(in.Branch),
+			CommitSha:         strings.TrimSpace(in.CommitSHA),
+			PrNumber:          prNum,
+			ManifestVersion:   manifestVer,
+			CiVerdict:         ciVerdict,
+			ResolvedPolicy:    resolvedPolicyBytes,
+			RerunJobID:        in.RerunJobID,
+			RerunExecutionKey: rerunExecKey,
 		})
 		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && in.RerunJobID != nil {
+				return ErrDuplicateRerunExecution
+			}
 			return err
 		}
 
@@ -1324,7 +1380,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		// 4b. Apply deliberate re-run tallying or passive consecutive-pass recovery detection
 		// atomically inside the same WithTenantTx (zero synchronous external HTTP calls — Invariant #12).
 		updatedSpecStates := make(map[uuid.UUID]State)
-		if boundRerun != nil && (tally.Passed > 0 || tally.Failed > 0) {
+		if boundRerun != nil && (tally.PassedTotal > 0 || tally.Failed > 0 || tally.RunErrorCount > 0) {
 			nextState, err := s.applyRerunIngestionTx(ctx, q, tx, tc, boundRerun.ID, repoRow, resolvedPolicy, in.GithubRunID, tally)
 			if err != nil {
 				return err
@@ -1334,6 +1390,10 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			}
 		} else if boundRerun == nil && len(passedQuarantinedSpecs) > 0 {
 			for recID, specID := range passedQuarantinedSpecs {
+				if failedQuarantinedRecs[recID] {
+					// Record also had a known failure, drift failure, or flaky outcome in this same run.
+					continue
+				}
 				specLocked, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
 					OrgID: tc.OrgID,
 					ID:    specID,

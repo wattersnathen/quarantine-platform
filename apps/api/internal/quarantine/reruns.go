@@ -56,6 +56,7 @@ type RerunJobDTO struct {
 	Mode                RerunMode   `json:"mode"`
 	TriggerReason       string      `json:"trigger_reason"`
 	Ref                 string      `json:"ref"`
+	RecoveryCycle       int32       `json:"recovery_cycle"`
 	TargetIterations    int32       `json:"target_iterations"`
 	PassedIterations    int32       `json:"passed_iterations"`
 	FailedIterations    int32       `json:"failed_iterations"`
@@ -210,6 +211,7 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 			Mode:               in.Mode,
 			TriggerReason:      triggerReason,
 			Ref:                ref,
+			RecoveryCycle:      rec.RecoveryCycle,
 			TargetIterations:   targetIter,
 			ResolvedPolicy:     resolvedPolicy,
 		})
@@ -298,12 +300,14 @@ type createRerunTxParams struct {
 	Mode               RerunMode
 	TriggerReason      string
 	Ref                string
+	RecoveryCycle      int32
 	TargetIterations   int32
 	ResolvedPolicy     policy.ResolvedPolicySnapshot
 }
 
-// createRerunInTx inserts rerun_jobs, writes a rerun.requested domain_event, and atomically
-// enqueues DispatchRerunArgs on River via InsertTx within the caller's open WithTenantTx.
+// createRerunInTx inserts rerun_jobs (inside a savepoint so 23505 never aborts an outer
+// sweep transaction), writes a rerun.requested domain_event, and atomically enqueues
+// DispatchRerunArgs on River via InsertTx within the caller's open WithTenantTx.
 func (s *Service) createRerunInTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -323,7 +327,13 @@ func (s *Service) createRerunInTx(
 		}
 	}
 
-	jobRow, err := q.CreateRerunJob(ctx, sqlcdb.CreateRerunJobParams{
+	// Execute INSERT inside a PostgreSQL savepoint so a concurrent 23505 conflict rolls back
+	// only this statement and preserves the caller's enclosing transaction (e.g. heartbeat sweep).
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return sqlcdb.RerunJob{}, fmt.Errorf("begin rerun insert savepoint: %w", err)
+	}
+	jobRow, err := sqlcdb.New(sp).CreateRerunJob(ctx, sqlcdb.CreateRerunJobParams{
 		OrgID:              tc.OrgID,
 		RepoID:             p.RepoID,
 		QuarantineRecordID: p.QuarantineRecordID,
@@ -331,15 +341,20 @@ func (s *Service) createRerunInTx(
 		Mode:               string(p.Mode),
 		TriggerReason:      p.TriggerReason,
 		Ref:                p.Ref,
+		RecoveryCycle:      p.RecoveryCycle,
 		TargetIterations:   p.TargetIterations,
 		CreatedByActor:     tc.ActorID,
 	})
 	if err != nil {
+		_ = sp.Rollback(ctx)
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return sqlcdb.RerunJob{}, ErrActiveRerunExists
 		}
 		return sqlcdb.RerunJob{}, err
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return sqlcdb.RerunJob{}, fmt.Errorf("release rerun insert savepoint: %w", err)
 	}
 
 	eventPayload, err := json.Marshal(map[string]any{
@@ -350,6 +365,7 @@ func (s *Service) createRerunInTx(
 		"mode":                 p.Mode,
 		"trigger_reason":       p.TriggerReason,
 		"ref":                  p.Ref,
+		"recovery_cycle":       p.RecoveryCycle,
 		"target_iterations":    p.TargetIterations,
 		"resolved_policy":      p.ResolvedPolicy,
 	})
@@ -368,6 +384,7 @@ func (s *Service) createRerunInTx(
 	}
 
 	// Transactional Outbox (Invariant #9): insert River job inside the exact same pgx.Tx.
+	// Fails closed with ErrJobQueueUnavailable if no JobInserter is configured.
 	if err := s.enqueueTx(ctx, tx, DispatchRerunArgs{
 		OrgID:      tc.OrgID,
 		RerunJobID: jobRow.ID,
@@ -383,7 +400,7 @@ func (s *Service) enqueueTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, 
 	ins := s.jobs
 	s.jobsMu.RUnlock()
 	if ins == nil {
-		return nil
+		return ErrJobQueueUnavailable
 	}
 	_, err := ins.InsertTx(ctx, tx, args, opts)
 	return err
@@ -391,7 +408,8 @@ func (s *Service) enqueueTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, 
 
 // transitionRecordSystemTx performs a centralized, validated state transition for both
 // quarantine_records and test_specs plus an immutable domain_event inside an open WithTenantTx
-// (Invariants #7, #8, #9).
+// (Invariants #7, #8, #9). Entering CANDIDATE_RECOVERY increments recovery_cycle so
+// historical passing Burn-In runs from earlier cycles can never authorize a new cycle.
 func transitionRecordSystemTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -412,6 +430,10 @@ func transitionRecordSystemTx(
 	if IsTerminalRecordState(toState) && resolvedAt == nil {
 		resolvedAt = &now
 	}
+	nextCycle := rec.RecoveryCycle
+	if toState == StateCandidateRecovery && fromState != StateCandidateRecovery {
+		nextCycle++
+	}
 
 	updatedRec, err := q.UpdateQuarantineRecordTransition(ctx, sqlcdb.UpdateQuarantineRecordTransitionParams{
 		OrgID:           tc.OrgID,
@@ -424,6 +446,7 @@ func transitionRecordSystemTx(
 		SlaDueAt:        rec.SlaDueAt,
 		QuarantinedAt:   rec.QuarantinedAt,
 		ResolvedAt:      resolvedAt,
+		RecoveryCycle:   nextCycle,
 	})
 	if err != nil {
 		return rec, spec, err
@@ -443,6 +466,7 @@ func transitionRecordSystemTx(
 		"test_spec_id":         spec.ID,
 		"from_state":           fromState,
 		"to_state":             toState,
+		"recovery_cycle":       nextCycle,
 		"resolved_policy":      resolvedPolicy,
 	}
 	for k, v := range extra {
@@ -468,16 +492,49 @@ func transitionRecordSystemTx(
 }
 
 type rerunTally struct {
-	Passed          int32
+	PassedTotal     int32
+	PassedByVariant map[string]int32
 	Failed          int32
+	RunErrorCount   int32
+	RunErrorSummary string
 	SawDriftFailure bool
 	SawKnownFailure bool
 }
 
-// applyRerunIngestionTx tallies observations for an originating rerun_job_id, updates
-// rerun_jobs progress/status, and drives centralized state machine transitions
-// (e.g. CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE when passed_iterations >= burn_in_runs)
-// atomically inside the ingest transaction.
+func (t *rerunTally) recordCleanPass(variant string) {
+	t.PassedTotal++
+	if t.PassedByVariant == nil {
+		t.PassedByVariant = make(map[string]int32)
+	}
+	key := strings.TrimSpace(variant)
+	t.PassedByVariant[key]++
+}
+
+func (t *rerunTally) effectivePassedIterations(specVariantKey string) int32 {
+	if t.PassedTotal == 0 {
+		return 0
+	}
+	// For wildcard quarantines (variant = "*"), a single shard runs all Playwright projects
+	// (e.g. chromium, firefox, webkit). Credit only the minimum clean-pass count across observed
+	// variants in this shard so N projects in 1 repeat never over-credits N iterations!
+	if strings.TrimSpace(specVariantKey) == "*" && len(t.PassedByVariant) > 1 {
+		var minCount int32
+		first := true
+		for _, c := range t.PassedByVariant {
+			if first || c < minCount {
+				minCount = c
+				first = false
+			}
+		}
+		return minCount
+	}
+	return t.PassedTotal
+}
+
+// applyRerunIngestionTx tallies clean-pass, failure, and run-error outcomes for an originating
+// rerun_job_id, updates rerun_jobs progress/status, and drives centralized state machine
+// transitions (e.g. CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE when passed_iterations >= burn_in_runs
+// with zero failures and zero run errors) atomically inside the ingest transaction.
 func (s *Service) applyRerunIngestionTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -489,7 +546,7 @@ func (s *Service) applyRerunIngestionTx(
 	githubRunID string,
 	tally rerunTally,
 ) (State, error) {
-	if tally.Passed == 0 && tally.Failed == 0 {
+	if tally.PassedTotal == 0 && tally.Failed == 0 && tally.RunErrorCount == 0 {
 		return "", nil
 	}
 
@@ -534,8 +591,11 @@ func (s *Service) applyRerunIngestionTx(
 		return State(spec.CurrentState), nil
 	}
 
-	newPassed := jobRow.PassedIterations + tally.Passed
-	newFailed := jobRow.FailedIterations + tally.Failed
+	effectivePasses := tally.effectivePassedIterations(spec.VariantKey)
+	totalFailures := tally.Failed + tally.RunErrorCount
+
+	newPassed := jobRow.PassedIterations + effectivePasses
+	newFailed := jobRow.FailedIterations + totalFailures
 	requiredPasses := jobRow.TargetIterations
 	if RerunMode(jobRow.Mode) == RerunModeBurnIn && int32(resolvedPolicy.Effective.BurnInRuns) > requiredPasses {
 		requiredPasses = int32(resolvedPolicy.Effective.BurnInRuns)
@@ -545,12 +605,18 @@ func (s *Service) applyRerunIngestionTx(
 	var completedAt *time.Time
 	now := time.Now().UTC()
 
+	// Any failure or run-level error fails the rerun immediately and prevents burn-in verification.
 	if newFailed > 0 {
 		nextStatus = RerunStatusFailed
 		completedAt = &now
 	} else if newPassed >= requiredPasses {
 		nextStatus = RerunStatusPassed
 		completedAt = &now
+	}
+
+	errMsg := ""
+	if tally.RunErrorCount > 0 {
+		errMsg = truncateError(tally.RunErrorSummary, 1000)
 	}
 
 	jobRow, err = q.UpdateRerunJobProgress(ctx, sqlcdb.UpdateRerunJobProgressParams{
@@ -560,6 +626,7 @@ func (s *Service) applyRerunIngestionTx(
 		FailedIterations: newFailed,
 		Status:           string(nextStatus),
 		Column6:          strings.TrimSpace(githubRunID),
+		Column7:          errMsg,
 		CompletedAt:      completedAt,
 	})
 	if err != nil {
@@ -569,7 +636,7 @@ func (s *Service) applyRerunIngestionTx(
 	// Record terminal rerun completion transitions through the centralized state machine.
 	switch RerunMode(jobRow.Mode) {
 	case RerunModeBurnIn:
-		if rec.ResolvedAt != nil || State(rec.Status) != StateCandidateRecovery {
+		if rec.ResolvedAt != nil || State(rec.Status) != StateCandidateRecovery || jobRow.RecoveryCycle != rec.RecoveryCycle {
 			return State(spec.CurrentState), nil
 		}
 		switch nextStatus {
@@ -582,6 +649,7 @@ func (s *Service) applyRerunIngestionTx(
 				"rerun_job_id":      jobRow.ID,
 				"passed_iterations": newPassed,
 				"failed_iterations": newFailed,
+				"run_errors":        tally.RunErrorCount,
 				"trigger":           "burn_in_failed",
 			})
 			if err != nil {
@@ -679,8 +747,8 @@ func (s *Service) applyRerunIngestionTx(
 	return State(spec.CurrentState), nil
 }
 
-// triggerRecoveryBurnInTx transitions QUARANTINED -> CANDIDATE_RECOVERY and atomically
-// creates a BURN_IN rerun_jobs row + River DispatchRerunArgs via InsertTx.
+// triggerRecoveryBurnInTx transitions QUARANTINED -> CANDIDATE_RECOVERY (incrementing
+// recovery_cycle) and atomically creates a BURN_IN rerun_jobs row + River DispatchRerunArgs via InsertTx.
 func (s *Service) triggerRecoveryBurnInTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -710,6 +778,7 @@ func (s *Service) triggerRecoveryBurnInTx(
 		Mode:               RerunModeBurnIn,
 		TriggerReason:      trigger,
 		Ref:                ref,
+		RecoveryCycle:      rec.RecoveryCycle,
 		TargetIterations:   int32(resolvedPolicy.Effective.BurnInRuns),
 		ResolvedPolicy:     resolvedPolicy,
 	})
@@ -751,6 +820,7 @@ func toRerunJobDTO(r sqlcdb.RerunJob) RerunJobDTO {
 		Mode:                RerunMode(r.Mode),
 		TriggerReason:       r.TriggerReason,
 		Ref:                 r.Ref,
+		RecoveryCycle:       r.RecoveryCycle,
 		TargetIterations:    r.TargetIterations,
 		PassedIterations:    r.PassedIterations,
 		FailedIterations:    r.FailedIterations,

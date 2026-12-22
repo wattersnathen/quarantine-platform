@@ -47,18 +47,27 @@ If you encounter a blocker that tempts you to violate any invariant, **STOP imme
 
 ## 3. Mandatory Session End Protocol ("Train the Human" Gate)
 
-Before declaring a slice complete, you MUST complete all four steps—do not skip them even if tests are green:
+Before declaring a slice complete, you MUST complete all five steps—do not skip them even if tests are green:
 
 1. **Automated Verification**:
    - Run `go test -race ./...` (including `testcontainers-go` integration tests), `gofmt -l .`, `go vet ./...`, and any touched frontend/plugin tests. Report exact results.
-2. **"Train the Human" Debrief**:
+2. **Pre-PR Adversarial Security & Concurrency Self-Review (Before Pushing/Opening PR)**:
+   - Inspect the full `git diff main...HEAD` with adversarial eyes (or delegate a fresh read-only `research` subagent to audit the diff) specifically checking all 7 high-risk classes before triggering external PR review:
+     1. **Outbound External Authority (CWE-862)**: RLS isolates DB rows, NOT shared server tokens. Verify every outbound API call (GitHub, Slack, Jira, webhooks, S3) is bound to a tenant-owned installation/credential verified at registration AND re-checked before dispatch—never let a process-wide token target an unverified tenant-supplied resource.
+     2. **Transport Security & Input Hardening (CWE-319 / Injection)**: Reject non-`https://` external base URLs at startup/construction (allow loopback `http://` ONLY behind an explicit test flag), block HTTPS→HTTP and cross-host redirects, escape SQL `LIKE`/`ILIKE` wildcards, and use `--` option terminators in shell/CLI scripts before untrusted inputs.
+     3. **Concurrent Writers & Transaction Semantics**: Whenever both a worker and an HTTP handler update the same row, guard SQL updates with expected prior status (`WHERE ... AND status = 'PENDING'`) and treat `pgx.ErrNoRows` as a no-op so late bookkeeping never overwrites newer state. Wrap recoverable `23505` inserts inside a `pgx` savepoint (`tx.Begin`) when inside a multi-item transaction. Propagate DB persistence errors before returning `river.JobCancel`.
+     4. **Idempotency & Lifecycle Cycle Scoping**: Every counter, verification gate, or callback must enforce a DB-backed idempotency key (`UNIQUE` constraint) so replays never double-credit, and verification evidence (e.g., Burn-In) must be scoped to the current lifecycle cycle (`recovery_cycle`) so historical runs cannot authorize future cycles.
+     5. **Fail-Closed Defaults & Honest Failures**: Unconfigured adapters (`Unconfigured*`) and missing job inserters (`ErrJobQueueUnavailable`) MUST fail closed with an explicit error—never return `nil` and record fake success. CI workflows MUST fail loudly on missing binaries or unconfirmed uploads rather than masking them with `|| true`.
+     6. **Edge-Case Outcome & Multi-Variant Semantics**: Distinguish clean passes from `flaky` retries, propagate `run_errors` into bound job outcomes, verify multi-project/wildcard (`variant = "*"`) aggregation cannot over-credit iterations, and check mixed pass+fail/drift runs cannot advance recovery counters.
+     7. **Deterministic Async Tests**: Never use `time.Sleep` to assert "no side effects" for background jobs—wait for the inserted River job row to reach its exact terminal state (`completed` / `cancelled`) before asserting counts.
+3. **"Train the Human" Debrief**:
    - Walk through the key architectural fundamentals introduced or modified in this slice (matching the phase checkpoint in `docs/architecture.md`).
    - Run an explicit **Red-Flag Self-Audit** confirming none of the phase's red flags or `docs/invariants.md` rules were violated, pointing to exact file/line references.
    - Ask **1–2 concise verification questions** (or highlight 1 specific assertion/query for the user to inspect) so the user can validate their own mental model before moving on.
-3. **Handoff & Memory Persistence**:
+4. **Handoff & Memory Persistence**:
    - Update `docs/sessions/PROGRESS.md`: mark the slice status, summarize what was built, list any gotchas/edge cases discovered, and name the exact next slice.
    - If the slice completes a Phase (e.g., `1D`, `2D`, `3C`, `4C`), draft the phase's ADR in `docs/adr/` and update `docs/invariants.md` with any newly learned rules before starting the next phase.
-4. **GitHub Pull Request & Formal Code Review Gate**:
+5. **GitHub Pull Request & Formal Code Review Gate**:
    - Verify no `.env` files, secrets, or unformatted code are staged, then commit and push the Git Flow branch (`feature/...`, `bugfix/...`, `chore/...`, etc.) to `origin`.
    - Open a **GitHub Pull Request** into `main` using a proper Conventional Commit PR title (e.g., `feat(quarantine): implement core domain and ingestion (Slice 1B)`, `chore(workflow): ...`, `fix(rls): ...`) summarizing the slice, `go test -race ./...` verification results, and the `docs/invariants.md` Red-Flag Self-Audit.
    - **NEVER** merge the PR automatically or push directly to `main`—every slice requires a formal code review and approval in GitHub before merging and starting the next slice.

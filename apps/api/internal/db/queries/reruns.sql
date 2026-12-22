@@ -1,6 +1,11 @@
 -- name: ListRiverOrgIDs :many
 SELECT river_list_org_ids()::uuid AS org_id;
 
+-- name: GetOrgGitHubInstallation :one
+SELECT id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at
+FROM org_github_installations
+WHERE org_id = $1 AND github_installation_id = $2;
+
 -- name: CreateRerunJob :one
 INSERT INTO rerun_jobs (
     org_id,
@@ -10,19 +15,20 @@ INSERT INTO rerun_jobs (
     mode,
     trigger_reason,
     ref,
+    recovery_cycle,
     target_iterations,
     created_by_actor
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
 
 -- name: GetRerunJobByID :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1 AND id = $2;
 
 -- name: GetRerunJobByIDForUpdate :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
@@ -40,8 +46,11 @@ SELECT
     rj.target_iterations,
     rj.status,
     r.github_full_name,
+    r.github_installation_id,
     r.default_branch,
     r.rerun_workflow_file,
+    ogi.github_account_login AS installation_account_login,
+    ogi.allowed_repositories AS installation_allowed_repos,
     ts.suite,
     ts.file_path,
     ts.test_title,
@@ -50,19 +59,21 @@ SELECT
 FROM rerun_jobs rj
 JOIN repositories r
   ON r.org_id = rj.org_id AND r.id = rj.repo_id
+LEFT JOIN org_github_installations ogi
+  ON ogi.org_id = r.org_id AND ogi.github_installation_id = r.github_installation_id
 JOIN test_specs ts
   ON ts.org_id = rj.org_id AND ts.id = rj.test_spec_id
 WHERE rj.org_id = $1 AND rj.id = $2;
 
 -- name: ListRerunJobsByRecord :many
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY created_at DESC
 LIMIT $3;
 
 -- name: GetActiveRerunJobByRecordAndMode :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1
   AND quarantine_record_id = $2
@@ -77,8 +88,10 @@ SET status = 'DISPATCHED',
     dispatched_at = COALESCE(dispatched_at, now()),
     error_message = '',
     updated_at = now()
-WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
+WHERE org_id = $1
+  AND id = $2
+  AND status = 'PENDING'
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
 
 -- name: MarkRerunJobDispatchError :one
 UPDATE rerun_jobs
@@ -86,8 +99,10 @@ SET error_message = $3,
     status = CASE WHEN $4::boolean THEN 'FAILED' ELSE status END,
     completed_at = CASE WHEN $4::boolean THEN now() ELSE completed_at END,
     updated_at = now()
-WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
+WHERE org_id = $1
+  AND id = $2
+  AND status = 'PENDING'
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
 
 -- name: UpdateRerunJobProgress :one
 UPDATE rerun_jobs
@@ -95,10 +110,11 @@ SET passed_iterations = $3,
     failed_iterations = $4,
     status = $5,
     github_workflow_run_id = COALESCE(NULLIF($6, ''), github_workflow_run_id),
-    completed_at = $7,
+    error_message = CASE WHEN $7 <> '' THEN $7 ELSE error_message END,
+    completed_at = $8,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at;
 
 -- name: HasVerifiedBurnInForRecord :one
 SELECT EXISTS (
@@ -110,6 +126,7 @@ SELECT EXISTS (
       AND status = 'PASSED'
       AND failed_iterations = 0
       AND passed_iterations >= $3
+      AND recovery_cycle = $4
 )::boolean AS verified;
 
 -- name: ListHeartbeatCandidatesForOrg :many
@@ -121,6 +138,7 @@ SELECT
     qr.last_confirmed_at,
     qr.quarantined_at,
     qr.created_at,
+    qr.recovery_cycle,
     r.default_branch
 FROM quarantine_records qr
 JOIN test_specs ts

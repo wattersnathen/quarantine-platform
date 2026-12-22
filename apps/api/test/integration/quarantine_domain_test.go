@@ -347,10 +347,11 @@ func TestQuarantineDomain_LifecycleStateMachineAgentGovernanceAndCrossTenantIsol
 		})
 	}
 	resp, body = doJSONRequest(t, http.MethodPost, "/api/v1/ingest/runs", humanTokenA, map[string]any{
-		"repo_id":      repoA,
-		"run_type":     "burn_in",
-		"rerun_job_id": burnInJob.ID,
-		"observations": passObs,
+		"repo_id":             repoA,
+		"run_type":            "burn_in",
+		"rerun_job_id":        burnInJob.ID,
+		"rerun_execution_key": "domain-test-burnin-shard-1",
+		"observations":        passObs,
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 ingesting verified burn-in passes, got %d: %s", resp.StatusCode, string(body))

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const createRerunJob = `-- name: CreateRerunJob :one
@@ -21,11 +22,12 @@ INSERT INTO rerun_jobs (
     mode,
     trigger_reason,
     ref,
+    recovery_cycle,
     target_iterations,
     created_by_actor
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 `
 
 type CreateRerunJobParams struct {
@@ -36,6 +38,7 @@ type CreateRerunJobParams struct {
 	Mode               string    `json:"mode"`
 	TriggerReason      string    `json:"trigger_reason"`
 	Ref                string    `json:"ref"`
+	RecoveryCycle      int32     `json:"recovery_cycle"`
 	TargetIterations   int32     `json:"target_iterations"`
 	CreatedByActor     string    `json:"created_by_actor"`
 }
@@ -49,6 +52,7 @@ func (q *Queries) CreateRerunJob(ctx context.Context, arg CreateRerunJobParams) 
 		arg.Mode,
 		arg.TriggerReason,
 		arg.Ref,
+		arg.RecoveryCycle,
 		arg.TargetIterations,
 		arg.CreatedByActor,
 	)
@@ -62,6 +66,7 @@ func (q *Queries) CreateRerunJob(ctx context.Context, arg CreateRerunJobParams) 
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,
@@ -78,7 +83,7 @@ func (q *Queries) CreateRerunJob(ctx context.Context, arg CreateRerunJobParams) 
 }
 
 const getActiveRerunJobByRecordAndMode = `-- name: GetActiveRerunJobByRecordAndMode :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1
   AND quarantine_record_id = $2
@@ -105,6 +110,7 @@ func (q *Queries) GetActiveRerunJobByRecordAndMode(ctx context.Context, arg GetA
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,
@@ -120,8 +126,33 @@ func (q *Queries) GetActiveRerunJobByRecordAndMode(ctx context.Context, arg GetA
 	return i, err
 }
 
+const getOrgGitHubInstallation = `-- name: GetOrgGitHubInstallation :one
+SELECT id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at
+FROM org_github_installations
+WHERE org_id = $1 AND github_installation_id = $2
+`
+
+type GetOrgGitHubInstallationParams struct {
+	OrgID                uuid.UUID `json:"org_id"`
+	GithubInstallationID int64     `json:"github_installation_id"`
+}
+
+func (q *Queries) GetOrgGitHubInstallation(ctx context.Context, arg GetOrgGitHubInstallationParams) (OrgGithubInstallation, error) {
+	row := q.db.QueryRow(ctx, getOrgGitHubInstallation, arg.OrgID, arg.GithubInstallationID)
+	var i OrgGithubInstallation
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.GithubInstallationID,
+		&i.GithubAccountLogin,
+		&i.AllowedRepositories,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getRerunJobByID = `-- name: GetRerunJobByID :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1 AND id = $2
 `
@@ -143,6 +174,7 @@ func (q *Queries) GetRerunJobByID(ctx context.Context, arg GetRerunJobByIDParams
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,
@@ -159,7 +191,7 @@ func (q *Queries) GetRerunJobByID(ctx context.Context, arg GetRerunJobByIDParams
 }
 
 const getRerunJobByIDForUpdate = `-- name: GetRerunJobByIDForUpdate :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1 AND id = $2
 FOR UPDATE
@@ -182,6 +214,7 @@ func (q *Queries) GetRerunJobByIDForUpdate(ctx context.Context, arg GetRerunJobB
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,
@@ -210,8 +243,11 @@ SELECT
     rj.target_iterations,
     rj.status,
     r.github_full_name,
+    r.github_installation_id,
     r.default_branch,
     r.rerun_workflow_file,
+    ogi.github_account_login AS installation_account_login,
+    ogi.allowed_repositories AS installation_allowed_repos,
     ts.suite,
     ts.file_path,
     ts.test_title,
@@ -220,6 +256,8 @@ SELECT
 FROM rerun_jobs rj
 JOIN repositories r
   ON r.org_id = rj.org_id AND r.id = rj.repo_id
+LEFT JOIN org_github_installations ogi
+  ON ogi.org_id = r.org_id AND ogi.github_installation_id = r.github_installation_id
 JOIN test_specs ts
   ON ts.org_id = rj.org_id AND ts.id = rj.test_spec_id
 WHERE rj.org_id = $1 AND rj.id = $2
@@ -231,24 +269,27 @@ type GetRerunJobDispatchContextParams struct {
 }
 
 type GetRerunJobDispatchContextRow struct {
-	ID                 uuid.UUID `json:"id"`
-	OrgID              uuid.UUID `json:"org_id"`
-	RepoID             uuid.UUID `json:"repo_id"`
-	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
-	TestSpecID         uuid.UUID `json:"test_spec_id"`
-	Mode               string    `json:"mode"`
-	TriggerReason      string    `json:"trigger_reason"`
-	Ref                string    `json:"ref"`
-	TargetIterations   int32     `json:"target_iterations"`
-	Status             string    `json:"status"`
-	GithubFullName     string    `json:"github_full_name"`
-	DefaultBranch      string    `json:"default_branch"`
-	RerunWorkflowFile  string    `json:"rerun_workflow_file"`
-	Suite              string    `json:"suite"`
-	FilePath           string    `json:"file_path"`
-	TestTitle          string    `json:"test_title"`
-	CanonicalName      string    `json:"canonical_name"`
-	VariantKey         string    `json:"variant_key"`
+	ID                       uuid.UUID   `json:"id"`
+	OrgID                    uuid.UUID   `json:"org_id"`
+	RepoID                   uuid.UUID   `json:"repo_id"`
+	QuarantineRecordID       uuid.UUID   `json:"quarantine_record_id"`
+	TestSpecID               uuid.UUID   `json:"test_spec_id"`
+	Mode                     string      `json:"mode"`
+	TriggerReason            string      `json:"trigger_reason"`
+	Ref                      string      `json:"ref"`
+	TargetIterations         int32       `json:"target_iterations"`
+	Status                   string      `json:"status"`
+	GithubFullName           string      `json:"github_full_name"`
+	GithubInstallationID     pgtype.Int8 `json:"github_installation_id"`
+	DefaultBranch            string      `json:"default_branch"`
+	RerunWorkflowFile        string      `json:"rerun_workflow_file"`
+	InstallationAccountLogin pgtype.Text `json:"installation_account_login"`
+	InstallationAllowedRepos []string    `json:"installation_allowed_repos"`
+	Suite                    string      `json:"suite"`
+	FilePath                 string      `json:"file_path"`
+	TestTitle                string      `json:"test_title"`
+	CanonicalName            string      `json:"canonical_name"`
+	VariantKey               string      `json:"variant_key"`
 }
 
 func (q *Queries) GetRerunJobDispatchContext(ctx context.Context, arg GetRerunJobDispatchContextParams) (GetRerunJobDispatchContextRow, error) {
@@ -266,8 +307,11 @@ func (q *Queries) GetRerunJobDispatchContext(ctx context.Context, arg GetRerunJo
 		&i.TargetIterations,
 		&i.Status,
 		&i.GithubFullName,
+		&i.GithubInstallationID,
 		&i.DefaultBranch,
 		&i.RerunWorkflowFile,
+		&i.InstallationAccountLogin,
+		&i.InstallationAllowedRepos,
 		&i.Suite,
 		&i.FilePath,
 		&i.TestTitle,
@@ -287,6 +331,7 @@ SELECT EXISTS (
       AND status = 'PASSED'
       AND failed_iterations = 0
       AND passed_iterations >= $3
+      AND recovery_cycle = $4
 )::boolean AS verified
 `
 
@@ -294,10 +339,16 @@ type HasVerifiedBurnInForRecordParams struct {
 	OrgID              uuid.UUID `json:"org_id"`
 	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
 	PassedIterations   int32     `json:"passed_iterations"`
+	RecoveryCycle      int32     `json:"recovery_cycle"`
 }
 
 func (q *Queries) HasVerifiedBurnInForRecord(ctx context.Context, arg HasVerifiedBurnInForRecordParams) (bool, error) {
-	row := q.db.QueryRow(ctx, hasVerifiedBurnInForRecord, arg.OrgID, arg.QuarantineRecordID, arg.PassedIterations)
+	row := q.db.QueryRow(ctx, hasVerifiedBurnInForRecord,
+		arg.OrgID,
+		arg.QuarantineRecordID,
+		arg.PassedIterations,
+		arg.RecoveryCycle,
+	)
 	var verified bool
 	err := row.Scan(&verified)
 	return verified, err
@@ -312,6 +363,7 @@ SELECT
     qr.last_confirmed_at,
     qr.quarantined_at,
     qr.created_at,
+    qr.recovery_cycle,
     r.default_branch
 FROM quarantine_records qr
 JOIN test_specs ts
@@ -340,6 +392,7 @@ type ListHeartbeatCandidatesForOrgRow struct {
 	LastConfirmedAt    *time.Time `json:"last_confirmed_at"`
 	QuarantinedAt      *time.Time `json:"quarantined_at"`
 	CreatedAt          time.Time  `json:"created_at"`
+	RecoveryCycle      int32      `json:"recovery_cycle"`
 	DefaultBranch      string     `json:"default_branch"`
 }
 
@@ -360,6 +413,7 @@ func (q *Queries) ListHeartbeatCandidatesForOrg(ctx context.Context, orgID uuid.
 			&i.LastConfirmedAt,
 			&i.QuarantinedAt,
 			&i.CreatedAt,
+			&i.RecoveryCycle,
 			&i.DefaultBranch,
 		); err != nil {
 			return nil, err
@@ -373,7 +427,7 @@ func (q *Queries) ListHeartbeatCandidatesForOrg(ctx context.Context, orgID uuid.
 }
 
 const listRerunJobsByRecord = `-- name: ListRerunJobsByRecord :many
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY created_at DESC
@@ -404,6 +458,7 @@ func (q *Queries) ListRerunJobsByRecord(ctx context.Context, arg ListRerunJobsBy
 			&i.Mode,
 			&i.TriggerReason,
 			&i.Ref,
+			&i.RecoveryCycle,
 			&i.TargetIterations,
 			&i.PassedIterations,
 			&i.FailedIterations,
@@ -456,8 +511,10 @@ SET error_message = $3,
     status = CASE WHEN $4::boolean THEN 'FAILED' ELSE status END,
     completed_at = CASE WHEN $4::boolean THEN now() ELSE completed_at END,
     updated_at = now()
-WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+WHERE org_id = $1
+  AND id = $2
+  AND status = 'PENDING'
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 `
 
 type MarkRerunJobDispatchErrorParams struct {
@@ -484,6 +541,7 @@ func (q *Queries) MarkRerunJobDispatchError(ctx context.Context, arg MarkRerunJo
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,
@@ -506,8 +564,10 @@ SET status = 'DISPATCHED',
     dispatched_at = COALESCE(dispatched_at, now()),
     error_message = '',
     updated_at = now()
-WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+WHERE org_id = $1
+  AND id = $2
+  AND status = 'PENDING'
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 `
 
 type MarkRerunJobDispatchedParams struct {
@@ -528,6 +588,7 @@ func (q *Queries) MarkRerunJobDispatched(ctx context.Context, arg MarkRerunJobDi
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,
@@ -549,10 +610,11 @@ SET passed_iterations = $3,
     failed_iterations = $4,
     status = $5,
     github_workflow_run_id = COALESCE(NULLIF($6, ''), github_workflow_run_id),
-    completed_at = $7,
+    error_message = CASE WHEN $7 <> '' THEN $7 ELSE error_message END,
+    completed_at = $8,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 `
 
 type UpdateRerunJobProgressParams struct {
@@ -562,6 +624,7 @@ type UpdateRerunJobProgressParams struct {
 	FailedIterations int32       `json:"failed_iterations"`
 	Status           string      `json:"status"`
 	Column6          interface{} `json:"column_6"`
+	Column7          interface{} `json:"column_7"`
 	CompletedAt      *time.Time  `json:"completed_at"`
 }
 
@@ -573,6 +636,7 @@ func (q *Queries) UpdateRerunJobProgress(ctx context.Context, arg UpdateRerunJob
 		arg.FailedIterations,
 		arg.Status,
 		arg.Column6,
+		arg.Column7,
 		arg.CompletedAt,
 	)
 	var i RerunJob
@@ -585,6 +649,7 @@ func (q *Queries) UpdateRerunJobProgress(ctx context.Context, arg UpdateRerunJob
 		&i.Mode,
 		&i.TriggerReason,
 		&i.Ref,
+		&i.RecoveryCycle,
 		&i.TargetIterations,
 		&i.PassedIterations,
 		&i.FailedIterations,

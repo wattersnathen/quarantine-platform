@@ -149,16 +149,17 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 
 	// 6. Upload raw observations to POST /api/v1/ingest/runs and obey server ci_verdict.
 	ingestReq := IngestRunRequest{
-		RepoID:          cfg.RepoID,
-		RunType:         cfg.RunType,
-		GithubRunID:     cfg.GithubRunID,
-		Branch:          cfg.Branch,
-		CommitSHA:       cfg.CommitSHA,
-		PRNumber:        cfg.PRNumber,
-		ManifestVersion: manifestVersion,
-		RerunJobID:      cfg.RerunJobID,
-		Observations:    allObservations,
-		RunErrors:       parsedReport.RunErrors,
+		RepoID:            cfg.RepoID,
+		RunType:           cfg.RunType,
+		GithubRunID:       cfg.GithubRunID,
+		Branch:            cfg.Branch,
+		CommitSHA:         cfg.CommitSHA,
+		PRNumber:          cfg.PRNumber,
+		ManifestVersion:   manifestVersion,
+		RerunJobID:        cfg.RerunJobID,
+		RerunExecutionKey: cfg.RerunExecutionKey,
+		Observations:      allObservations,
+		RunErrors:         parsedReport.RunErrors,
 	}
 
 	ingestResp, ingestErr := apiClient.IngestRun(ctx, ingestReq)

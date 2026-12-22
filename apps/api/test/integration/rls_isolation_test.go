@@ -48,6 +48,7 @@ func TestAppUserHasNoBypassRLSAndTablesEnforceForceRLS(t *testing.T) {
 		"test_run_results",
 		"domain_events",
 		"quarantine_manifest_snapshots",
+		"org_github_installations",
 		"rerun_jobs",
 	}
 	for _, table := range expectedTables {

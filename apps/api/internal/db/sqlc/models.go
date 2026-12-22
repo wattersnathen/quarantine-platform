@@ -53,6 +53,15 @@ type FailureSignature struct {
 	CreatedAt          time.Time       `json:"created_at"`
 }
 
+type OrgGithubInstallation struct {
+	ID                   uuid.UUID `json:"id"`
+	OrgID                uuid.UUID `json:"org_id"`
+	GithubInstallationID int64     `json:"github_installation_id"`
+	GithubAccountLogin   string    `json:"github_account_login"`
+	AllowedRepositories  []string  `json:"allowed_repositories"`
+	CreatedAt            time.Time `json:"created_at"`
+}
+
 type OrgMembership struct {
 	ID             uuid.UUID `json:"id"`
 	OrgID          uuid.UUID `json:"org_id"`
@@ -97,6 +106,7 @@ type QuarantineRecord struct {
 	UpdatedAt         time.Time   `json:"updated_at"`
 	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
 	ConsecutivePasses int32       `json:"consecutive_passes"`
+	RecoveryCycle     int32       `json:"recovery_cycle"`
 }
 
 type Repository struct {
@@ -119,6 +129,7 @@ type RerunJob struct {
 	Mode                string      `json:"mode"`
 	TriggerReason       string      `json:"trigger_reason"`
 	Ref                 string      `json:"ref"`
+	RecoveryCycle       int32       `json:"recovery_cycle"`
 	TargetIterations    int32       `json:"target_iterations"`
 	PassedIterations    int32       `json:"passed_iterations"`
 	FailedIterations    int32       `json:"failed_iterations"`
@@ -133,19 +144,20 @@ type RerunJob struct {
 }
 
 type TestRun struct {
-	ID              uuid.UUID   `json:"id"`
-	OrgID           uuid.UUID   `json:"org_id"`
-	RepoID          uuid.UUID   `json:"repo_id"`
-	RunType         string      `json:"run_type"`
-	GithubRunID     pgtype.Text `json:"github_run_id"`
-	Branch          string      `json:"branch"`
-	CommitSha       string      `json:"commit_sha"`
-	PrNumber        pgtype.Int4 `json:"pr_number"`
-	ManifestVersion pgtype.Text `json:"manifest_version"`
-	CiVerdict       string      `json:"ci_verdict"`
-	ResolvedPolicy  []byte      `json:"resolved_policy"`
-	CreatedAt       time.Time   `json:"created_at"`
-	RerunJobID      *uuid.UUID  `json:"rerun_job_id"`
+	ID                uuid.UUID   `json:"id"`
+	OrgID             uuid.UUID   `json:"org_id"`
+	RepoID            uuid.UUID   `json:"repo_id"`
+	RunType           string      `json:"run_type"`
+	GithubRunID       pgtype.Text `json:"github_run_id"`
+	Branch            string      `json:"branch"`
+	CommitSha         string      `json:"commit_sha"`
+	PrNumber          pgtype.Int4 `json:"pr_number"`
+	ManifestVersion   pgtype.Text `json:"manifest_version"`
+	CiVerdict         string      `json:"ci_verdict"`
+	ResolvedPolicy    []byte      `json:"resolved_policy"`
+	CreatedAt         time.Time   `json:"created_at"`
+	RerunJobID        *uuid.UUID  `json:"rerun_job_id"`
+	RerunExecutionKey pgtype.Text `json:"rerun_execution_key"`
 }
 
 type TestRunResult struct {

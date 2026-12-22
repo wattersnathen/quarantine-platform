@@ -10,8 +10,10 @@
 #   - DIAGNOSE  : On-demand reproduction run with Playwright tracing (`--trace=on`)
 #
 # Required Repository Secrets / Variables:
-#   - vars.QUARANTINE_API_URL   (e.g. https://api.quarantine.example)
+#   - vars.QUARANTINE_API_URL    (e.g. https://api.quarantine.example)
 #   - secrets.QUARANTINE_API_KEY (repo-scoped CI API key with `runs:ingest`)
+#   - vars.QCTL_DOWNLOAD_URL     (pinned HTTPS URL to the Linux amd64 qctl binary, or pre-install qctl on runner)
+#   - vars.QCTL_SHA256           (required SHA-256 checksum when using QCTL_DOWNLOAD_URL)
 
 name: Quarantine Deliberate Re-Run
 
@@ -72,6 +74,11 @@ on:
           - "off"
           - "on"
 
+# Deduplicate concurrent dispatches for the same rerun_job_id across worker retries.
+concurrency:
+  group: quarantine-rerun-${{ inputs.rerun_job_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -112,7 +119,7 @@ jobs:
           fi
 
           # Fan out up to 5 parallel runners for fast BURN_IN verification while keeping
-          # exact total iterations across shards (each shard reports into the same rerun_job_id).
+          # exact total iterations across shards (each shard reports a unique execution key).
           MAX_SHARDS=5
           if (( TOTAL <= MAX_SHARDS )); then
             SHARD_COUNT="$TOTAL"
@@ -168,18 +175,44 @@ jobs:
           fi
           npx playwright install --with-deps
 
-      - name: Run targeted spec via qctl
+      - name: Resolve pinned qctl binary
+        id: resolve-qctl
         env:
+          QCTL_DOWNLOAD_URL: ${{ vars.QCTL_DOWNLOAD_URL }}
+          QCTL_SHA256: ${{ vars.QCTL_SHA256 }}
+        run: |
+          set -euo pipefail
+          if command -v qctl >/dev/null 2>&1; then
+            echo "bin=$(command -v qctl)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$QCTL_DOWNLOAD_URL" || -z "$QCTL_SHA256" ]]; then
+            echo "::error::qctl is not installed on PATH and vars.QCTL_DOWNLOAD_URL / vars.QCTL_SHA256 are not configured"
+            exit 1
+          fi
+          OUT_BIN="${RUNNER_TEMP:-/tmp}/qctl"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$QCTL_DOWNLOAD_URL" -o "$OUT_BIN"
+          echo "${QCTL_SHA256}  ${OUT_BIN}" | sha256sum -c -
+          chmod +x "$OUT_BIN"
+          echo "bin=${OUT_BIN}" >> "$GITHUB_OUTPUT"
+
+      - name: Run targeted spec via qctl
+        id: run-qctl
+        env:
+          QCTL_BIN: ${{ steps.resolve-qctl.outputs.bin }}
           QUARANTINE_API_URL: ${{ vars.QUARANTINE_API_URL }}
           QUARANTINE_API_KEY: ${{ secrets.QUARANTINE_API_KEY }}
           QUARANTINE_REPO_ID: ${{ inputs.repo_id }}
           QUARANTINE_SUITE: ${{ inputs.suite }}
           QUARANTINE_RUN_TYPE: ${{ needs.plan.outputs.run_type }}
           QUARANTINE_RERUN_JOB_ID: ${{ inputs.rerun_job_id }}
+          QUARANTINE_RERUN_EXECUTION_KEY: "${{ github.run_id }}:${{ github.run_attempt }}:shard-${{ matrix.entry.shard }}"
           QUARANTINE_REPORT_FORMAT: playwright-json
           QUARANTINE_REPORT_PATH: test-results/quarantine-rerun-shard-${{ matrix.entry.shard }}.json
           QUARANTINE_SKIP_MANIFEST: "false"
+          QUARANTINE_FAIL_ON_CLIENT_ERROR: "true"
           QUARANTINE_GITHUB_CHECKS: "false"
+          INPUT_MODE: ${{ inputs.mode }}
           INPUT_SPEC_FILE: ${{ inputs.spec_file }}
           INPUT_TEST_TITLE: ${{ inputs.test_title }}
           INPUT_VARIANT: ${{ inputs.variant }}
@@ -196,8 +229,8 @@ jobs:
           )
 
           if [[ -n "$INPUT_TEST_TITLE" ]]; then
-            # Escape regex metacharacters in test_title via node so arbitrary titles match safely.
-            ESCAPED_TITLE="$(node -e 'process.stdout.write(process.argv[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))' "$INPUT_TEST_TITLE")"
+            # Use `--` option terminator so titles starting with `-` (e.g. `--checkout`) are never parsed as Node flags.
+            ESCAPED_TITLE="$(node -e 'process.stdout.write(process.argv[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))' -- "$INPUT_TEST_TITLE")"
             PW_ARGS+=(--grep "$ESCAPED_TITLE")
           fi
 
@@ -209,9 +242,28 @@ jobs:
             PW_ARGS+=(--trace=on)
           fi
 
-          # Execute via qctl (never fails the workflow job solely because a HEARTBEAT confirmed
-          # a known failure; qctl uploads authoritative observations bound to rerun_job_id).
-          qctl run -- "${PW_ARGS[@]}" || true
+          OUT_CAPTURE="${RUNNER_TEMP:-/tmp}/qctl-outputs-${{ matrix.entry.shard }}.txt"
+          : > "$OUT_CAPTURE"
+
+          set +e
+          "$QCTL_BIN" run --github-output-path "$OUT_CAPTURE" -- "${PW_ARGS[@]}"
+          QCTL_EXIT=$?
+          set -e
+
+          cat "$OUT_CAPTURE" >> "$GITHUB_OUTPUT"
+
+          # Require confirmed ingestion (non-empty run_id) so missing binaries, crashes,
+          # or rejected API uploads NEVER silently mark a deliberate re-run green.
+          if ! grep -q '^run_id=.\+' "$OUT_CAPTURE"; then
+            echo "::error::qctl did not confirm ingestion (missing run_id); exit=${QCTL_EXIT}"
+            exit "${QCTL_EXIT:-1}"
+          fi
+
+          # For HEARTBEAT/DIAGNOSE, reproducing a failure is an expected outcome once uploaded;
+          # for BURN_IN, propagate non-zero exit if the server verdict was fail.
+          if [[ "$INPUT_MODE" == "BURN_IN" && "$QCTL_EXIT" -ne 0 ]]; then
+            exit "$QCTL_EXIT"
+          fi
 
       - name: Upload Playwright trace artifacts (DIAGNOSE mode)
         if: always() && inputs.trace == 'on'

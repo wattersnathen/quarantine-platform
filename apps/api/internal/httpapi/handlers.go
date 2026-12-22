@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
@@ -160,8 +161,8 @@ func (h *handler) handleCreateRepository(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	req.GithubFullName = strings.TrimSpace(req.GithubFullName)
-	if req.GithubFullName == "" {
-		writeError(w, http.StatusBadRequest, "bad_request", "github_full_name is required")
+	if _, _, ok := github.ValidateRepoFullName(req.GithubFullName); !ok {
+		writeError(w, http.StatusBadRequest, "bad_request", "github_full_name must be in valid owner/repo format")
 		return
 	}
 
@@ -172,11 +173,32 @@ func (h *handler) handleCreateRepository(w http.ResponseWriter, r *http.Request)
 
 	var instID pgtype.Int8
 	if req.GithubInstallationID != nil {
+		if *req.GithubInstallationID <= 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "github_installation_id must be positive")
+			return
+		}
 		instID = pgtype.Int8{Int64: *req.GithubInstallationID, Valid: true}
 	}
 
+	errInstallationUnauthorized := errors.New("github installation is not bound to this organization or does not authorize repository")
 	var created sqlcdb.Repository
 	err := tenant.WithTenantQueries(r.Context(), h.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if req.GithubInstallationID != nil {
+			inst, iErr := q.GetOrgGitHubInstallation(r.Context(), sqlcdb.GetOrgGitHubInstallationParams{
+				OrgID:                tc.OrgID,
+				GithubInstallationID: *req.GithubInstallationID,
+			})
+			if iErr != nil {
+				if errors.Is(iErr, pgx.ErrNoRows) {
+					return errInstallationUnauthorized
+				}
+				return iErr
+			}
+			if !github.InstallationAuthorizesRepo(inst.GithubAccountLogin, inst.AllowedRepositories, req.GithubFullName) {
+				return errInstallationUnauthorized
+			}
+		}
+
 		var qErr error
 		created, qErr = q.CreateRepository(r.Context(), sqlcdb.CreateRepositoryParams{
 			OrgID:                tc.OrgID,
@@ -187,6 +209,10 @@ func (h *handler) handleCreateRepository(w http.ResponseWriter, r *http.Request)
 		return qErr
 	})
 	if err != nil {
+		if errors.Is(err, errInstallationUnauthorized) {
+			writeError(w, http.StatusForbidden, "github_installation_unauthorized", err.Error())
+			return
+		}
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			writeError(w, http.StatusConflict, "conflict", "repository already exists in this organization")

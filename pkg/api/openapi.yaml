@@ -953,6 +953,9 @@ components:
           type: [string, "null"]
           format: uuid
           description: Optional originating rerun_jobs UUID when ingesting HEARTBEAT, BURN_IN, or DIAGNOSE execution results
+        rerun_execution_key:
+          type: string
+          description: Required unique shard/execution idempotency key when rerun_job_id is provided (prevents duplicate iteration credit)
         suite:
           type: string
           description: Suite name when supplying raw_report

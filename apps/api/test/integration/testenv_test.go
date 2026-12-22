@@ -24,6 +24,7 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 )
 
 type testEnv struct {
@@ -139,7 +140,22 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 
-	router := httpapi.NewRouter(appPool)
+	qSvc := quarantine.NewService(appPool)
+	insertOnlyRiver, err := quarantine.NewRiverClient(appPool, qSvc, nil, quarantine.RiverConfig{
+		Schema:       db.RiverSchema,
+		StartWorkers: false,
+		TestOnly:     true,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create insert-only river client: %v\n", err)
+		cleanup()
+		os.Exit(1)
+	}
+	qSvc.SetJobInserter(insertOnlyRiver)
+
+	router := httpapi.NewRouterWithConfig(appPool, httpapi.Config{
+		JobInserter: insertOnlyRiver,
+	})
 	server := httptest.NewServer(router)
 
 	sharedEnv = &testEnv{
@@ -223,6 +239,41 @@ func seedRepo(t *testing.T, orgID uuid.UUID, fullName string) uuid.UUID {
 	).Scan(&id)
 	if err != nil {
 		t.Fatalf("seed repo %s: %v", fullName, err)
+	}
+	return id
+}
+
+func seedGitHubInstallation(t *testing.T, orgID uuid.UUID, installationID int64, accountLogin string, allowedRepos []string) {
+	t.Helper()
+	if allowedRepos == nil {
+		allowedRepos = []string{}
+	}
+	_, err := sharedEnv.adminPool.Exec(
+		context.Background(),
+		`INSERT INTO org_github_installations (org_id, github_installation_id, github_account_login, allowed_repositories)
+		 VALUES ($1, $2, $3, $4)`,
+		orgID, installationID, accountLogin, allowedRepos,
+	)
+	if err != nil {
+		t.Fatalf("seed github installation %d for %s: %v", installationID, accountLogin, err)
+	}
+}
+
+func seedBoundRepoWithPolicy(t *testing.T, orgID uuid.UUID, installationID int64, fullName, policyJSON string) uuid.UUID {
+	t.Helper()
+	if policyJSON == "" {
+		policyJSON = "{}"
+	}
+	var id uuid.UUID
+	err := sharedEnv.adminPool.QueryRow(
+		context.Background(),
+		`INSERT INTO repositories (org_id, github_full_name, github_installation_id, policy_config)
+		 VALUES ($1, $2, $3, $4::jsonb)
+		 RETURNING id`,
+		orgID, fullName, installationID, policyJSON,
+	).Scan(&id)
+	if err != nil {
+		t.Fatalf("seed bound repo %s: %v", fullName, err)
 	}
 	return id
 }

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
@@ -62,22 +63,52 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Enforce HTTPS on GITHUB_API_URL before configuring any dispatcher (CWE-319).
+	ghAPIURL := strings.TrimSpace(os.Getenv("GITHUB_API_URL"))
+	if err := github.ValidateAPIBaseURL(ghAPIURL, false); err != nil {
+		logger.Error("invalid GITHUB_API_URL configuration", "error", err)
+		os.Exit(1)
+	}
+
 	// Initialize Postgres-native River transactional job queue & periodic scheduler on the app_user pool.
-	var dispatcher github.WorkflowDispatcher = github.NoopWorkflowDispatcher{Logger: logger}
-	if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
+	// Multi-tenant authorization (CWE-862): prefer per-installation GitHub App tokens; static PATs MUST
+	// be explicitly bound to a single allowed org UUID (GITHUB_DISPATCH_ALLOWED_ORG_ID).
+	var dispatcher github.WorkflowDispatcher = github.UnconfiguredWorkflowDispatcher{Logger: logger}
+	if appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID")); appID != "" {
+		pemStr := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
+		if pemStr == "" {
+			logger.Error("GITHUB_APP_ID is set but GITHUB_APP_PRIVATE_KEY is missing")
+			os.Exit(1)
+		}
+		privKey, err := github.ParseRSAPrivateKeyPEM([]byte(pemStr))
+		if err != nil {
+			logger.Error("failed to parse GITHUB_APP_PRIVATE_KEY", "error", err)
+			os.Exit(1)
+		}
 		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
-			BaseURL: strings.TrimSpace(os.Getenv("GITHUB_API_URL")),
-			Token:   ghToken,
+			BaseURL: ghAPIURL,
+			TokenProvider: &github.AppInstallationTokenProvider{
+				AppID:      appID,
+				PrivateKey: privKey,
+				BaseURL:    ghAPIURL,
+			},
 		})
-		logger.Info("github workflow_dispatch client enabled")
-	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); ghToken != "" {
+		logger.Info("github app per-installation workflow_dispatch client enabled", "app_id", appID)
+	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
+		rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_ALLOWED_ORG_ID"))
+		allowedOrgID, err := uuid.Parse(rawOrgID)
+		if err != nil || allowedOrgID == uuid.Nil {
+			logger.Error("GITHUB_DISPATCH_TOKEN requires a valid GITHUB_DISPATCH_ALLOWED_ORG_ID UUID to prevent cross-tenant dispatch")
+			os.Exit(1)
+		}
 		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
-			BaseURL: strings.TrimSpace(os.Getenv("GITHUB_API_URL")),
-			Token:   ghToken,
+			BaseURL:      ghAPIURL,
+			Token:        ghToken,
+			AllowedOrgID: allowedOrgID,
 		})
-		logger.Info("github workflow_dispatch client enabled via GITHUB_TOKEN")
+		logger.Info("github single-org workflow_dispatch client enabled", "allowed_org_id", allowedOrgID)
 	} else {
-		logger.Warn("GITHUB_DISPATCH_TOKEN/GITHUB_TOKEN not set; River rerun dispatches will use NoopWorkflowDispatcher")
+		logger.Warn("no GitHub workflow_dispatch credentials configured; dispatch jobs will fail closed until configured")
 	}
 
 	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
