@@ -253,10 +253,14 @@ jobs:
           cat "$OUT_CAPTURE" >> "$GITHUB_OUTPUT"
 
           # Require confirmed ingestion (non-empty run_id) so missing binaries, crashes,
-          # or rejected API uploads NEVER silently mark a deliberate re-run green.
+          # fail-open timeouts (where QCTL_EXIT may be 0), or rejected API uploads NEVER
+          # silently mark a deliberate re-run green.
           if ! grep -q '^run_id=.\+' "$OUT_CAPTURE"; then
             echo "::error::qctl did not confirm ingestion (missing run_id); exit=${QCTL_EXIT}"
-            exit "${QCTL_EXIT:-1}"
+            if [[ "$QCTL_EXIT" -ne 0 ]]; then
+              exit "$QCTL_EXIT"
+            fi
+            exit 1
           fi
 
           # For HEARTBEAT/DIAGNOSE, reproducing a failure is an expected outcome once uploaded;

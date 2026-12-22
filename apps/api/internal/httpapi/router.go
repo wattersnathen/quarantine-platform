@@ -81,6 +81,11 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetRerun)
 		})
 
+		r.Route("/integrations/github/installations", func(r chi.Router) {
+			r.With(tenant.RequireScope("repos:read")).Get("/", h.handleListGitHubInstallations)
+			r.With(tenant.RequireScope("repos:write")).Post("/", h.handleUpsertGitHubInstallation)
+		})
+
 		r.Route("/specs", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListSpecs)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetSpec)

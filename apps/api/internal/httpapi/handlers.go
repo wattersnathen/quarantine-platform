@@ -43,6 +43,15 @@ type repositoryDTO struct {
 	CreatedAt            time.Time       `json:"created_at"`
 }
 
+type githubInstallationDTO struct {
+	ID                   uuid.UUID `json:"id"`
+	OrgID                uuid.UUID `json:"org_id"`
+	GithubInstallationID int64     `json:"github_installation_id"`
+	GithubAccountLogin   string    `json:"github_account_login"`
+	AllowedRepositories  []string  `json:"allowed_repositories"`
+	CreatedAt            time.Time `json:"created_at"`
+}
+
 type apiKeyDTO struct {
 	ID         uuid.UUID  `json:"id"`
 	OrgID      uuid.UUID  `json:"org_id"`
@@ -223,6 +232,109 @@ func (h *handler) handleCreateRepository(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusCreated, toRepositoryDTO(created))
+}
+
+func (h *handler) handleListGitHubInstallations(w http.ResponseWriter, r *http.Request) {
+	tc, ok := tenant.FromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing tenant context")
+		return
+	}
+
+	var rows []sqlcdb.OrgGithubInstallation
+	err := tenant.WithTenantQueries(r.Context(), h.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		var qErr error
+		rows, qErr = q.ListOrgGitHubInstallations(r.Context(), tc.OrgID)
+		return qErr
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list github installations")
+		return
+	}
+
+	items := make([]githubInstallationDTO, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, githubInstallationDTO{
+			ID:                   row.ID,
+			OrgID:                row.OrgID,
+			GithubInstallationID: row.GithubInstallationID,
+			GithubAccountLogin:   row.GithubAccountLogin,
+			AllowedRepositories:  nonNilSlice(row.AllowedRepositories),
+			CreatedAt:            row.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *handler) handleUpsertGitHubInstallation(w http.ResponseWriter, r *http.Request) {
+	tc, ok := tenant.FromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing tenant context")
+		return
+	}
+	if err := quarantine.ValidateApprovalAuthority(tc, "bind github installation"); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBodyBytes)
+	var req struct {
+		GithubInstallationID int64    `json:"github_installation_id"`
+		GithubAccountLogin   string   `json:"github_account_login"`
+		AllowedRepositories  []string `json:"allowed_repositories"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req.GithubInstallationID <= 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "github_installation_id must be positive")
+		return
+	}
+	login := strings.TrimSpace(req.GithubAccountLogin)
+	if login == "" || strings.ContainsAny(login, "/ \t\r\n") {
+		writeError(w, http.StatusBadRequest, "bad_request", "valid github_account_login is required")
+		return
+	}
+	normalizedAllowed := make([]string, 0, len(req.AllowedRepositories))
+	for _, repo := range req.AllowedRepositories {
+		owner, name, ok := github.ValidateRepoFullName(repo)
+		if !ok || !strings.EqualFold(owner, login) {
+			writeError(w, http.StatusBadRequest, "bad_request", "allowed_repositories entries must be valid owner/repo under github_account_login")
+			return
+		}
+		normalizedAllowed = append(normalizedAllowed, owner+"/"+name)
+	}
+
+	var saved sqlcdb.OrgGithubInstallation
+	err := tenant.WithTenantQueries(r.Context(), h.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		var qErr error
+		saved, qErr = q.UpsertOrgGitHubInstallation(r.Context(), sqlcdb.UpsertOrgGitHubInstallationParams{
+			OrgID:                tc.OrgID,
+			GithubInstallationID: req.GithubInstallationID,
+			GithubAccountLogin:   login,
+			AllowedRepositories:  normalizedAllowed,
+		})
+		return qErr
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			writeError(w, http.StatusConflict, "installation_already_bound", "github_installation_id is already bound to another organization")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to bind github installation")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, githubInstallationDTO{
+		ID:                   saved.ID,
+		OrgID:                saved.OrgID,
+		GithubInstallationID: saved.GithubInstallationID,
+		GithubAccountLogin:   saved.GithubAccountLogin,
+		AllowedRepositories:  nonNilSlice(saved.AllowedRepositories),
+		CreatedAt:            saved.CreatedAt,
+	})
 }
 
 func (h *handler) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {

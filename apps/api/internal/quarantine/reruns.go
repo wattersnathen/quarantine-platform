@@ -192,16 +192,33 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 			return err
 		}
 
+		defaultBranch := strings.TrimSpace(repoRow.DefaultBranch)
+		if defaultBranch == "" {
+			defaultBranch = "main"
+		}
 		ref := strings.TrimSpace(in.Ref)
 		if ref == "" {
-			ref = strings.TrimSpace(repoRow.DefaultBranch)
-			if ref == "" {
-				ref = "main"
-			}
+			ref = defaultBranch
+		} else if in.Mode != RerunModeDiagnose && ref != defaultBranch {
+			// Recovery verification (BURN_IN) and HEARTBEAT must run on the repository's default branch
+			// so recovery proposals cannot be verified against an arbitrary unmerged branch ref.
+			return fmt.Errorf("%w: %s reruns must target repository default_branch %q (ref override is permitted only for DIAGNOSE)", ErrValidation, in.Mode, defaultBranch)
 		}
 		triggerReason := strings.TrimSpace(in.TriggerReason)
 		if triggerReason == "" {
 			triggerReason = "manual"
+		}
+
+		// Cancel any superseded active BURN_IN jobs from earlier recovery cycles so the
+		// active-mode uniqueness index never blocks verification for the new cycle.
+		if in.Mode == RerunModeBurnIn && rec.RecoveryCycle > 0 {
+			if err := q.CancelStaleActiveBurnInJobs(ctx, sqlcdb.CancelStaleActiveBurnInJobsParams{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: rec.ID,
+				RecoveryCycle:      rec.RecoveryCycle - 1,
+			}); err != nil {
+				return err
+			}
 		}
 
 		jobRow, err := s.createRerunInTx(ctx, q, tx, tc, createRerunTxParams{
@@ -395,6 +412,13 @@ func (s *Service) createRerunInTx(
 	return jobRow, nil
 }
 
+func (s *Service) hasJobInserter() bool {
+	s.jobsMu.RLock()
+	ins := s.jobs
+	s.jobsMu.RUnlock()
+	return ins != nil
+}
+
 func (s *Service) enqueueTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) error {
 	s.jobsMu.RLock()
 	ins := s.jobs
@@ -492,13 +516,15 @@ func transitionRecordSystemTx(
 }
 
 type rerunTally struct {
-	PassedTotal     int32
-	PassedByVariant map[string]int32
-	Failed          int32
-	RunErrorCount   int32
-	RunErrorSummary string
-	SawDriftFailure bool
-	SawKnownFailure bool
+	PassedTotal           int32
+	PassedByVariant       map[string]int32
+	Failed                int32
+	RunErrorCount         int32
+	RunErrorSummary       string
+	SawDriftFailure       bool
+	SawKnownFailure       bool
+	BoundMaskedHits       int32
+	BoundResetConsecutive bool
 }
 
 func (t *rerunTally) recordCleanPass(variant string) {
@@ -546,7 +572,7 @@ func (s *Service) applyRerunIngestionTx(
 	githubRunID string,
 	tally rerunTally,
 ) (State, error) {
-	if tally.PassedTotal == 0 && tally.Failed == 0 && tally.RunErrorCount == 0 {
+	if tally.PassedTotal == 0 && tally.Failed == 0 && tally.RunErrorCount == 0 && tally.BoundMaskedHits == 0 && !tally.BoundResetConsecutive {
 		return "", nil
 	}
 
@@ -587,7 +613,26 @@ func (s *Service) applyRerunIngestionTx(
 		return "", err
 	}
 
-	if IsTerminalRerunStatus(RerunStatus(jobRow.Status)) {
+	// Apply deferred record-level counters unconditionally AFTER locking spec -> record
+	// in canonical order so wildcard bound-rerun ingestion can never deadlock with TransitionQuarantine.
+	for i := int32(0); i < tally.BoundMaskedHits; i++ {
+		if err := q.IncrementQuarantineMaskedCIHits(ctx, sqlcdb.IncrementQuarantineMaskedCIHitsParams{
+			OrgID: tc.OrgID,
+			ID:    rec.ID,
+		}); err != nil {
+			return "", err
+		}
+	}
+	if tally.BoundResetConsecutive {
+		if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+			OrgID: tc.OrgID,
+			ID:    rec.ID,
+		}); err != nil {
+			return "", err
+		}
+	}
+
+	if IsTerminalRerunStatus(RerunStatus(jobRow.Status)) || (tally.PassedTotal == 0 && tally.Failed == 0 && tally.RunErrorCount == 0) {
 		return State(spec.CurrentState), nil
 	}
 
@@ -596,27 +641,35 @@ func (s *Service) applyRerunIngestionTx(
 
 	newPassed := jobRow.PassedIterations + effectivePasses
 	newFailed := jobRow.FailedIterations + totalFailures
-	requiredPasses := jobRow.TargetIterations
-	if RerunMode(jobRow.Mode) == RerunModeBurnIn && int32(resolvedPolicy.Effective.BurnInRuns) > requiredPasses {
-		requiredPasses = int32(resolvedPolicy.Effective.BurnInRuns)
+	policyRequired := jobRow.TargetIterations
+	if RerunMode(jobRow.Mode) == RerunModeBurnIn && int32(resolvedPolicy.Effective.BurnInRuns) > policyRequired {
+		policyRequired = int32(resolvedPolicy.Effective.BurnInRuns)
 	}
 
 	nextStatus := RerunStatusRunning
 	var completedAt *time.Time
 	now := time.Now().UTC()
+	errMsg := ""
 
 	// Any failure or run-level error fails the rerun immediately and prevents burn-in verification.
 	if newFailed > 0 {
 		nextStatus = RerunStatusFailed
 		completedAt = &now
-	} else if newPassed >= requiredPasses {
-		nextStatus = RerunStatusPassed
-		completedAt = &now
-	}
-
-	errMsg := ""
-	if tally.RunErrorCount > 0 {
-		errMsg = truncateError(tally.RunErrorSummary, 1000)
+		if tally.RunErrorCount > 0 {
+			errMsg = truncateError(tally.RunErrorSummary, 1000)
+		}
+	} else if newPassed >= jobRow.TargetIterations {
+		// All planned matrix iterations completed cleanly. If burn_in_runs policy was raised
+		// while this job was in flight, fail and release the slot so a fresh burn-in at the
+		// higher threshold can run rather than wedging RUNNING forever.
+		if newPassed < policyRequired {
+			nextStatus = RerunStatusFailed
+			completedAt = &now
+			errMsg = fmt.Sprintf("burn_in_runs policy increased to %d while %d-iteration burn-in was in flight; new burn-in required", policyRequired, jobRow.TargetIterations)
+		} else {
+			nextStatus = RerunStatusPassed
+			completedAt = &now
+		}
 	}
 
 	jobRow, err = q.UpdateRerunJobProgress(ctx, sqlcdb.UpdateRerunJobProgressParams{
@@ -675,7 +728,7 @@ func (s *Service) applyRerunIngestionTx(
 			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateProposedUnquarantine, resolvedPolicy, map[string]any{
 				"rerun_job_id":      jobRow.ID,
 				"passed_iterations": newPassed,
-				"required_burn_in":  requiredPasses,
+				"required_burn_in":  policyRequired,
 				"trigger":           "burn_in_passed",
 			})
 			if err != nil {
@@ -697,7 +750,9 @@ func (s *Service) applyRerunIngestionTx(
 		}
 
 	case RerunModeHeartbeat:
-		if rec.ResolvedAt != nil || State(rec.Status) != StateQuarantined {
+		// Scope heartbeat effects to the same recovery_cycle so a delayed heartbeat from before
+		// a recovery round-trip cannot mutate a successor quarantine phase.
+		if rec.ResolvedAt != nil || State(rec.Status) != StateQuarantined || jobRow.RecoveryCycle != rec.RecoveryCycle {
 			return State(spec.CurrentState), nil
 		}
 		switch nextStatus {
@@ -765,6 +820,18 @@ func (s *Service) triggerRecoveryBurnInTx(
 	})
 	if err != nil {
 		return spec, err
+	}
+
+	// Cancel any stale in-flight BURN_IN jobs from earlier recovery cycles so the
+	// active-mode uniqueness index never prevents creating verification work for this cycle.
+	if rec.RecoveryCycle > 0 {
+		if err := q.CancelStaleActiveBurnInJobs(ctx, sqlcdb.CancelStaleActiveBurnInJobsParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: rec.ID,
+			RecoveryCycle:      rec.RecoveryCycle - 1,
+		}); err != nil {
+			return spec, err
+		}
 	}
 
 	ref := strings.TrimSpace(repoRow.DefaultBranch)

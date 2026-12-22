@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -112,25 +113,31 @@ func (w *DispatchRerunWorker) Work(ctx context.Context, job *river.Job[DispatchR
 		return nil
 	}
 
-	// Defense-in-depth authorization check (CWE-862): refuse to dispatch unless the repository
-	// is bound to an authorized GitHub installation owned by this exact organization.
-	if !dispatchCtx.GithubInstallationID.Valid ||
-		!dispatchCtx.InstallationAccountLogin.Valid ||
-		!github.InstallationAuthorizesRepo(
-			dispatchCtx.InstallationAccountLogin.String,
-			dispatchCtx.InstallationAllowedRepos,
-			dispatchCtx.GithubFullName,
-		) {
-		authErr := &github.DispatchError{
-			StatusCode: 403,
-			Retryable:  false,
-			Message:    fmt.Sprintf("repository %q is not bound to an authorized GitHub installation for this organization", dispatchCtx.GithubFullName),
+	// Defense-in-depth authorization check (CWE-862):
+	// - When GitHub App per-installation mode is active (or multi-org dispatcher), EVERY repository
+	//   must be bound to a verified org_github_installations row owned by this org.
+	// - Even in single-org-pinned static token mode (Invariant #23), if the repo records a
+	//   github_installation_id, verify it still authorizes github_full_name.
+	requiresBinding := github.DispatcherRequiresInstallationBinding(w.dispatcher) || dispatchCtx.GithubInstallationID.Valid
+	if requiresBinding {
+		if !dispatchCtx.GithubInstallationID.Valid ||
+			!dispatchCtx.InstallationAccountLogin.Valid ||
+			!github.InstallationAuthorizesRepo(
+				dispatchCtx.InstallationAccountLogin.String,
+				dispatchCtx.InstallationAllowedRepos,
+				dispatchCtx.GithubFullName,
+			) {
+			authErr := &github.DispatchError{
+				StatusCode: 403,
+				Retryable:  false,
+				Message:    fmt.Sprintf("repository %q is not bound to an authorized GitHub installation for this organization", dispatchCtx.GithubFullName),
+			}
+			// Persist terminal failure BEFORE cancelling so DB errors remain retryable.
+			if dbErr := w.recordDispatchError(tenantCtx, tc, dispatchCtx, authErr, false, job.Attempt, true); dbErr != nil {
+				return dbErr
+			}
+			return river.JobCancel(authErr)
 		}
-		// Persist terminal failure BEFORE cancelling so DB errors remain retryable.
-		if dbErr := w.recordDispatchError(tenantCtx, tc, dispatchCtx, authErr, false, job.Attempt, true); dbErr != nil {
-			return dbErr
-		}
-		return river.JobCancel(authErr)
 	}
 
 	// Step 2: Outbound GitHub Actions workflow_dispatch strictly outside any DB transaction (Invariant #12).
@@ -513,5 +520,9 @@ func truncateError(msg string, maxLen int) string {
 	if len(msg) <= maxLen {
 		return msg
 	}
-	return msg[:maxLen]
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut]
 }

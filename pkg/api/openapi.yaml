@@ -264,6 +264,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: Duplicate rerun execution key (`code: duplicate_rerun_execution`) when repeating the same `(rerun_job_id, rerun_execution_key)`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/quarantines:
     get:
@@ -467,6 +473,50 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/v1/integrations/github/installations:
+    get:
+      summary: List GitHub App installations bound to the authenticated organization
+      responses:
+        "200":
+          description: List of bound GitHub App installations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GitHubInstallation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Bind or update a GitHub App installation for the authenticated organization (requires human approval authority)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertGitHubInstallationRequest"
+      responses:
+        "201":
+          description: GitHub App installation bound to organization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubInstallation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
 
   /api/v1/specs:
     get:
@@ -1437,3 +1487,40 @@ components:
         updated_at:
           type: string
           format: date-time
+
+    GitHubInstallation:
+      type: object
+      required: [id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        github_installation_id:
+          type: integer
+          format: int64
+        github_account_login:
+          type: string
+        allowed_repositories:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+
+    UpsertGitHubInstallationRequest:
+      type: object
+      required: [github_installation_id, github_account_login]
+      properties:
+        github_installation_id:
+          type: integer
+          format: int64
+        github_account_login:
+          type: string
+        allowed_repositories:
+          type: array
+          items:
+            type: string

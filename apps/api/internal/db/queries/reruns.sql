@@ -6,6 +6,20 @@ SELECT id, org_id, github_installation_id, github_account_login, allowed_reposit
 FROM org_github_installations
 WHERE org_id = $1 AND github_installation_id = $2;
 
+-- name: UpsertOrgGitHubInstallation :one
+INSERT INTO org_github_installations (org_id, github_installation_id, github_account_login, allowed_repositories)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, github_installation_id) DO UPDATE
+SET github_account_login = EXCLUDED.github_account_login,
+    allowed_repositories = EXCLUDED.allowed_repositories
+RETURNING id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at;
+
+-- name: ListOrgGitHubInstallations :many
+SELECT id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at
+FROM org_github_installations
+WHERE org_id = $1
+ORDER BY created_at DESC;
+
 -- name: CreateRerunJob :one
 INSERT INTO rerun_jobs (
     org_id,
@@ -80,6 +94,18 @@ WHERE org_id = $1
   AND mode = $3
   AND status IN ('PENDING', 'DISPATCHED', 'RUNNING')
 LIMIT 1;
+
+-- name: CancelStaleActiveBurnInJobs :exec
+UPDATE rerun_jobs
+SET status = 'CANCELLED',
+    error_message = COALESCE(NULLIF(error_message, ''), 'superseded by newer recovery cycle'),
+    completed_at = COALESCE(completed_at, now()),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND mode = 'BURN_IN'
+  AND status IN ('PENDING', 'DISPATCHED', 'RUNNING')
+  AND recovery_cycle <= $3;
 
 -- name: MarkRerunJobDispatched :one
 UPDATE rerun_jobs

@@ -789,6 +789,17 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			}); err != nil {
 				return err
 			}
+			// If abandoning CANDIDATE_RECOVERY (e.g. returning to QUARANTINED or DRIFT_DETECTED),
+			// cancel any active BURN_IN job for the abandoned cycle so future cycles aren't blocked.
+			if fromState == StateCandidateRecovery && toState != StateProposedUnquarantine {
+				if err := q.CancelStaleActiveBurnInJobs(ctx, sqlcdb.CancelStaleActiveBurnInJobsParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					RecoveryCycle:      rec.RecoveryCycle,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 
 		var appendedHash string
@@ -1125,14 +1136,19 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					if matchesBoundRerun {
 						tally.Failed++
 						tally.SawKnownFailure = true
+						if activeRec != nil && activeRec.ID == boundRerun.QuarantineRecordID {
+							tally.BoundResetConsecutive = true
+						}
 					}
 					if activeRec != nil {
 						failedQuarantinedRecs[activeRec.ID] = true
-						if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
-							OrgID: tc.OrgID,
-							ID:    activeRec.ID,
-						}); err != nil {
-							return err
+						if boundRerun == nil || activeRec.ID != boundRerun.QuarantineRecordID {
+							if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+								OrgID: tc.OrgID,
+								ID:    activeRec.ID,
+							}); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -1201,32 +1217,46 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					if matched {
 						ev.effectiveOutcome = EffectiveQuarantinedKnown
 						summary.QuarantinedKnown++
-						if err := q.IncrementQuarantineMaskedCIHits(ctx, sqlcdb.IncrementQuarantineMaskedCIHitsParams{
+						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
+							tally.Failed++
+							tally.SawKnownFailure = true
+							if activeRec.ID == boundRerun.QuarantineRecordID {
+								tally.BoundMaskedHits++
+							} else if err := q.IncrementQuarantineMaskedCIHits(ctx, sqlcdb.IncrementQuarantineMaskedCIHitsParams{
+								OrgID: tc.OrgID,
+								ID:    activeRec.ID,
+							}); err != nil {
+								return err
+							}
+						} else if err := q.IncrementQuarantineMaskedCIHits(ctx, sqlcdb.IncrementQuarantineMaskedCIHitsParams{
 							OrgID: tc.OrgID,
 							ID:    activeRec.ID,
 						}); err != nil {
 							return err
-						}
-						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
-							tally.Failed++
-							tally.SawKnownFailure = true
 						}
 					} else {
 						ev.effectiveOutcome = EffectiveQuarantinedDrift
 						ev.fingerprintMiss = true
 						summary.QuarantinedDrift++
-						if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
-							OrgID: tc.OrgID,
-							ID:    activeRec.ID,
-						}); err != nil {
-							return err
-						}
 						if resolvedPolicy.Effective.DriftBlocksCI {
 							ciVerdict = VerdictFail
 						}
 						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
 							tally.Failed++
 							tally.SawDriftFailure = true
+							if activeRec.ID == boundRerun.QuarantineRecordID {
+								tally.BoundResetConsecutive = true
+							} else if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+								OrgID: tc.OrgID,
+								ID:    activeRec.ID,
+							}); err != nil {
+								return err
+							}
+						} else if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+							OrgID: tc.OrgID,
+							ID:    activeRec.ID,
+						}); err != nil {
+							return err
 						}
 					}
 
@@ -1380,7 +1410,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		// 4b. Apply deliberate re-run tallying or passive consecutive-pass recovery detection
 		// atomically inside the same WithTenantTx (zero synchronous external HTTP calls — Invariant #12).
 		updatedSpecStates := make(map[uuid.UUID]State)
-		if boundRerun != nil && (tally.PassedTotal > 0 || tally.Failed > 0 || tally.RunErrorCount > 0) {
+		if boundRerun != nil && (tally.PassedTotal > 0 || tally.Failed > 0 || tally.RunErrorCount > 0 || tally.BoundMaskedHits > 0 || tally.BoundResetConsecutive) {
 			nextState, err := s.applyRerunIngestionTx(ctx, q, tx, tc, boundRerun.ID, repoRow, resolvedPolicy, in.GithubRunID, tally)
 			if err != nil {
 				return err
@@ -1418,7 +1448,9 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				if err != nil {
 					return err
 				}
-				if int(passes) >= resolvedPolicy.Effective.RecoveryPassThreshold {
+				// Only trigger automatic Burn-In when the background River queue is attached so
+				// ordinary CI ingestion never fails when running without River configured.
+				if int(passes) >= resolvedPolicy.Effective.RecoveryPassThreshold && s.hasJobInserter() {
 					specAfter, err := s.triggerRecoveryBurnInTx(ctx, q, tx, tc, recLocked, specLocked, repoRow, resolvedPolicy, "consecutive_passes")
 					if err != nil {
 						return err

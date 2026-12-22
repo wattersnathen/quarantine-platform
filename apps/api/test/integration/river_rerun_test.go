@@ -440,9 +440,22 @@ func TestRiverRerun_GitHubDispatchRetryAndPreserveIngestionProgress(t *testing.T
 	_ = json.Unmarshal(body, &recRace)
 
 	raceDone := make(chan struct{})
-	var raceJobID atomic.Value
+	hookEntered := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRace := func() {
+		releaseOnce.Do(func() {
+			h.ghStub.mu.Lock()
+			h.ghStub.onDispatch = nil
+			h.ghStub.mu.Unlock()
+			close(raceDone)
+		})
+	}
+	t.Cleanup(releaseRace)
+
+	var enteredOnce sync.Once
 	h.ghStub.mu.Lock()
 	h.ghStub.onDispatch = func(_ *http.Request) {
+		enteredOnce.Do(func() { close(hookEntered) })
 		// Wait until test has ingested the completed heartbeat before returning 204 to worker.
 		<-raceDone
 	}
@@ -456,7 +469,13 @@ func TestRiverRerun_GitHubDispatchRetryAndPreserveIngestionProgress(t *testing.T
 	}
 	var raceRerun quarantine.RerunJobDTO
 	_ = json.Unmarshal(body, &raceRerun)
-	raceJobID.Store(raceRerun.ID)
+
+	// Wait until DispatchRerunWorker has definitely entered the outbound GitHub HTTP call!
+	select {
+	case <-hookEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for DispatchRerunWorker to enter GitHub dispatch hook")
+	}
 
 	// Ingest passing heartbeat while dispatch HTTP call is still blocked in flight -> commits PASSED.
 	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", humanTokenA, map[string]any{
@@ -479,10 +498,7 @@ func TestRiverRerun_GitHubDispatchRetryAndPreserveIngestionProgress(t *testing.T
 	}
 
 	// Unblock GitHub 204 response and wait for River job to complete.
-	h.ghStub.mu.Lock()
-	h.ghStub.onDispatch = nil
-	h.ghStub.mu.Unlock()
-	close(raceDone)
+	releaseRace()
 
 	waitForCondition(t, 5*time.Second, "race dispatch river job to complete", func() bool {
 		var st string
@@ -557,7 +573,15 @@ func TestRiverRerun_BurnInGateCyclesIdempotencyFlakyRunErrorsAndWildcard(t *test
 		t.Fatalf("SLICE 2A GATE VIOLATION: expected 409 without verified burn-in, got %d: %s", resp.StatusCode, string(body))
 	}
 
-	// 2. Trigger BURN_IN (target=3). Verify rerun_execution_key is required AND duplicate uploads return 409 without double-crediting!
+	// 2. Trigger BURN_IN (target=3).
+	// Verify ref override is rejected on BURN_IN (must run on default_branch) while permitted on DIAGNOSE.
+	resp, _ = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/reruns", rec.ID), humanTokenA, map[string]any{
+		"mode": "BURN_IN",
+		"ref":  "feature/untrusted-branch",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting non-default ref on BURN_IN, got %d", resp.StatusCode)
+	}
 	resp, body = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/reruns", rec.ID), humanTokenA, map[string]any{
 		"mode": "BURN_IN",
 	})
@@ -1033,6 +1057,7 @@ func TestRiverRerun_HeartbeatSweepAndPassiveRecoveryGuards(t *testing.T) {
 		t.Fatalf("expected automatic QUARANTINED -> CANDIDATE_RECOVERY after 2 consecutive passes, got %s", recoveredA.Status)
 	}
 
+	var cycle1BurnInID uuid.UUID
 	waitForCondition(t, 10*time.Second, "auto-enqueued BURN_IN rerun to be dispatched", func() bool {
 		_, b := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/reruns", recA.ID), humanA, nil)
 		var l struct {
@@ -1041,6 +1066,55 @@ func TestRiverRerun_HeartbeatSweepAndPassiveRecoveryGuards(t *testing.T) {
 		_ = json.Unmarshal(b, &l)
 		for _, item := range l.Items {
 			if item.Mode == quarantine.RerunModeBurnIn && item.Status == quarantine.RerunStatusDispatched {
+				cycle1BurnInID = item.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	// Finding #2 regression test: Human returns in-flight CANDIDATE_RECOVERY back to QUARANTINED ->
+	// Cycle 1's active BURN_IN MUST be CANCELLED so subsequent passive passes in Cycle 2 cleanly create
+	// and dispatch a fresh Cycle 2 BURN_IN job instead of colliding on the active-mode index!
+	resp, body = h.doJSON(t, http.MethodPatch, fmt.Sprintf("/api/v1/quarantines/%s", recA.ID), humanA, map[string]any{
+		"target_state": "QUARANTINED",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("return CANDIDATE_RECOVERY to QUARANTINED: %d %s", resp.StatusCode, string(body))
+	}
+	_, bCycle1 := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/reruns/%s", cycle1BurnInID), humanA, nil)
+	var cycle1After quarantine.RerunJobDTO
+	_ = json.Unmarshal(bCycle1, &cycle1After)
+	if cycle1After.Status != quarantine.RerunStatusCancelled {
+		t.Fatalf("expected abandoned cycle 1 BURN_IN cancelled, got %s", cycle1After.Status)
+	}
+
+	for i := 0; i < 2; i++ {
+		resp, body = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", humanA, map[string]any{
+			"repo_id":  repoA,
+			"run_type": "ci",
+			"observations": []map[string]any{
+				{
+					"suite":       "web-e2e",
+					"file_path":   "tests/slow-a.spec.ts",
+					"test_title":  "renders heavy chart",
+					"variant":     "chromium",
+					"raw_outcome": "passed",
+				},
+			},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("cycle 2 pass %d ingest failed: %d %s", i+1, resp.StatusCode, string(body))
+		}
+	}
+	waitForCondition(t, 10*time.Second, "cycle 2 BURN_IN rerun to be created and dispatched", func() bool {
+		_, b := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/reruns", recA.ID), humanA, nil)
+		var l struct {
+			Items []quarantine.RerunJobDTO `json:"items"`
+		}
+		_ = json.Unmarshal(b, &l)
+		for _, item := range l.Items {
+			if item.Mode == quarantine.RerunModeBurnIn && item.ID != cycle1BurnInID && item.RecoveryCycle > cycle1After.RecoveryCycle && item.Status == quarantine.RerunStatusDispatched {
 				return true
 			}
 		}
@@ -1254,5 +1328,127 @@ func TestRiverRerun_CrossTenantRLSIsolationAndGitHubInstallationAuth(t *testing.
 
 	if got := h.ghStub.count(); got != dispatchesBefore {
 		t.Fatalf("RIVER RLS VIOLATION: mismatched OrgID worker dispatched Org A workflow (before=%d after=%d)", dispatchesBefore, got)
+	}
+
+	// 6. Production GitHub installation binding API (POST/GET /api/v1/integrations/github/installations):
+	// Org A can bind a new installation; Org B attempting to claim the same installation ID fails with 409!
+	instNew := allocInstallID()
+	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/integrations/github/installations", humanA, map[string]any{
+		"github_installation_id": instNew,
+		"github_account_login":   "acme-labs",
+		"allowed_repositories":   []string{"acme-labs/portal"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 binding github installation via API, got %d: %s", resp.StatusCode, string(body))
+	}
+	resp, _ = h.doJSON(t, http.MethodPost, "/api/v1/integrations/github/installations", humanB, map[string]any{
+		"github_installation_id": instNew,
+		"github_account_login":   "acme-labs",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 when Org B attempts to claim Org A's github_installation_id, got %d", resp.StatusCode)
+	}
+}
+
+func TestRiverRerun_SingleOrgStaticTokenDispatchesWithoutInstallationRow(t *testing.T) {
+	if _, err := sharedEnv.adminPool.Exec(context.Background(), `TRUNCATE TABLE river.river_job`); err != nil {
+		t.Fatalf("truncate river_job: %v", err)
+	}
+	ghStub := newStubGitHubServer(t, 0)
+
+	orgA := seedOrg(t, "static-tok-a")
+	orgB := seedOrg(t, "static-tok-b")
+	// Intentionally NO org_github_installations rows — single-org static PAT mode (Invariant #23)!
+	repoA := seedRepo(t, orgA.ID, "singleorg/web-e2e")
+	repoB := seedRepo(t, orgB.ID, "otherorg/web-e2e")
+
+	_, humanA := seedAPIKey(t, orgA.ID, nil, "human-a", tenant.ActorTypeUser, []string{
+		quarantine.ScopeQuarantineRead,
+		quarantine.ScopeQuarantineApprove,
+	})
+	_, humanB := seedAPIKey(t, orgB.ID, nil, "human-b", tenant.ActorTypeUser, []string{
+		quarantine.ScopeQuarantineRead,
+		quarantine.ScopeQuarantineApprove,
+	})
+
+	dispatcher := github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
+		BaseURL:               ghStub.server.URL,
+		AllowInsecureLoopback: true,
+		Token:                 "ghp_single_org_static_pat",
+		AllowedOrgID:          orgA.ID,
+	})
+	qSvc := quarantine.NewService(sharedEnv.appPool)
+	rc, err := quarantine.NewRiverClient(sharedEnv.appPool, qSvc, dispatcher, quarantine.RiverConfig{
+		Schema:            db.RiverSchema,
+		StartWorkers:      true,
+		TestOnly:          true,
+		HeartbeatInterval: 24 * time.Hour,
+		FastRetryForTest:  true,
+	})
+	if err != nil {
+		t.Fatalf("new river client: %v", err)
+	}
+	qSvc.SetJobInserter(rc)
+	if err := rc.Start(context.Background()); err != nil {
+		t.Fatalf("start river: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rc.StopAndCancel(stopCtx)
+	})
+
+	srv := httptest.NewServer(httpapi.NewRouterWithConfig(sharedEnv.appPool, httpapi.Config{JobInserter: rc}))
+	t.Cleanup(srv.Close)
+	h := &riverTestHarness{riverClient: rc, server: srv, ghStub: ghStub}
+
+	// Org A (the pinned AllowedOrgID) dispatches cleanly without needing an org_github_installations row.
+	resp, body := h.doJSON(t, http.MethodPost, "/api/v1/quarantines", humanA, map[string]any{
+		"action":         "quarantine",
+		"repo_id":        repoA,
+		"reason_summary": "Static token test A",
+		"identity":       map[string]any{"suite": "web", "file_path": "a.spec.ts", "test_title": "runs", "variant": "chromium"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create orgA quarantine: %d %s", resp.StatusCode, string(body))
+	}
+	var recA quarantine.QuarantineDetailDTO
+	_ = json.Unmarshal(body, &recA)
+
+	resp, body = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/reruns", recA.ID), humanA, map[string]any{"mode": "DIAGNOSE"})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create orgA diagnose rerun: %d %s", resp.StatusCode, string(body))
+	}
+	var rerunA quarantine.RerunJobDTO
+	_ = json.Unmarshal(body, &rerunA)
+
+	waitForCondition(t, 5*time.Second, "orgA static-token dispatch to succeed", func() bool {
+		return ghStub.count() == 1
+	})
+
+	// Org B MUST STILL be rejected by StaticScopedTokenProvider (CWE-862) with 0 dispatches!
+	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/quarantines", humanB, map[string]any{
+		"action":         "quarantine",
+		"repo_id":        repoB,
+		"reason_summary": "Static token test B",
+		"identity":       map[string]any{"suite": "web", "file_path": "b.spec.ts", "test_title": "runs", "variant": "chromium"},
+	})
+	var recB quarantine.QuarantineDetailDTO
+	_ = json.Unmarshal(body, &recB)
+	resp, body = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/reruns", recB.ID), humanB, map[string]any{"mode": "DIAGNOSE"})
+	var rerunB quarantine.RerunJobDTO
+	_ = json.Unmarshal(body, &rerunB)
+
+	waitForCondition(t, 5*time.Second, "orgB static-token dispatch job to be cancelled", func() bool {
+		var st string
+		err := sharedEnv.adminPool.QueryRow(
+			context.Background(),
+			`SELECT state::text FROM river.river_job WHERE kind = 'rerun.dispatch' AND args->>'rerun_job_id' = $1`,
+			rerunB.ID.String(),
+		).Scan(&st)
+		return err == nil && st == "cancelled"
+	})
+	if ghStub.count() != 1 {
+		t.Fatalf("CWE-862 VIOLATION: Org B dispatched using Org A's static token (dispatches=%d)", ghStub.count())
 	}
 }

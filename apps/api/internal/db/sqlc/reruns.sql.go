@@ -13,6 +13,30 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const cancelStaleActiveBurnInJobs = `-- name: CancelStaleActiveBurnInJobs :exec
+UPDATE rerun_jobs
+SET status = 'CANCELLED',
+    error_message = COALESCE(NULLIF(error_message, ''), 'superseded by newer recovery cycle'),
+    completed_at = COALESCE(completed_at, now()),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND mode = 'BURN_IN'
+  AND status IN ('PENDING', 'DISPATCHED', 'RUNNING')
+  AND recovery_cycle <= $3
+`
+
+type CancelStaleActiveBurnInJobsParams struct {
+	OrgID              uuid.UUID `json:"org_id"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+	RecoveryCycle      int32     `json:"recovery_cycle"`
+}
+
+func (q *Queries) CancelStaleActiveBurnInJobs(ctx context.Context, arg CancelStaleActiveBurnInJobsParams) error {
+	_, err := q.db.Exec(ctx, cancelStaleActiveBurnInJobs, arg.OrgID, arg.QuarantineRecordID, arg.RecoveryCycle)
+	return err
+}
+
 const createRerunJob = `-- name: CreateRerunJob :one
 INSERT INTO rerun_jobs (
     org_id,
@@ -426,6 +450,40 @@ func (q *Queries) ListHeartbeatCandidatesForOrg(ctx context.Context, orgID uuid.
 	return items, nil
 }
 
+const listOrgGitHubInstallations = `-- name: ListOrgGitHubInstallations :many
+SELECT id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at
+FROM org_github_installations
+WHERE org_id = $1
+ORDER BY created_at DESC
+`
+
+func (q *Queries) ListOrgGitHubInstallations(ctx context.Context, orgID uuid.UUID) ([]OrgGithubInstallation, error) {
+	rows, err := q.db.Query(ctx, listOrgGitHubInstallations, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []OrgGithubInstallation{}
+	for rows.Next() {
+		var i OrgGithubInstallation
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.GithubInstallationID,
+			&i.GithubAccountLogin,
+			&i.AllowedRepositories,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRerunJobsByRecord = `-- name: ListRerunJobsByRecord :many
 SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, recovery_cycle, target_iterations, passed_iterations, failed_iterations, github_workflow_run_id, status, error_message, created_by_actor, dispatched_at, completed_at, created_at, updated_at
 FROM rerun_jobs
@@ -661,6 +719,41 @@ func (q *Queries) UpdateRerunJobProgress(ctx context.Context, arg UpdateRerunJob
 		&i.CompletedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertOrgGitHubInstallation = `-- name: UpsertOrgGitHubInstallation :one
+INSERT INTO org_github_installations (org_id, github_installation_id, github_account_login, allowed_repositories)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, github_installation_id) DO UPDATE
+SET github_account_login = EXCLUDED.github_account_login,
+    allowed_repositories = EXCLUDED.allowed_repositories
+RETURNING id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at
+`
+
+type UpsertOrgGitHubInstallationParams struct {
+	OrgID                uuid.UUID `json:"org_id"`
+	GithubInstallationID int64     `json:"github_installation_id"`
+	GithubAccountLogin   string    `json:"github_account_login"`
+	AllowedRepositories  []string  `json:"allowed_repositories"`
+}
+
+func (q *Queries) UpsertOrgGitHubInstallation(ctx context.Context, arg UpsertOrgGitHubInstallationParams) (OrgGithubInstallation, error) {
+	row := q.db.QueryRow(ctx, upsertOrgGitHubInstallation,
+		arg.OrgID,
+		arg.GithubInstallationID,
+		arg.GithubAccountLogin,
+		arg.AllowedRepositories,
+	)
+	var i OrgGithubInstallation
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.GithubInstallationID,
+		&i.GithubAccountLogin,
+		&i.AllowedRepositories,
+		&i.CreatedAt,
 	)
 	return i, err
 }

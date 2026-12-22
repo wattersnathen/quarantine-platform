@@ -49,6 +49,22 @@ type WorkflowDispatcher interface {
 	DispatchWorkflow(ctx context.Context, req WorkflowDispatchRequest) error
 }
 
+// InstallationBindingChecker is optionally implemented by dispatchers that require
+// every dispatched repository to be bound to a verified org_github_installations row.
+type InstallationBindingChecker interface {
+	RequiresInstallationBinding() bool
+}
+
+// DispatcherRequiresInstallationBinding reports whether d requires a verified
+// org_github_installations row before dispatching (true for GitHub App per-installation
+// dispatchers and multi-org test dispatchers; false for single-org-pinned static PATs).
+func DispatcherRequiresInstallationBinding(d WorkflowDispatcher) bool {
+	if checker, ok := d.(InstallationBindingChecker); ok {
+		return checker.RequiresInstallationBinding()
+	}
+	return false
+}
+
 // TokenProvider resolves a scoped GitHub bearer token for a specific tenant + installation + repo.
 type TokenProvider interface {
 	TokenForDispatch(ctx context.Context, req WorkflowDispatchRequest) (string, error)
@@ -171,10 +187,17 @@ type WorkflowDispatcherConfig struct {
 
 // HTTPWorkflowDispatcher calls the GitHub REST API workflow_dispatch endpoint.
 type HTTPWorkflowDispatcher struct {
-	baseURL       string
-	tokenProvider TokenProvider
-	client        *http.Client
-	initErr       error
+	baseURL             string
+	tokenProvider       TokenProvider
+	client              *http.Client
+	initErr             error
+	requireInstallation bool
+}
+
+// RequiresInstallationBinding reports whether this dispatcher requires a verified
+// org_github_installations binding for every target repository.
+func (d *HTTPWorkflowDispatcher) RequiresInstallationBinding() bool {
+	return d.requireInstallation
 }
 
 // NewHTTPWorkflowDispatcher builds a GitHub Actions workflow_dispatch REST client.
@@ -187,19 +210,24 @@ func NewHTTPWorkflowDispatcher(cfg WorkflowDispatcherConfig) *HTTPWorkflowDispat
 	initErr := ValidateAPIBaseURL(baseURL, cfg.AllowInsecureLoopback)
 
 	tp := cfg.TokenProvider
+	requireInstallation := true
 	if tp == nil && strings.TrimSpace(cfg.Token) != "" {
 		tp = &StaticScopedTokenProvider{
 			Token:              strings.TrimSpace(cfg.Token),
 			AllowedOrgID:       cfg.AllowedOrgID,
 			AllowAnyOrgForTest: cfg.AllowAnyOrgForTest,
 		}
+		// Single-org-pinned static tokens (Invariant #23) enforce tenant scope via AllowedOrgID
+		// and do not require a GitHub App installation row; multi-org test stubs still require it.
+		requireInstallation = cfg.AllowAnyOrgForTest
 	}
 
 	return &HTTPWorkflowDispatcher{
-		baseURL:       baseURL,
-		tokenProvider: tp,
-		client:        newSafeHTTPClient(cfg.HTTPClient),
-		initErr:       initErr,
+		baseURL:             baseURL,
+		tokenProvider:       tp,
+		client:              newSafeHTTPClient(cfg.HTTPClient),
+		initErr:             initErr,
+		requireInstallation: requireInstallation,
 	}
 }
 

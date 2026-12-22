@@ -2,7 +2,9 @@ package quarantine
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -114,5 +116,23 @@ func TestValidateTransition_AgentGovernanceBoundaries(t *testing.T) {
 	}
 	if err := ValidateTransition(StateProposedQuarantine, StateQuarantined, ciWithApprove); !errors.Is(err, ErrHumanApprovalRequired) {
 		t.Fatalf("expected ErrHumanApprovalRequired for CI principal approving quarantine, got: %v", err)
+	}
+}
+
+func TestTruncateError_UTF8RuneBoundary(t *testing.T) {
+	// 999 ASCII bytes + 3-byte '€' = 1002 bytes; slicing naively at byte 1000 splits '€'.
+	msg := strings.Repeat("a", 999) + "€"
+	got := truncateError(msg, 1000)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncateError produced invalid UTF-8 string (len=%d)", len(got))
+	}
+	if len(got) != 999 || got != strings.Repeat("a", 999) {
+		t.Fatalf("expected 999-byte clean boundary truncation, got len=%d", len(got))
+	}
+
+	// Exact boundary-aligned multibyte string stays intact.
+	exact := strings.Repeat("a", 997) + "€"
+	if gotExact := truncateError(exact, 1000); gotExact != exact {
+		t.Fatalf("expected exact 1000-byte valid UTF-8 string unchanged, got len=%d", len(gotExact))
 	}
 }
