@@ -17,12 +17,16 @@ const (
 	ModeSkip     = "skip"
 
 	// Non-overridable platform hard bounds.
-	MinSLADays             = 1
-	MaxSLADays             = 90
-	MinBurnInRuns          = 1
-	MaxBurnInRuns          = 50
-	MinMaxQuarantinedSpecs = 1
-	MaxMaxQuarantinedSpecs = 500
+	MinSLADays                = 1
+	MaxSLADays                = 90
+	MinBurnInRuns             = 1
+	MaxBurnInRuns             = 50
+	MinRecoveryPassThreshold  = 1
+	MaxRecoveryPassThreshold  = 20
+	MinHeartbeatIntervalHours = 1
+	MaxHeartbeatIntervalHours = 168
+	MinMaxQuarantinedSpecs    = 1
+	MaxMaxQuarantinedSpecs    = 500
 )
 
 // EffectivePolicy holds the resolved runtime policy values applied to a repository or run.
@@ -30,6 +34,8 @@ type EffectivePolicy struct {
 	DefaultEnforcementMode      string `json:"default_enforcement_mode"`
 	SLADays                     int    `json:"sla_days"`
 	BurnInRuns                  int    `json:"burn_in_runs"`
+	RecoveryPassThreshold       int    `json:"recovery_pass_threshold"`
+	HeartbeatIntervalHours      int    `json:"heartbeat_interval_hours"`
 	AutoUnquarantineAfterBurnIn bool   `json:"auto_unquarantine_after_burnin"`
 	DriftBlocksCI               bool   `json:"drift_blocks_ci"`
 	MaxQuarantinedSpecs         int    `json:"max_quarantined_specs"`
@@ -71,6 +77,8 @@ type Overrides struct {
 	DefaultEnforcementMode      *string `json:"default_enforcement_mode,omitempty"`
 	SLADays                     *int    `json:"sla_days,omitempty"`
 	BurnInRuns                  *int    `json:"burn_in_runs,omitempty"`
+	RecoveryPassThreshold       *int    `json:"recovery_pass_threshold,omitempty"`
+	HeartbeatIntervalHours      *int    `json:"heartbeat_interval_hours,omitempty"`
 	AutoUnquarantineAfterBurnIn *bool   `json:"auto_unquarantine_after_burnin,omitempty"`
 	DriftBlocksCI               *bool   `json:"drift_blocks_ci,omitempty"`
 	MaxQuarantinedSpecs         *int    `json:"max_quarantined_specs,omitempty"`
@@ -95,6 +103,8 @@ func PlatformDefaults() EffectivePolicy {
 		DefaultEnforcementMode:      ModeSoftFail,
 		SLADays:                     14,
 		BurnInRuns:                  10,
+		RecoveryPassThreshold:       3,
+		HeartbeatIntervalHours:      24,
 		AutoUnquarantineAfterBurnIn: false,
 		DriftBlocksCI:               false,
 		MaxQuarantinedSpecs:         25,
@@ -145,6 +155,8 @@ func Resolve(orgRaw []byte, orgRef string, repoRaw []byte, repoRef string, specO
 		"default_enforcement_mode":       {Source: SourcePlatformDefault},
 		"sla_days":                       {Source: SourcePlatformDefault},
 		"burn_in_runs":                   {Source: SourcePlatformDefault},
+		"recovery_pass_threshold":        {Source: SourcePlatformDefault},
+		"heartbeat_interval_hours":       {Source: SourcePlatformDefault},
 		"auto_unquarantine_after_burnin": {Source: SourcePlatformDefault},
 		"drift_blocks_ci":                {Source: SourcePlatformDefault},
 		"max_quarantined_specs":          {Source: SourcePlatformDefault},
@@ -240,6 +252,64 @@ func Resolve(orgRaw []byte, orgRef string, repoRaw []byte, repoRef string, specO
 			}
 			eff.BurnInRuns = applied
 			prov["burn_in_runs"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.BurnInRuns, clampedBy)
+		}
+
+		if ov.RecoveryPassThreshold != nil {
+			req := *ov.RecoveryPassThreshold
+			applied := req
+			clampedBy := ""
+			if req < MinRecoveryPassThreshold {
+				applied = MinRecoveryPassThreshold
+				clampedBy = "platform_hard_limit"
+				clamped = append(clamped, ClampedField{
+					Key:         "recovery_pass_threshold",
+					Requested:   req,
+					Applied:     applied,
+					LimitSource: clampedBy,
+					Reason:      fmt.Sprintf("recovery_pass_threshold must be >= %d", MinRecoveryPassThreshold),
+				})
+			} else if req > MaxRecoveryPassThreshold {
+				applied = MaxRecoveryPassThreshold
+				clampedBy = "platform_hard_limit"
+				clamped = append(clamped, ClampedField{
+					Key:         "recovery_pass_threshold",
+					Requested:   req,
+					Applied:     applied,
+					LimitSource: clampedBy,
+					Reason:      fmt.Sprintf("recovery_pass_threshold exceeds hard ceiling %d", MaxRecoveryPassThreshold),
+				})
+			}
+			eff.RecoveryPassThreshold = applied
+			prov["recovery_pass_threshold"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.RecoveryPassThreshold, clampedBy)
+		}
+
+		if ov.HeartbeatIntervalHours != nil {
+			req := *ov.HeartbeatIntervalHours
+			applied := req
+			clampedBy := ""
+			if req < MinHeartbeatIntervalHours {
+				applied = MinHeartbeatIntervalHours
+				clampedBy = "platform_hard_limit"
+				clamped = append(clamped, ClampedField{
+					Key:         "heartbeat_interval_hours",
+					Requested:   req,
+					Applied:     applied,
+					LimitSource: clampedBy,
+					Reason:      fmt.Sprintf("heartbeat_interval_hours must be >= %d", MinHeartbeatIntervalHours),
+				})
+			} else if req > MaxHeartbeatIntervalHours {
+				applied = MaxHeartbeatIntervalHours
+				clampedBy = "platform_hard_limit"
+				clamped = append(clamped, ClampedField{
+					Key:         "heartbeat_interval_hours",
+					Requested:   req,
+					Applied:     applied,
+					LimitSource: clampedBy,
+					Reason:      fmt.Sprintf("heartbeat_interval_hours exceeds hard ceiling %d", MaxHeartbeatIntervalHours),
+				})
+			}
+			eff.HeartbeatIntervalHours = applied
+			prov["heartbeat_interval_hours"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.HeartbeatIntervalHours, clampedBy)
 		}
 
 		if ov.AutoUnquarantineAfterBurnIn != nil {
@@ -350,6 +420,12 @@ func Resolve(orgRaw []byte, orgRef string, repoRaw []byte, repoRef string, specO
 	}
 	if eff.BurnInRuns != defaults.BurnInRuns {
 		nonDefault = append(nonDefault, "burn_in_runs")
+	}
+	if eff.RecoveryPassThreshold != defaults.RecoveryPassThreshold {
+		nonDefault = append(nonDefault, "recovery_pass_threshold")
+	}
+	if eff.HeartbeatIntervalHours != defaults.HeartbeatIntervalHours {
+		nonDefault = append(nonDefault, "heartbeat_interval_hours")
 	}
 	if eff.AutoUnquarantineAfterBurnIn != defaults.AutoUnquarantineAfterBurnIn {
 		nonDefault = append(nonDefault, "auto_unquarantine_after_burnin")

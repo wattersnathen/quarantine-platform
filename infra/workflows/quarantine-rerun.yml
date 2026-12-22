@@ -1,0 +1,222 @@
+# Quarantine Platform — Deliberate Re-Run Workflow (Heartbeat, Burn-In, Diagnose)
+#
+# Copy this workflow into your repository at:
+#   .github/workflows/quarantine-rerun.yml
+#
+# The Quarantine Platform's River DispatchRerunWorker invokes this workflow via
+# GitHub Actions `workflow_dispatch` for:
+#   - HEARTBEAT : Scheduled probe of skip-mode / stale soft_fail quarantined specs
+#   - BURN_IN   : Parallel matrix verification (N consecutive passes) before unquarantine
+#   - DIAGNOSE  : On-demand reproduction run with Playwright tracing (`--trace=on`)
+#
+# Required Repository Secrets / Variables:
+#   - vars.QUARANTINE_API_URL   (e.g. https://api.quarantine.example)
+#   - secrets.QUARANTINE_API_KEY (repo-scoped CI API key with `runs:ingest`)
+
+name: Quarantine Deliberate Re-Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Deliberate re-run mode (HEARTBEAT | BURN_IN | DIAGNOSE)"
+        required: true
+        type: choice
+        options:
+          - HEARTBEAT
+          - BURN_IN
+          - DIAGNOSE
+      rerun_job_id:
+        description: "Originating Quarantine Platform rerun_jobs UUID"
+        required: true
+        type: string
+      repo_id:
+        description: "Quarantine Platform repository UUID"
+        required: true
+        type: string
+      suite:
+        description: "Logical test suite name"
+        required: false
+        default: "web-e2e"
+        type: string
+      spec_file:
+        description: "Normalized spec file path to execute"
+        required: true
+        type: string
+      test_title:
+        description: "Exact test title to target via --grep"
+        required: false
+        default: ""
+        type: string
+      canonical_name:
+        description: "Canonical describe + title display name"
+        required: false
+        default: ""
+        type: string
+      variant:
+        description: "Optional Playwright project/browser variant (empty or * runs all projects)"
+        required: false
+        default: ""
+        type: string
+      repeat_count:
+        description: "Total iterations to execute (1 for HEARTBEAT/DIAGNOSE, N for BURN_IN)"
+        required: false
+        default: "1"
+        type: string
+      trace:
+        description: "Playwright trace mode (on | off)"
+        required: false
+        default: "off"
+        type: choice
+        options:
+          - "off"
+          - "on"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan Re-Run Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      run_type: ${{ steps.plan.outputs.run_type }}
+      iters_per_shard: ${{ steps.plan.outputs.iters_per_shard }}
+    steps:
+      - name: Compute parallel shard plan
+        id: plan
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_REPEAT_COUNT: ${{ inputs.repeat_count }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_MODE" in
+            BURN_IN)
+              RUN_TYPE="burn_in"
+              ;;
+            DIAGNOSE)
+              RUN_TYPE="diagnose"
+              ;;
+            *)
+              RUN_TYPE="quarantine_rerun"
+              ;;
+          esac
+
+          TOTAL="${INPUT_REPEAT_COUNT:-1}"
+          if ! [[ "$TOTAL" =~ ^[0-9]+$ ]] || (( TOTAL < 1 )); then
+            TOTAL=1
+          fi
+          if (( TOTAL > 50 )); then
+            TOTAL=50
+          fi
+
+          # Fan out up to 5 parallel runners for fast BURN_IN verification while keeping
+          # exact total iterations across shards (each shard reports into the same rerun_job_id).
+          MAX_SHARDS=5
+          if (( TOTAL <= MAX_SHARDS )); then
+            SHARD_COUNT="$TOTAL"
+          else
+            SHARD_COUNT="$MAX_SHARDS"
+          fi
+
+          BASE=$(( TOTAL / SHARD_COUNT ))
+          REM=$(( TOTAL % SHARD_COUNT ))
+
+          SHARDS_JSON="["
+          for (( i=1; i<=SHARD_COUNT; i++ )); do
+            COUNT="$BASE"
+            if (( i <= REM )); then
+              COUNT=$(( COUNT + 1 ))
+            fi
+            if (( i > 1 )); then
+              SHARDS_JSON+=","
+            fi
+            SHARDS_JSON+="{\"shard\":${i},\"repeat\":${COUNT}}"
+          done
+          SHARDS_JSON+="]"
+
+          echo "run_type=${RUN_TYPE}" >> "$GITHUB_OUTPUT"
+          echo "shards=${SHARDS_JSON}" >> "$GITHUB_OUTPUT"
+          echo "iters_per_shard=${BASE}" >> "$GITHUB_OUTPUT"
+
+  execute:
+    name: "${{ inputs.mode }} (shard ${{ matrix.entry.shard }})"
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies & Playwright browsers
+        run: |
+          if [[ -f pnpm-lock.yaml ]]; then
+            corepack enable && pnpm install --frozen-lockfile
+          elif [[ -f package-lock.json ]]; then
+            npm ci
+          else
+            npm install
+          fi
+          npx playwright install --with-deps
+
+      - name: Run targeted spec via qctl
+        env:
+          QUARANTINE_API_URL: ${{ vars.QUARANTINE_API_URL }}
+          QUARANTINE_API_KEY: ${{ secrets.QUARANTINE_API_KEY }}
+          QUARANTINE_REPO_ID: ${{ inputs.repo_id }}
+          QUARANTINE_SUITE: ${{ inputs.suite }}
+          QUARANTINE_RUN_TYPE: ${{ needs.plan.outputs.run_type }}
+          QUARANTINE_RERUN_JOB_ID: ${{ inputs.rerun_job_id }}
+          QUARANTINE_REPORT_FORMAT: playwright-json
+          QUARANTINE_REPORT_PATH: test-results/quarantine-rerun-shard-${{ matrix.entry.shard }}.json
+          QUARANTINE_SKIP_MANIFEST: "false"
+          QUARANTINE_GITHUB_CHECKS: "false"
+          INPUT_SPEC_FILE: ${{ inputs.spec_file }}
+          INPUT_TEST_TITLE: ${{ inputs.test_title }}
+          INPUT_VARIANT: ${{ inputs.variant }}
+          INPUT_TRACE: ${{ inputs.trace }}
+          SHARD_REPEAT: ${{ matrix.entry.repeat }}
+        run: |
+          set -euo pipefail
+
+          PW_ARGS=(
+            npx playwright test
+            "$INPUT_SPEC_FILE"
+            --reporter=json
+            "--repeat-each=${SHARD_REPEAT}"
+          )
+
+          if [[ -n "$INPUT_TEST_TITLE" ]]; then
+            # Escape regex metacharacters in test_title via node so arbitrary titles match safely.
+            ESCAPED_TITLE="$(node -e 'process.stdout.write(process.argv[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))' "$INPUT_TEST_TITLE")"
+            PW_ARGS+=(--grep "$ESCAPED_TITLE")
+          fi
+
+          if [[ -n "$INPUT_VARIANT" && "$INPUT_VARIANT" != "*" ]]; then
+            PW_ARGS+=(--project "$INPUT_VARIANT")
+          fi
+
+          if [[ "$INPUT_TRACE" == "on" ]]; then
+            PW_ARGS+=(--trace=on)
+          fi
+
+          # Execute via qctl (never fails the workflow job solely because a HEARTBEAT confirmed
+          # a known failure; qctl uploads authoritative observations bound to rerun_job_id).
+          qctl run -- "${PW_ARGS[@]}" || true
+
+      - name: Upload Playwright trace artifacts (DIAGNOSE mode)
+        if: always() && inputs.trace == 'on'
+        uses: actions/upload-artifact@v4
+        with:
+          name: quarantine-diagnose-shard-${{ matrix.entry.shard }}
+          path: test-results/
+          if-no-files-found: ignore

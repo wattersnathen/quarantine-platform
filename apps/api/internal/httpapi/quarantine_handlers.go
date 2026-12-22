@@ -90,6 +90,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		CommitSHA       string                   `json:"commit_sha"`
 		PRNumber        *int32                   `json:"pr_number"`
 		ManifestVersion string                   `json:"manifest_version"`
+		RerunJobID      *uuid.UUID               `json:"rerun_job_id"`
 		Suite           string                   `json:"suite"`
 		ReportFormat    string                   `json:"report_format"`
 		RawReport       string                   `json:"raw_report"`
@@ -136,6 +137,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		CommitSHA:       req.CommitSHA,
 		PRNumber:        req.PRNumber,
 		ManifestVersion: req.ManifestVersion,
+		RerunJobID:      req.RerunJobID,
 		Observations:    observations,
 		RunErrors:       runErrors,
 	})
@@ -309,6 +311,78 @@ func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (h *handler) handleCreateRerun(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBodyBytes)
+
+	recordID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid quarantine id")
+		return
+	}
+
+	var req struct {
+		Mode             string `json:"mode"`
+		Ref              string `json:"ref"`
+		TargetIterations *int32 `json:"target_iterations"`
+		TriggerReason    string `json:"trigger_reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	mode := quarantine.RerunMode(strings.ToUpper(strings.TrimSpace(req.Mode)))
+	if !quarantine.ValidRerunMode(mode) {
+		writeError(w, http.StatusBadRequest, "bad_request", quarantine.ErrInvalidRerunMode.Error())
+		return
+	}
+
+	job, err := h.qSvc.CreateRerun(r.Context(), quarantine.CreateRerunInput{
+		QuarantineRecordID: recordID,
+		Mode:               mode,
+		Ref:                req.Ref,
+		TargetIterations:   req.TargetIterations,
+		TriggerReason:      req.TriggerReason,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, job)
+}
+
+func (h *handler) handleListRerunsByQuarantine(w http.ResponseWriter, r *http.Request) {
+	recordID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid quarantine id")
+		return
+	}
+
+	items, err := h.qSvc.ListRerunsByQuarantine(r.Context(), recordID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *handler) handleGetRerun(w http.ResponseWriter, r *http.Request) {
+	rerunID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid rerun id")
+		return
+	}
+
+	job, err := h.qSvc.GetRerunJob(r.Context(), rerunID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, job)
+}
+
 func (h *handler) handleListSpecs(w http.ResponseWriter, r *http.Request) {
 	var filter quarantine.ListSpecsFilter
 
@@ -403,9 +477,14 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "record_already_resolved", err.Error())
 	case errors.Is(err, quarantine.ErrBudgetExceeded):
 		writeError(w, http.StatusConflict, "budget_exceeded", err.Error())
+	case errors.Is(err, quarantine.ErrBurnInNotVerified):
+		writeError(w, http.StatusConflict, "burn_in_not_verified", err.Error())
+	case errors.Is(err, quarantine.ErrActiveRerunExists):
+		writeError(w, http.StatusConflict, "active_rerun_exists", err.Error())
 	case errors.Is(err, quarantine.ErrValidation),
 		errors.Is(err, quarantine.ErrInvalidState),
-		errors.Is(err, quarantine.ErrInvalidEnforcementMode):
+		errors.Is(err, quarantine.ErrInvalidEnforcementMode),
+		errors.Is(err, quarantine.ErrInvalidRerunMode):
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 	default:
 		slog.Error("unhandled domain error", "error", err)

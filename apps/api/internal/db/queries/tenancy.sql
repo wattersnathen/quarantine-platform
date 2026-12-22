@@ -29,15 +29,15 @@ ORDER BY created_at ASC;
 -- name: CreateRepository :one
 INSERT INTO repositories (org_id, github_full_name, github_installation_id, policy_config)
 VALUES ($1, $2, $3, $4)
-RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at;
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file;
 
 -- name: GetRepositoryByID :one
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
 FROM repositories
 WHERE org_id = $1 AND id = $2;
 
 -- name: ListRepositories :many
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
 FROM repositories
 WHERE org_id = $1
 ORDER BY created_at DESC;

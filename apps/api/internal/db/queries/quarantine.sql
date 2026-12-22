@@ -57,10 +57,10 @@ INSERT INTO quarantine_records (
     resolved_at
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at;
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes;
 
 -- name: GetActiveQuarantineBySpecID :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL;
 
@@ -83,7 +83,7 @@ JOIN test_specs ts
 WHERE qr.org_id = $1 AND qr.id = $2;
 
 -- name: GetQuarantineRecordByIDForUpdate :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes
 FROM quarantine_records
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
@@ -103,6 +103,8 @@ SELECT
     qr.sla_due_at,
     qr.quarantined_at,
     qr.resolved_at,
+    qr.last_confirmed_at,
+    qr.consecutive_passes,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -132,6 +134,8 @@ SELECT
     qr.sla_due_at,
     qr.quarantined_at,
     qr.resolved_at,
+    qr.last_confirmed_at,
+    qr.consecutive_passes,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -164,11 +168,33 @@ SET status = $3,
     resolved_at = $10,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at;
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes;
 
 -- name: IncrementQuarantineMaskedCIHits :exec
 UPDATE quarantine_records
 SET masked_ci_hits = masked_ci_hits + 1,
+    last_confirmed_at = now(),
+    consecutive_passes = 0,
+    updated_at = now()
+WHERE org_id = $1 AND id = $2;
+
+-- name: TouchQuarantineHeartbeat :exec
+UPDATE quarantine_records
+SET last_confirmed_at = now(),
+    consecutive_passes = 0,
+    updated_at = now()
+WHERE org_id = $1 AND id = $2;
+
+-- name: IncrementQuarantineConsecutivePasses :one
+UPDATE quarantine_records
+SET consecutive_passes = consecutive_passes + 1,
+    updated_at = now()
+WHERE org_id = $1 AND id = $2
+RETURNING consecutive_passes;
+
+-- name: ResetQuarantineConsecutivePasses :exec
+UPDATE quarantine_records
+SET consecutive_passes = 0,
     updated_at = now()
 WHERE org_id = $1 AND id = $2;
 
@@ -255,13 +281,14 @@ INSERT INTO test_runs (
     pr_number,
     manifest_version,
     ci_verdict,
-    resolved_policy
+    resolved_policy,
+    rerun_job_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id;
 
 -- name: GetTestRunByID :one
-SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at
+SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id
 FROM test_runs
 WHERE org_id = $1 AND id = $2;
 
@@ -418,6 +445,8 @@ SELECT
     qr.sla_due_at,
     qr.quarantined_at,
     qr.resolved_at,
+    qr.last_confirmed_at,
+    qr.consecutive_passes,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,

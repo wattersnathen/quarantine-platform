@@ -30,6 +30,10 @@ inputs:
     description: "Run classification: ci | quarantine_rerun | burn_in | diagnose"
     required: false
     default: "ci"
+  rerun-job-id:
+    description: "Optional originating rerun_jobs UUID when executing HEARTBEAT, BURN_IN, or DIAGNOSE workflows"
+    required: false
+    default: ""
   skip-manifest:
     description: "Fetch server-issued skip manifest pre-run for discovery-time Playwright exclusion"
     required: false
@@ -121,6 +125,7 @@ runs:
         QUARANTINE_REPORT_PATH: ${{ inputs.report-path }}
         QUARANTINE_SUITE: ${{ inputs.suite }}
         QUARANTINE_RUN_TYPE: ${{ inputs.run-type }}
+        QUARANTINE_RERUN_JOB_ID: ${{ inputs.rerun-job-id }}
         QUARANTINE_SKIP_MANIFEST: ${{ inputs.skip-manifest }}
         QUARANTINE_FAIL_ON_CLIENT_ERROR: ${{ inputs.fail-on-client-error }}
         QUARANTINE_API_TIMEOUT: ${{ inputs.api-timeout }}

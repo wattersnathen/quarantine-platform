@@ -80,21 +80,23 @@ type QuarantineManifestSnapshot struct {
 }
 
 type QuarantineRecord struct {
-	ID              uuid.UUID   `json:"id"`
-	OrgID           uuid.UUID   `json:"org_id"`
-	TestSpecID      uuid.UUID   `json:"test_spec_id"`
-	Status          string      `json:"status"`
-	EnforcementMode string      `json:"enforcement_mode"`
-	ReasonSummary   string      `json:"reason_summary"`
-	OwnerHandle     string      `json:"owner_handle"`
-	CreatedByActor  string      `json:"created_by_actor"`
-	ApprovedByUser  pgtype.Text `json:"approved_by_user"`
-	MaskedCiHits    int32       `json:"masked_ci_hits"`
-	SlaDueAt        *time.Time  `json:"sla_due_at"`
-	QuarantinedAt   *time.Time  `json:"quarantined_at"`
-	ResolvedAt      *time.Time  `json:"resolved_at"`
-	CreatedAt       time.Time   `json:"created_at"`
-	UpdatedAt       time.Time   `json:"updated_at"`
+	ID                uuid.UUID   `json:"id"`
+	OrgID             uuid.UUID   `json:"org_id"`
+	TestSpecID        uuid.UUID   `json:"test_spec_id"`
+	Status            string      `json:"status"`
+	EnforcementMode   string      `json:"enforcement_mode"`
+	ReasonSummary     string      `json:"reason_summary"`
+	OwnerHandle       string      `json:"owner_handle"`
+	CreatedByActor    string      `json:"created_by_actor"`
+	ApprovedByUser    pgtype.Text `json:"approved_by_user"`
+	MaskedCiHits      int32       `json:"masked_ci_hits"`
+	SlaDueAt          *time.Time  `json:"sla_due_at"`
+	QuarantinedAt     *time.Time  `json:"quarantined_at"`
+	ResolvedAt        *time.Time  `json:"resolved_at"`
+	CreatedAt         time.Time   `json:"created_at"`
+	UpdatedAt         time.Time   `json:"updated_at"`
+	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
+	ConsecutivePasses int32       `json:"consecutive_passes"`
 }
 
 type Repository struct {
@@ -104,6 +106,30 @@ type Repository struct {
 	GithubInstallationID pgtype.Int8 `json:"github_installation_id"`
 	PolicyConfig         []byte      `json:"policy_config"`
 	CreatedAt            time.Time   `json:"created_at"`
+	DefaultBranch        string      `json:"default_branch"`
+	RerunWorkflowFile    string      `json:"rerun_workflow_file"`
+}
+
+type RerunJob struct {
+	ID                  uuid.UUID   `json:"id"`
+	OrgID               uuid.UUID   `json:"org_id"`
+	RepoID              uuid.UUID   `json:"repo_id"`
+	QuarantineRecordID  uuid.UUID   `json:"quarantine_record_id"`
+	TestSpecID          uuid.UUID   `json:"test_spec_id"`
+	Mode                string      `json:"mode"`
+	TriggerReason       string      `json:"trigger_reason"`
+	Ref                 string      `json:"ref"`
+	TargetIterations    int32       `json:"target_iterations"`
+	PassedIterations    int32       `json:"passed_iterations"`
+	FailedIterations    int32       `json:"failed_iterations"`
+	GithubWorkflowRunID pgtype.Text `json:"github_workflow_run_id"`
+	Status              string      `json:"status"`
+	ErrorMessage        string      `json:"error_message"`
+	CreatedByActor      string      `json:"created_by_actor"`
+	DispatchedAt        *time.Time  `json:"dispatched_at"`
+	CompletedAt         *time.Time  `json:"completed_at"`
+	CreatedAt           time.Time   `json:"created_at"`
+	UpdatedAt           time.Time   `json:"updated_at"`
 }
 
 type TestRun struct {
@@ -119,6 +145,7 @@ type TestRun struct {
 	CiVerdict       string      `json:"ci_verdict"`
 	ResolvedPolicy  []byte      `json:"resolved_policy"`
 	CreatedAt       time.Time   `json:"created_at"`
+	RerunJobID      *uuid.UUID  `json:"rerun_job_id"`
 }
 
 type TestRunResult struct {

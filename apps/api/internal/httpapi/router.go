@@ -12,10 +12,12 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
-// Config holds optional HTTP router configuration such as Clerk JWT verification and CORS.
+// Config holds optional HTTP router configuration such as Clerk JWT verification, CORS,
+// and transactional River job insertion.
 type Config struct {
 	JWTVerifier        tenant.JWTVerifier
 	CORSAllowedOrigins []string
+	JobInserter        quarantine.JobInserter
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -37,7 +39,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 
 	h := &handler{
 		pool: pool,
-		qSvc: quarantine.NewService(pool),
+		qSvc: quarantine.NewServiceWithJobs(pool, cfg.JobInserter),
 	}
 
 	r.Get("/healthz", h.handleHealthz)
@@ -71,6 +73,12 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/", h.handleCreateQuarantine)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetQuarantine)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Patch("/{id}", h.handleUpdateQuarantine)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/reruns", h.handleListRerunsByQuarantine)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/reruns", h.handleCreateRerun)
+		})
+
+		r.Route("/reruns", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetRerun)
 		})
 
 		r.Route("/specs", func(r chi.Router) {

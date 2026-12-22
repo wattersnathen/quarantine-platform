@@ -1,0 +1,766 @@
+package quarantine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+
+	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+)
+
+// RerunMode identifies the purpose of a deliberate re-run job.
+type RerunMode string
+
+const (
+	RerunModeHeartbeat RerunMode = "HEARTBEAT"
+	RerunModeBurnIn    RerunMode = "BURN_IN"
+	RerunModeDiagnose  RerunMode = "DIAGNOSE"
+)
+
+// RerunStatus tracks the lifecycle of a deliberate re-run job.
+type RerunStatus string
+
+const (
+	RerunStatusPending    RerunStatus = "PENDING"
+	RerunStatusDispatched RerunStatus = "DISPATCHED"
+	RerunStatusRunning    RerunStatus = "RUNNING"
+	RerunStatusPassed     RerunStatus = "PASSED"
+	RerunStatusFailed     RerunStatus = "FAILED"
+	RerunStatusCancelled  RerunStatus = "CANCELLED"
+)
+
+// JobInserter abstracts River's transactional InsertTx method so domain services
+// enqueue jobs inside the exact same pgx.Tx as state & domain_events writes (Invariant #9).
+type JobInserter interface {
+	InsertTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error)
+}
+
+// RerunJobDTO is the API/domain representation of a rerun_jobs row.
+type RerunJobDTO struct {
+	ID                  uuid.UUID   `json:"id"`
+	OrgID               uuid.UUID   `json:"org_id"`
+	RepoID              uuid.UUID   `json:"repo_id"`
+	QuarantineRecordID  uuid.UUID   `json:"quarantine_record_id"`
+	TestSpecID          uuid.UUID   `json:"test_spec_id"`
+	Mode                RerunMode   `json:"mode"`
+	TriggerReason       string      `json:"trigger_reason"`
+	Ref                 string      `json:"ref"`
+	TargetIterations    int32       `json:"target_iterations"`
+	PassedIterations    int32       `json:"passed_iterations"`
+	FailedIterations    int32       `json:"failed_iterations"`
+	GithubWorkflowRunID *string     `json:"github_workflow_run_id"`
+	Status              RerunStatus `json:"status"`
+	ErrorMessage        string      `json:"error_message"`
+	CreatedByActor      string      `json:"created_by_actor"`
+	DispatchedAt        *time.Time  `json:"dispatched_at"`
+	CompletedAt         *time.Time  `json:"completed_at"`
+	CreatedAt           time.Time   `json:"created_at"`
+	UpdatedAt           time.Time   `json:"updated_at"`
+}
+
+// CreateRerunInput captures parameters for POST /api/v1/quarantines/{id}/reruns.
+type CreateRerunInput struct {
+	QuarantineRecordID uuid.UUID
+	Mode               RerunMode
+	Ref                string
+	TargetIterations   *int32
+	TriggerReason      string
+}
+
+// ValidRerunMode reports whether m is a supported deliberate re-run mode.
+func ValidRerunMode(m RerunMode) bool {
+	switch m {
+	case RerunModeHeartbeat, RerunModeBurnIn, RerunModeDiagnose:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTerminalRerunStatus reports whether a rerun job has completed or been cancelled.
+func IsTerminalRerunStatus(s RerunStatus) bool {
+	switch s {
+	case RerunStatusPassed, RerunStatusFailed, RerunStatusCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+// CreateRerun creates a deliberate HEARTBEAT, BURN_IN, or DIAGNOSE re-run job,
+// optionally advances QUARANTINED/DIAGNOSING -> CANDIDATE_RECOVERY on BURN_IN via the
+// centralized state machine, writes domain_events, and enqueues DispatchRerunArgs via
+// River InsertTx inside a single atomic WithTenantTx transaction (Invariants #8, #9, #12).
+func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJobDTO, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return RerunJobDTO{}, tenant.ErrMissingTenantContext
+	}
+	if !ValidRerunMode(in.Mode) {
+		return RerunJobDTO{}, ErrInvalidRerunMode
+	}
+
+	var dto RerunJobDTO
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+		meta, err := q.GetQuarantineRecordMetaByID(ctx, sqlcdb.GetQuarantineRecordMetaByIDParams{
+			OrgID: tc.OrgID,
+			ID:    in.QuarantineRecordID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if !tc.AllowsRepo(meta.RepoID) {
+			return ErrRepoScopeMismatch
+		}
+
+		// Canonical lock order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
+		spec, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    meta.TestSpecID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		rec, err := q.GetQuarantineRecordByIDForUpdate(ctx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    in.QuarantineRecordID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if rec.ResolvedAt != nil {
+			return ErrRecordAlreadyResolved
+		}
+
+		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID)
+		if err != nil {
+			return err
+		}
+
+		recState := State(rec.Status)
+		switch in.Mode {
+		case RerunModeBurnIn:
+			switch recState {
+			case StateQuarantined, StateDiagnosing:
+				rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateCandidateRecovery, resolvedPolicy, map[string]any{
+					"trigger": "burn_in_requested",
+				})
+				if err != nil {
+					return err
+				}
+			case StateCandidateRecovery:
+				// Already in CANDIDATE_RECOVERY; proceed to create burn-in job (deduped below).
+			default:
+				return fmt.Errorf("%w: BURN_IN rerun requires QUARANTINED, DIAGNOSING, or CANDIDATE_RECOVERY state (current=%s)", ErrInvalidTransition, recState)
+			}
+
+		case RerunModeHeartbeat:
+			if !IsActiveQuarantineState(recState) {
+				return fmt.Errorf("%w: HEARTBEAT rerun requires an active quarantine state (current=%s)", ErrInvalidTransition, recState)
+			}
+
+		case RerunModeDiagnose:
+			if !IsActiveQuarantineState(recState) && recState != StateRegressionEscalated {
+				return fmt.Errorf("%w: DIAGNOSE rerun requires an active or escalated quarantine state (current=%s)", ErrInvalidTransition, recState)
+			}
+		}
+
+		targetIter, err := resolveTargetIterations(in.Mode, in.TargetIterations, resolvedPolicy.Effective)
+		if err != nil {
+			return err
+		}
+
+		ref := strings.TrimSpace(in.Ref)
+		if ref == "" {
+			ref = strings.TrimSpace(repoRow.DefaultBranch)
+			if ref == "" {
+				ref = "main"
+			}
+		}
+		triggerReason := strings.TrimSpace(in.TriggerReason)
+		if triggerReason == "" {
+			triggerReason = "manual"
+		}
+
+		jobRow, err := s.createRerunInTx(ctx, q, tx, tc, createRerunTxParams{
+			RepoID:             spec.RepoID,
+			QuarantineRecordID: rec.ID,
+			TestSpecID:         spec.ID,
+			Mode:               in.Mode,
+			TriggerReason:      triggerReason,
+			Ref:                ref,
+			TargetIterations:   targetIter,
+			ResolvedPolicy:     resolvedPolicy,
+		})
+		if err != nil {
+			return err
+		}
+
+		dto = toRerunJobDTO(jobRow)
+		return nil
+	})
+	return dto, err
+}
+
+// ListRerunsByQuarantine returns re-run jobs for a quarantine record in the authenticated org.
+func (s *Service) ListRerunsByQuarantine(ctx context.Context, recordID uuid.UUID) ([]RerunJobDTO, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return nil, tenant.ErrMissingTenantContext
+	}
+
+	var out []RerunJobDTO
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		meta, err := q.GetQuarantineRecordMetaByID(ctx, sqlcdb.GetQuarantineRecordMetaByIDParams{
+			OrgID: tc.OrgID,
+			ID:    recordID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if !tc.AllowsRepo(meta.RepoID) {
+			return ErrRepoScopeMismatch
+		}
+
+		rows, err := q.ListRerunJobsByRecord(ctx, sqlcdb.ListRerunJobsByRecordParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: recordID,
+			Limit:              50,
+		})
+		if err != nil {
+			return err
+		}
+		out = make([]RerunJobDTO, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, toRerunJobDTO(r))
+		}
+		return nil
+	})
+	return out, err
+}
+
+// GetRerunJob fetches a single re-run job by ID in the authenticated organization.
+func (s *Service) GetRerunJob(ctx context.Context, rerunID uuid.UUID) (RerunJobDTO, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return RerunJobDTO{}, tenant.ErrMissingTenantContext
+	}
+
+	var dto RerunJobDTO
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		row, err := q.GetRerunJobByID(ctx, sqlcdb.GetRerunJobByIDParams{
+			OrgID: tc.OrgID,
+			ID:    rerunID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if !tc.AllowsRepo(row.RepoID) {
+			return ErrRepoScopeMismatch
+		}
+		dto = toRerunJobDTO(row)
+		return nil
+	})
+	return dto, err
+}
+
+type createRerunTxParams struct {
+	RepoID             uuid.UUID
+	QuarantineRecordID uuid.UUID
+	TestSpecID         uuid.UUID
+	Mode               RerunMode
+	TriggerReason      string
+	Ref                string
+	TargetIterations   int32
+	ResolvedPolicy     policy.ResolvedPolicySnapshot
+}
+
+// createRerunInTx inserts rerun_jobs, writes a rerun.requested domain_event, and atomically
+// enqueues DispatchRerunArgs on River via InsertTx within the caller's open WithTenantTx.
+func (s *Service) createRerunInTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	tx pgx.Tx,
+	tc tenant.Context,
+	p createRerunTxParams,
+) (sqlcdb.RerunJob, error) {
+	if p.Mode == RerunModeHeartbeat || p.Mode == RerunModeBurnIn {
+		if _, err := q.GetActiveRerunJobByRecordAndMode(ctx, sqlcdb.GetActiveRerunJobByRecordAndModeParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: p.QuarantineRecordID,
+			Mode:               string(p.Mode),
+		}); err == nil {
+			return sqlcdb.RerunJob{}, ErrActiveRerunExists
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return sqlcdb.RerunJob{}, err
+		}
+	}
+
+	jobRow, err := q.CreateRerunJob(ctx, sqlcdb.CreateRerunJobParams{
+		OrgID:              tc.OrgID,
+		RepoID:             p.RepoID,
+		QuarantineRecordID: p.QuarantineRecordID,
+		TestSpecID:         p.TestSpecID,
+		Mode:               string(p.Mode),
+		TriggerReason:      p.TriggerReason,
+		Ref:                p.Ref,
+		TargetIterations:   p.TargetIterations,
+		CreatedByActor:     tc.ActorID,
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return sqlcdb.RerunJob{}, ErrActiveRerunExists
+		}
+		return sqlcdb.RerunJob{}, err
+	}
+
+	eventPayload, err := json.Marshal(map[string]any{
+		"rerun_job_id":         jobRow.ID,
+		"quarantine_record_id": p.QuarantineRecordID,
+		"test_spec_id":         p.TestSpecID,
+		"repo_id":              p.RepoID,
+		"mode":                 p.Mode,
+		"trigger_reason":       p.TriggerReason,
+		"ref":                  p.Ref,
+		"target_iterations":    p.TargetIterations,
+		"resolved_policy":      p.ResolvedPolicy,
+	})
+	if err != nil {
+		return sqlcdb.RerunJob{}, err
+	}
+	if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+		OrgID:       tc.OrgID,
+		EventType:   "rerun.requested",
+		AggregateID: p.QuarantineRecordID,
+		ActorID:     tc.ActorID,
+		ActorType:   tc.ActorType,
+		Payload:     eventPayload,
+	}); err != nil {
+		return sqlcdb.RerunJob{}, err
+	}
+
+	// Transactional Outbox (Invariant #9): insert River job inside the exact same pgx.Tx.
+	if err := s.enqueueTx(ctx, tx, DispatchRerunArgs{
+		OrgID:      tc.OrgID,
+		RerunJobID: jobRow.ID,
+	}, nil); err != nil {
+		return sqlcdb.RerunJob{}, fmt.Errorf("enqueue rerun dispatch job: %w", err)
+	}
+
+	return jobRow, nil
+}
+
+func (s *Service) enqueueTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) error {
+	s.jobsMu.RLock()
+	ins := s.jobs
+	s.jobsMu.RUnlock()
+	if ins == nil {
+		return nil
+	}
+	_, err := ins.InsertTx(ctx, tx, args, opts)
+	return err
+}
+
+// transitionRecordSystemTx performs a centralized, validated state transition for both
+// quarantine_records and test_specs plus an immutable domain_event inside an open WithTenantTx
+// (Invariants #7, #8, #9).
+func transitionRecordSystemTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	tc tenant.Context,
+	rec sqlcdb.QuarantineRecord,
+	spec sqlcdb.TestSpec,
+	toState State,
+	resolvedPolicy policy.ResolvedPolicySnapshot,
+	extra map[string]any,
+) (sqlcdb.QuarantineRecord, sqlcdb.TestSpec, error) {
+	fromState := State(rec.Status)
+	if err := ValidateSystemTransition(fromState, toState); err != nil {
+		return rec, spec, err
+	}
+
+	now := time.Now().UTC()
+	resolvedAt := rec.ResolvedAt
+	if IsTerminalRecordState(toState) && resolvedAt == nil {
+		resolvedAt = &now
+	}
+
+	updatedRec, err := q.UpdateQuarantineRecordTransition(ctx, sqlcdb.UpdateQuarantineRecordTransitionParams{
+		OrgID:           tc.OrgID,
+		ID:              rec.ID,
+		Status:          string(toState),
+		EnforcementMode: rec.EnforcementMode,
+		ReasonSummary:   rec.ReasonSummary,
+		OwnerHandle:     rec.OwnerHandle,
+		ApprovedByUser:  rec.ApprovedByUser,
+		SlaDueAt:        rec.SlaDueAt,
+		QuarantinedAt:   rec.QuarantinedAt,
+		ResolvedAt:      resolvedAt,
+	})
+	if err != nil {
+		return rec, spec, err
+	}
+
+	updatedSpec, err := q.UpdateTestSpecState(ctx, sqlcdb.UpdateTestSpecStateParams{
+		OrgID:        tc.OrgID,
+		ID:           spec.ID,
+		CurrentState: string(toState),
+	})
+	if err != nil {
+		return rec, spec, err
+	}
+
+	payloadMap := map[string]any{
+		"quarantine_record_id": rec.ID,
+		"test_spec_id":         spec.ID,
+		"from_state":           fromState,
+		"to_state":             toState,
+		"resolved_policy":      resolvedPolicy,
+	}
+	for k, v := range extra {
+		payloadMap[k] = v
+	}
+	payloadBytes, err := json.Marshal(payloadMap)
+	if err != nil {
+		return rec, spec, err
+	}
+
+	if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+		OrgID:       tc.OrgID,
+		EventType:   eventTypeForTransition(fromState, toState),
+		AggregateID: rec.ID,
+		ActorID:     tc.ActorID,
+		ActorType:   tc.ActorType,
+		Payload:     payloadBytes,
+	}); err != nil {
+		return rec, spec, err
+	}
+
+	return updatedRec, updatedSpec, nil
+}
+
+type rerunTally struct {
+	Passed          int32
+	Failed          int32
+	SawDriftFailure bool
+	SawKnownFailure bool
+}
+
+// applyRerunIngestionTx tallies observations for an originating rerun_job_id, updates
+// rerun_jobs progress/status, and drives centralized state machine transitions
+// (e.g. CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE when passed_iterations >= burn_in_runs)
+// atomically inside the ingest transaction.
+func (s *Service) applyRerunIngestionTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	tx pgx.Tx,
+	tc tenant.Context,
+	rerunJobID uuid.UUID,
+	repoRow sqlcdb.Repository,
+	resolvedPolicy policy.ResolvedPolicySnapshot,
+	githubRunID string,
+	tally rerunTally,
+) (State, error) {
+	if tally.Passed == 0 && tally.Failed == 0 {
+		return "", nil
+	}
+
+	// Non-locking lookup to establish canonical lock order:
+	// test_specs FOR UPDATE -> quarantine_records FOR UPDATE -> rerun_jobs FOR UPDATE.
+	meta, err := q.GetRerunJobByID(ctx, sqlcdb.GetRerunJobByIDParams{
+		OrgID: tc.OrgID,
+		ID:    rerunJobID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+
+	spec, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
+		OrgID: tc.OrgID,
+		ID:    meta.TestSpecID,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	rec, err := q.GetQuarantineRecordByIDForUpdate(ctx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
+		OrgID: tc.OrgID,
+		ID:    meta.QuarantineRecordID,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	jobRow, err := q.GetRerunJobByIDForUpdate(ctx, sqlcdb.GetRerunJobByIDForUpdateParams{
+		OrgID: tc.OrgID,
+		ID:    rerunJobID,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	if IsTerminalRerunStatus(RerunStatus(jobRow.Status)) {
+		return State(spec.CurrentState), nil
+	}
+
+	newPassed := jobRow.PassedIterations + tally.Passed
+	newFailed := jobRow.FailedIterations + tally.Failed
+	requiredPasses := jobRow.TargetIterations
+	if RerunMode(jobRow.Mode) == RerunModeBurnIn && int32(resolvedPolicy.Effective.BurnInRuns) > requiredPasses {
+		requiredPasses = int32(resolvedPolicy.Effective.BurnInRuns)
+	}
+
+	nextStatus := RerunStatusRunning
+	var completedAt *time.Time
+	now := time.Now().UTC()
+
+	if newFailed > 0 {
+		nextStatus = RerunStatusFailed
+		completedAt = &now
+	} else if newPassed >= requiredPasses {
+		nextStatus = RerunStatusPassed
+		completedAt = &now
+	}
+
+	jobRow, err = q.UpdateRerunJobProgress(ctx, sqlcdb.UpdateRerunJobProgressParams{
+		OrgID:            tc.OrgID,
+		ID:               jobRow.ID,
+		PassedIterations: newPassed,
+		FailedIterations: newFailed,
+		Status:           string(nextStatus),
+		Column6:          strings.TrimSpace(githubRunID),
+		CompletedAt:      completedAt,
+	})
+	if err != nil {
+		return "", err
+	}
+
+	// Record terminal rerun completion transitions through the centralized state machine.
+	switch RerunMode(jobRow.Mode) {
+	case RerunModeBurnIn:
+		if rec.ResolvedAt != nil || State(rec.Status) != StateCandidateRecovery {
+			return State(spec.CurrentState), nil
+		}
+		switch nextStatus {
+		case RerunStatusFailed:
+			target := StateQuarantined
+			if tally.SawDriftFailure {
+				target = StateDriftDetected
+			}
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, target, resolvedPolicy, map[string]any{
+				"rerun_job_id":      jobRow.ID,
+				"passed_iterations": newPassed,
+				"failed_iterations": newFailed,
+				"trigger":           "burn_in_failed",
+			})
+			if err != nil {
+				return "", err
+			}
+			if target == StateQuarantined {
+				if err := q.TouchQuarantineHeartbeat(ctx, sqlcdb.TouchQuarantineHeartbeatParams{
+					OrgID: tc.OrgID,
+					ID:    rec.ID,
+				}); err != nil {
+					return "", err
+				}
+			} else {
+				if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+					OrgID: tc.OrgID,
+					ID:    rec.ID,
+				}); err != nil {
+					return "", err
+				}
+			}
+
+		case RerunStatusPassed:
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateProposedUnquarantine, resolvedPolicy, map[string]any{
+				"rerun_job_id":      jobRow.ID,
+				"passed_iterations": newPassed,
+				"required_burn_in":  requiredPasses,
+				"trigger":           "burn_in_passed",
+			})
+			if err != nil {
+				return "", err
+			}
+
+			// Optional policy-driven auto-unquarantine after verified Burn-In passes.
+			if resolvedPolicy.Effective.AutoUnquarantineAfterBurnIn {
+				rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateHealthy, resolvedPolicy, map[string]any{
+					"rerun_job_id":      jobRow.ID,
+					"passed_iterations": newPassed,
+					"auto_unquarantine": true,
+					"trigger":           "auto_unquarantine_after_burnin",
+				})
+				if err != nil {
+					return "", err
+				}
+			}
+		}
+
+	case RerunModeHeartbeat:
+		if rec.ResolvedAt != nil || State(rec.Status) != StateQuarantined {
+			return State(spec.CurrentState), nil
+		}
+		switch nextStatus {
+		case RerunStatusFailed:
+			if tally.SawDriftFailure {
+				rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateDriftDetected, resolvedPolicy, map[string]any{
+					"rerun_job_id": jobRow.ID,
+					"trigger":      "heartbeat_drift_detected",
+				})
+				if err != nil {
+					return "", err
+				}
+				if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+					OrgID: tc.OrgID,
+					ID:    rec.ID,
+				}); err != nil {
+					return "", err
+				}
+			} else {
+				if err := q.TouchQuarantineHeartbeat(ctx, sqlcdb.TouchQuarantineHeartbeatParams{
+					OrgID: tc.OrgID,
+					ID:    rec.ID,
+				}); err != nil {
+					return "", err
+				}
+			}
+
+		case RerunStatusPassed:
+			passes, err := q.IncrementQuarantineConsecutivePasses(ctx, sqlcdb.IncrementQuarantineConsecutivePassesParams{
+				OrgID: tc.OrgID,
+				ID:    rec.ID,
+			})
+			if err != nil {
+				return "", err
+			}
+			// A passing heartbeat on a skip-mode spec (which has no PR signal) or meeting
+			// recovery_pass_threshold initiates CANDIDATE_RECOVERY + transactional BURN_IN dispatch.
+			if rec.EnforcementMode == policy.ModeSkip || int(passes) >= resolvedPolicy.Effective.RecoveryPassThreshold {
+				spec, err = s.triggerRecoveryBurnInTx(ctx, q, tx, tc, rec, spec, repoRow, resolvedPolicy, "heartbeat_passed")
+				if err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+
+	return State(spec.CurrentState), nil
+}
+
+// triggerRecoveryBurnInTx transitions QUARANTINED -> CANDIDATE_RECOVERY and atomically
+// creates a BURN_IN rerun_jobs row + River DispatchRerunArgs via InsertTx.
+func (s *Service) triggerRecoveryBurnInTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	tx pgx.Tx,
+	tc tenant.Context,
+	rec sqlcdb.QuarantineRecord,
+	spec sqlcdb.TestSpec,
+	repoRow sqlcdb.Repository,
+	resolvedPolicy policy.ResolvedPolicySnapshot,
+	trigger string,
+) (sqlcdb.TestSpec, error) {
+	rec, spec, err := transitionRecordSystemTx(ctx, q, tc, rec, spec, StateCandidateRecovery, resolvedPolicy, map[string]any{
+		"trigger": trigger,
+	})
+	if err != nil {
+		return spec, err
+	}
+
+	ref := strings.TrimSpace(repoRow.DefaultBranch)
+	if ref == "" {
+		ref = "main"
+	}
+	_, err = s.createRerunInTx(ctx, q, tx, tc, createRerunTxParams{
+		RepoID:             spec.RepoID,
+		QuarantineRecordID: rec.ID,
+		TestSpecID:         spec.ID,
+		Mode:               RerunModeBurnIn,
+		TriggerReason:      trigger,
+		Ref:                ref,
+		TargetIterations:   int32(resolvedPolicy.Effective.BurnInRuns),
+		ResolvedPolicy:     resolvedPolicy,
+	})
+	if err != nil && !errors.Is(err, ErrActiveRerunExists) {
+		return spec, err
+	}
+	return spec, nil
+}
+
+func resolveTargetIterations(mode RerunMode, requested *int32, eff policy.EffectivePolicy) (int32, error) {
+	if requested == nil {
+		if mode == RerunModeBurnIn {
+			return int32(eff.BurnInRuns), nil
+		}
+		return 1, nil
+	}
+	n := *requested
+	if n < policy.MinBurnInRuns || n > policy.MaxBurnInRuns {
+		return 0, fmt.Errorf("%w: target_iterations must be between %d and %d", ErrValidation, policy.MinBurnInRuns, policy.MaxBurnInRuns)
+	}
+	if mode == RerunModeBurnIn && int(n) < eff.BurnInRuns {
+		return 0, fmt.Errorf("%w: BURN_IN target_iterations (%d) cannot be less than resolved_policy.burn_in_runs (%d)", ErrValidation, n, eff.BurnInRuns)
+	}
+	return n, nil
+}
+
+func toRerunJobDTO(r sqlcdb.RerunJob) RerunJobDTO {
+	var ghRunPtr *string
+	if r.GithubWorkflowRunID.Valid {
+		s := r.GithubWorkflowRunID.String
+		ghRunPtr = &s
+	}
+	return RerunJobDTO{
+		ID:                  r.ID,
+		OrgID:               r.OrgID,
+		RepoID:              r.RepoID,
+		QuarantineRecordID:  r.QuarantineRecordID,
+		TestSpecID:          r.TestSpecID,
+		Mode:                RerunMode(r.Mode),
+		TriggerReason:       r.TriggerReason,
+		Ref:                 r.Ref,
+		TargetIterations:    r.TargetIterations,
+		PassedIterations:    r.PassedIterations,
+		FailedIterations:    r.FailedIterations,
+		GithubWorkflowRunID: ghRunPtr,
+		Status:              RerunStatus(r.Status),
+		ErrorMessage:        r.ErrorMessage,
+		CreatedByActor:      r.CreatedByActor,
+		DispatchedAt:        r.DispatchedAt,
+		CompletedAt:         r.CompletedAt,
+		CreatedAt:           r.CreatedAt,
+		UpdatedAt:           r.UpdatedAt,
+	}
+}

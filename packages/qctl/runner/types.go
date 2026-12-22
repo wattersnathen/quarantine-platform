@@ -47,6 +47,7 @@ type Config struct {
 	ReportPath        string
 	Suite             string
 	RunType           string
+	RerunJobID        *uuid.UUID
 	Branch            string
 	CommitSHA         string
 	PRNumber          *int32
@@ -99,6 +100,7 @@ type IngestRunRequest struct {
 	CommitSHA       string                   `json:"commit_sha,omitempty"`
 	PRNumber        *int32                   `json:"pr_number,omitempty"`
 	ManifestVersion string                   `json:"manifest_version,omitempty"`
+	RerunJobID      *uuid.UUID               `json:"rerun_job_id,omitempty"`
 	Observations    []report.TestObservation `json:"observations"`
 	RunErrors       []report.RunError        `json:"run_errors,omitempty"`
 }

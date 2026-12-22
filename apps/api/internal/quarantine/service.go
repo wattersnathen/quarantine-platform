@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,12 +41,30 @@ const (
 // and CI run ingestion. Every database operation executes inside tenant.WithTenantTx
 // and every state mutation passes through the centralized state machine (Invariants #3, #8, #9).
 type Service struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	jobsMu sync.RWMutex
+	jobs   JobInserter
 }
 
 // NewService creates a quarantine domain Service backed by the app_user pgxpool.
 func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
+}
+
+// NewServiceWithJobs creates a quarantine domain Service wired with a transactional
+// River JobInserter (Invariant #9).
+func NewServiceWithJobs(pool *pgxpool.Pool, jobs JobInserter) *Service {
+	return &Service{
+		pool: pool,
+		jobs: jobs,
+	}
+}
+
+// SetJobInserter attaches or updates the transactional River JobInserter.
+func (s *Service) SetJobInserter(jobs JobInserter) {
+	s.jobsMu.Lock()
+	s.jobs = jobs
+	s.jobsMu.Unlock()
 }
 
 // FailureSignatureDTO is the API/domain representation of a stored Stage 1 signature.
@@ -74,30 +93,32 @@ type DomainEventDTO struct {
 
 // QuarantineDetailDTO is the enriched view of a quarantine record + its test spec + signatures.
 type QuarantineDetailDTO struct {
-	ID               uuid.UUID             `json:"id"`
-	OrgID            uuid.UUID             `json:"org_id"`
-	RepoID           uuid.UUID             `json:"repo_id"`
-	TestSpecID       uuid.UUID             `json:"test_spec_id"`
-	TestKey          string                `json:"test_key"`
-	Suite            string                `json:"suite"`
-	FilePath         string                `json:"file_path"`
-	CanonicalName    string                `json:"canonical_name"`
-	VariantKey       string                `json:"variant_key"`
-	Status           State                 `json:"status"`
-	SpecCurrentState State                 `json:"spec_current_state"`
-	EnforcementMode  string                `json:"enforcement_mode"`
-	ReasonSummary    string                `json:"reason_summary"`
-	OwnerHandle      string                `json:"owner_handle"`
-	CreatedByActor   string                `json:"created_by_actor"`
-	ApprovedByUser   *string               `json:"approved_by_user"`
-	MaskedCIHits     int32                 `json:"masked_ci_hits"`
-	SLADueAt         *time.Time            `json:"sla_due_at"`
-	QuarantinedAt    *time.Time            `json:"quarantined_at"`
-	ResolvedAt       *time.Time            `json:"resolved_at"`
-	Signatures       []FailureSignatureDTO `json:"signatures"`
-	Events           []DomainEventDTO      `json:"events,omitempty"`
-	CreatedAt        time.Time             `json:"created_at"`
-	UpdatedAt        time.Time             `json:"updated_at"`
+	ID                uuid.UUID             `json:"id"`
+	OrgID             uuid.UUID             `json:"org_id"`
+	RepoID            uuid.UUID             `json:"repo_id"`
+	TestSpecID        uuid.UUID             `json:"test_spec_id"`
+	TestKey           string                `json:"test_key"`
+	Suite             string                `json:"suite"`
+	FilePath          string                `json:"file_path"`
+	CanonicalName     string                `json:"canonical_name"`
+	VariantKey        string                `json:"variant_key"`
+	Status            State                 `json:"status"`
+	SpecCurrentState  State                 `json:"spec_current_state"`
+	EnforcementMode   string                `json:"enforcement_mode"`
+	ReasonSummary     string                `json:"reason_summary"`
+	OwnerHandle       string                `json:"owner_handle"`
+	CreatedByActor    string                `json:"created_by_actor"`
+	ApprovedByUser    *string               `json:"approved_by_user"`
+	MaskedCIHits      int32                 `json:"masked_ci_hits"`
+	SLADueAt          *time.Time            `json:"sla_due_at"`
+	QuarantinedAt     *time.Time            `json:"quarantined_at"`
+	ResolvedAt        *time.Time            `json:"resolved_at"`
+	LastConfirmedAt   *time.Time            `json:"last_confirmed_at"`
+	ConsecutivePasses int32                 `json:"consecutive_passes"`
+	Signatures        []FailureSignatureDTO `json:"signatures"`
+	Events            []DomainEventDTO      `json:"events,omitempty"`
+	CreatedAt         time.Time             `json:"created_at"`
+	UpdatedAt         time.Time             `json:"updated_at"`
 }
 
 // ManifestItem is a single server-issued directive entry in GET /repos/{id}/quarantine-manifest.
@@ -162,6 +183,7 @@ type IngestRunInput struct {
 	CommitSHA       string
 	PRNumber        *int32
 	ManifestVersion string
+	RerunJobID      *uuid.UUID
 	Observations    []report.TestObservation
 	RunErrors       []report.RunError
 }
@@ -205,6 +227,7 @@ type IngestRunResponse struct {
 	RepoGithubFullName    string                        `json:"repo_github_full_name"`
 	CIVerdict             string                        `json:"ci_verdict"`
 	ManifestVersion       *string                       `json:"manifest_version"`
+	RerunJobID            *uuid.UUID                    `json:"rerun_job_id,omitempty"`
 	PolicyOverridesActive PolicyOverridesSummary        `json:"policy_overrides_active"`
 	ResolvedPolicy        policy.ResolvedPolicySnapshot `json:"resolved_policy"`
 	Summary               IngestRunSummary              `json:"summary"`
@@ -669,6 +692,22 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			return err
 		}
 
+		// Slice 2A verification gate: CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE requires a
+		// verified BURN_IN rerun_jobs row meeting resolved_policy.burn_in_runs with zero failures.
+		if stateChanged && fromState == StateCandidateRecovery && toState == StateProposedUnquarantine {
+			verified, err := q.HasVerifiedBurnInForRecord(ctx, sqlcdb.HasVerifiedBurnInForRecordParams{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: rec.ID,
+				PassedIterations:   int32(resolvedPolicy.Effective.BurnInRuns),
+			})
+			if err != nil {
+				return err
+			}
+			if !verified {
+				return fmt.Errorf("%w: requires >= %d passing BURN_IN iterations with 0 failures", ErrBurnInNotVerified, resolvedPolicy.Effective.BurnInRuns)
+			}
+		}
+
 		// Budget check if moving from PROPOSED_QUARANTINE / REGRESSION_ESCALATED into QUARANTINED.
 		if stateChanged && toState == StateQuarantined && !IsActiveQuarantineState(fromState) {
 			activeCount, err := q.CountActiveQuarantinesByRepo(ctx, sqlcdb.CountActiveQuarantinesByRepoParams{
@@ -854,6 +893,7 @@ func (s *Service) ListQuarantines(ctx context.Context, f ListQuarantinesFilter) 
 				r.CanonicalName, r.VariantKey, r.Status, r.SpecCurrentState,
 				r.EnforcementMode, r.ReasonSummary, r.OwnerHandle, r.CreatedByActor,
 				r.ApprovedByUser, r.MaskedCiHits, r.SlaDueAt, r.QuarantinedAt, r.ResolvedAt,
+				r.LastConfirmedAt, r.ConsecutivePasses,
 				r.CreatedAt, r.UpdatedAt, sigs, nil,
 			))
 		}
@@ -911,7 +951,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	}
 
 	var resp IngestRunResponse
-	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		// 1. Resolve repository & effective policy snapshot with provenance.
 		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, in.RepoID)
 		if err != nil {
@@ -920,6 +960,25 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		resolvedPolicyBytes, err := json.Marshal(resolvedPolicy)
 		if err != nil {
 			return err
+		}
+
+		// 1a. Validate optional rerun_job_id belongs to (org_id, repo_id) under RLS (fail closed).
+		var boundRerun *sqlcdb.RerunJob
+		if in.RerunJobID != nil {
+			rj, err := q.GetRerunJobByID(ctx, sqlcdb.GetRerunJobByIDParams{
+				OrgID: tc.OrgID,
+				ID:    *in.RerunJobID,
+			})
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrNotFound
+				}
+				return err
+			}
+			if rj.RepoID != in.RepoID {
+				return fmt.Errorf("%w: rerun_job_id does not belong to repository %s", ErrValidation, in.RepoID)
+			}
+			boundRerun = &rj
 		}
 
 		// 1b. If any observation claims skipped_by_manifest, load the exact server-issued
@@ -969,6 +1028,9 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		if len(in.RunErrors) > 0 {
 			ciVerdict = VerdictFail
 		}
+
+		var tally rerunTally
+		passedQuarantinedSpecs := make(map[uuid.UUID]uuid.UUID) // quarantine_record_id -> test_spec_id
 
 		for _, obs := range in.Observations {
 			id := fingerprint.TestIdentity{
@@ -1025,6 +1087,16 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			case obs.RawOutcome == report.OutcomePassed || obs.RawOutcome == report.OutcomeFlaky:
 				ev.effectiveOutcome = EffectivePassed
 				summary.Passed++
+
+				activeRec, matchedSpecState, err := findApplicableQuarantineTx(ctx, q, tc.OrgID, in.RepoID, spec, id)
+				if err != nil {
+					return err
+				}
+				if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || (activeRec != nil && activeRec.ID == boundRerun.QuarantineRecordID)) {
+					tally.Passed++
+				} else if boundRerun == nil && activeRec != nil && matchedSpecState == StateQuarantined {
+					passedQuarantinedSpecs[activeRec.ID] = activeRec.TestSpecID
+				}
 
 			case obs.RawOutcome == report.OutcomeSkippedByManifest:
 				authorized := allowedSkipKeys[spec.TestKey]
@@ -1089,12 +1161,26 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 						}); err != nil {
 							return err
 						}
+						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
+							tally.Failed++
+							tally.SawKnownFailure = true
+						}
 					} else {
 						ev.effectiveOutcome = EffectiveQuarantinedDrift
 						ev.fingerprintMiss = true
 						summary.QuarantinedDrift++
+						if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+							OrgID: tc.OrgID,
+							ID:    activeRec.ID,
+						}); err != nil {
+							return err
+						}
 						if resolvedPolicy.Effective.DriftBlocksCI {
 							ciVerdict = VerdictFail
+						}
+						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
+							tally.Failed++
+							tally.SawDriftFailure = true
 						}
 					}
 
@@ -1102,6 +1188,10 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					ev.effectiveOutcome = EffectiveUnquarantinedFailure
 					summary.UnquarantinedFailures++
 					ciVerdict = VerdictFail
+					if boundRerun != nil && spec.ID == boundRerun.TestSpecID {
+						tally.Failed++
+						tally.SawDriftFailure = true
+					}
 				}
 			}
 
@@ -1135,6 +1225,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			ManifestVersion: manifestVer,
 			CiVerdict:       ciVerdict,
 			ResolvedPolicy:  resolvedPolicyBytes,
+			RerunJobID:      in.RerunJobID,
 		})
 		if err != nil {
 			return err
@@ -1230,10 +1321,63 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			})
 		}
 
+		// 4b. Apply deliberate re-run tallying or passive consecutive-pass recovery detection
+		// atomically inside the same WithTenantTx (zero synchronous external HTTP calls — Invariant #12).
+		updatedSpecStates := make(map[uuid.UUID]State)
+		if boundRerun != nil && (tally.Passed > 0 || tally.Failed > 0) {
+			nextState, err := s.applyRerunIngestionTx(ctx, q, tx, tc, boundRerun.ID, repoRow, resolvedPolicy, in.GithubRunID, tally)
+			if err != nil {
+				return err
+			}
+			if nextState != "" {
+				updatedSpecStates[boundRerun.TestSpecID] = nextState
+			}
+		} else if boundRerun == nil && len(passedQuarantinedSpecs) > 0 {
+			for recID, specID := range passedQuarantinedSpecs {
+				specLocked, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
+					OrgID: tc.OrgID,
+					ID:    specID,
+				})
+				if err != nil {
+					return err
+				}
+				recLocked, err := q.GetQuarantineRecordByIDForUpdate(ctx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
+					OrgID: tc.OrgID,
+					ID:    recID,
+				})
+				if err != nil {
+					return err
+				}
+				if recLocked.ResolvedAt != nil || State(recLocked.Status) != StateQuarantined {
+					continue
+				}
+				passes, err := q.IncrementQuarantineConsecutivePasses(ctx, sqlcdb.IncrementQuarantineConsecutivePassesParams{
+					OrgID: tc.OrgID,
+					ID:    recLocked.ID,
+				})
+				if err != nil {
+					return err
+				}
+				if int(passes) >= resolvedPolicy.Effective.RecoveryPassThreshold {
+					specAfter, err := s.triggerRecoveryBurnInTx(ctx, q, tx, tc, recLocked, specLocked, repoRow, resolvedPolicy, "consecutive_passes")
+					if err != nil {
+						return err
+					}
+					updatedSpecStates[specAfter.ID] = State(specAfter.CurrentState)
+				}
+			}
+		}
+		for i := range resultItems {
+			if st, ok := updatedSpecStates[resultItems[i].TestSpecID]; ok {
+				resultItems[i].SpecState = st
+			}
+		}
+
 		// 5. Emit run.ingested audit event with policy provenance summary.
 		runEventPayload, err := json.Marshal(map[string]any{
 			"test_run_id":             run.ID,
 			"repo_id":                 in.RepoID,
+			"rerun_job_id":            in.RerunJobID,
 			"ci_verdict":              ciVerdict,
 			"manifest_version":        manifestVerPtr,
 			"summary":                 summary,
@@ -1261,6 +1405,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			RepoGithubFullName: repoRow.GithubFullName,
 			CIVerdict:          ciVerdict,
 			ManifestVersion:    manifestVerPtr,
+			RerunJobID:         in.RerunJobID,
 			PolicyOverridesActive: PolicyOverridesSummary{
 				NonDefaultKeys: resolvedPolicy.NonDefaultKeys,
 				ConfigRevision: resolvedPolicy.ConfigRevision,
@@ -1459,6 +1604,7 @@ func loadQuarantineDetailTx(ctx context.Context, q *sqlcdb.Queries, orgID, recor
 		row.CanonicalName, row.VariantKey, row.Status, row.SpecCurrentState,
 		row.EnforcementMode, row.ReasonSummary, row.OwnerHandle, row.CreatedByActor,
 		row.ApprovedByUser, row.MaskedCiHits, row.SlaDueAt, row.QuarantinedAt, row.ResolvedAt,
+		row.LastConfirmedAt, row.ConsecutivePasses,
 		row.CreatedAt, row.UpdatedAt, sigs, events,
 	), nil
 }
@@ -1496,7 +1642,8 @@ func toQuarantineDetailDTO(
 	testKey, suite, filePath, canonicalName, variantKey, status, specState, mode, reason, owner, createdBy string,
 	approvedBy pgtype.Text,
 	maskedHits int32,
-	slaDue, quarantinedAt, resolvedAt *time.Time,
+	slaDue, quarantinedAt, resolvedAt, lastConfirmedAt *time.Time,
+	consecutivePasses int32,
 	createdAt, updatedAt time.Time,
 	sigs []FailureSignatureDTO,
 	events []DomainEventDTO,
@@ -1510,30 +1657,32 @@ func toQuarantineDetailDTO(
 		sigs = []FailureSignatureDTO{}
 	}
 	return QuarantineDetailDTO{
-		ID:               id,
-		OrgID:            orgID,
-		RepoID:           repoID,
-		TestSpecID:       specID,
-		TestKey:          testKey,
-		Suite:            suite,
-		FilePath:         filePath,
-		CanonicalName:    canonicalName,
-		VariantKey:       variantKey,
-		Status:           State(status),
-		SpecCurrentState: State(specState),
-		EnforcementMode:  mode,
-		ReasonSummary:    reason,
-		OwnerHandle:      owner,
-		CreatedByActor:   createdBy,
-		ApprovedByUser:   approvedPtr,
-		MaskedCIHits:     maskedHits,
-		SLADueAt:         slaDue,
-		QuarantinedAt:    quarantinedAt,
-		ResolvedAt:       resolvedAt,
-		Signatures:       sigs,
-		Events:           events,
-		CreatedAt:        createdAt,
-		UpdatedAt:        updatedAt,
+		ID:                id,
+		OrgID:             orgID,
+		RepoID:            repoID,
+		TestSpecID:        specID,
+		TestKey:           testKey,
+		Suite:             suite,
+		FilePath:          filePath,
+		CanonicalName:     canonicalName,
+		VariantKey:        variantKey,
+		Status:            State(status),
+		SpecCurrentState:  State(specState),
+		EnforcementMode:   mode,
+		ReasonSummary:     reason,
+		OwnerHandle:       owner,
+		CreatedByActor:    createdBy,
+		ApprovedByUser:    approvedPtr,
+		MaskedCIHits:      maskedHits,
+		SLADueAt:          slaDue,
+		QuarantinedAt:     quarantinedAt,
+		ResolvedAt:        resolvedAt,
+		LastConfirmedAt:   lastConfirmedAt,
+		ConsecutivePasses: consecutivePasses,
+		Signatures:        sigs,
+		Events:            events,
+		CreatedAt:         createdAt,
+		UpdatedAt:         updatedAt,
 	}
 }
 

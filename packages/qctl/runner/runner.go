@@ -156,6 +156,7 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 		CommitSHA:       cfg.CommitSHA,
 		PRNumber:        cfg.PRNumber,
 		ManifestVersion: manifestVersion,
+		RerunJobID:      cfg.RerunJobID,
 		Observations:    allObservations,
 		RunErrors:       parsedReport.RunErrors,
 	}

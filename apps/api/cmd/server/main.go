@@ -15,6 +15,8 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -60,12 +62,53 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Initialize Postgres-native River transactional job queue & periodic scheduler on the app_user pool.
+	var dispatcher github.WorkflowDispatcher = github.NoopWorkflowDispatcher{Logger: logger}
+	if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
+		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
+			BaseURL: strings.TrimSpace(os.Getenv("GITHUB_API_URL")),
+			Token:   ghToken,
+		})
+		logger.Info("github workflow_dispatch client enabled")
+	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); ghToken != "" {
+		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
+			BaseURL: strings.TrimSpace(os.Getenv("GITHUB_API_URL")),
+			Token:   ghToken,
+		})
+		logger.Info("github workflow_dispatch client enabled via GITHUB_TOKEN")
+	} else {
+		logger.Warn("GITHUB_DISPATCH_TOKEN/GITHUB_TOKEN not set; River rerun dispatches will use NoopWorkflowDispatcher")
+	}
+
+	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
+	qSvc := quarantine.NewService(pool)
+	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
+		Schema:       db.RiverSchema,
+		StartWorkers: startWorkers,
+		Logger:       logger,
+	})
+	if err != nil {
+		logger.Error("failed to initialize River client", "error", err)
+		os.Exit(1)
+	}
+	qSvc.SetJobInserter(riverClient)
+
+	if startWorkers {
+		if err := riverClient.Start(ctx); err != nil {
+			logger.Error("failed to start River workers", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("river workers and periodic heartbeat scheduler started", "schema", db.RiverSchema)
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	var routerCfg httpapi.Config
+	routerCfg := httpapi.Config{
+		JobInserter: riverClient,
+	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string
 		if rawAzp := strings.TrimSpace(os.Getenv("CLERK_AUTHORIZED_PARTIES")); rawAzp != "" {
@@ -110,7 +153,17 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		if startWorkers {
+			if err := riverClient.Stop(shutdownCtx); err != nil {
+				logger.Error("river graceful stop error", "error", err)
+			}
+		}
 	case err := <-errCh:
+		if startWorkers {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = riverClient.Stop(stopCtx)
+			cancel()
+		}
 		if err != nil {
 			logger.Error("server error", "error", err)
 			os.Exit(1)

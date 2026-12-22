@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 1 Complete — Ready for Phase 2 (`2A — River Queue & Re-Run Orchestrator`)
-- **Next Recommended Slice**: `2A — River Queue & Re-Run Orchestrator`
+- **Active Phase**: Phase 2 — In Progress (`2A` Complete; Next: `2B — Stage 2 Drift Detection & Workbench`)
+- **Next Recommended Slice**: `2B — Stage 2 Drift Detection & Workbench`
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`
 
 ---
@@ -18,7 +18,7 @@
 - [x] **`1D` — Web UI + Phase 1 Checkpoint**: Next.js scaffold (Clerk org switcher, API key setup, Quarantine Queue, Spec Detail), Playwright E2E smoke test, Phase 1 "Train the Human" checkpoint, and `docs/adr/001-multitenant-rls-and-go-stack.md`.
 
 ### Phase 2 — River Orchestration, Stage 2 Drift, Playwright Tier 1 & Integrations
-- [ ] **`2A` — River Queue & Re-Run Orchestrator**: Integrate `River` on existing `pgx/v5` pool, transactional `InsertTx` job dispatch, GitHub `workflow_dispatch` Heartbeat & Burn-In orchestration + `infra/workflows/quarantine-rerun.yml`, bind `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` to verified `rerun_jobs` (`passed_iterations >= resolved_policy.burn_in_runs`), integration tests.
+- [x] **`2A` — River Queue & Re-Run Orchestrator**: Integrate `River` on existing `pgx/v5` pool, transactional `InsertTx` job dispatch, GitHub `workflow_dispatch` Heartbeat & Burn-In orchestration + `infra/workflows/quarantine-rerun.yml`, bind `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` to verified `rerun_jobs` (`passed_iterations >= resolved_policy.burn_in_runs`), integration tests.
 - [ ] **`2B` — Stage 2 Drift Detection & Workbench**: Async `DriftClassifyJob` (`pgvector` similarity + structured LLM judge), `drift_incidents` schema + endpoints, Next.js Drift Diagnosis Workbench.
 - [ ] **`2C` — Playwright Tier 1 Plugin & Artifacts**: `@quarantine/playwright-reporter` (pure observation, muted `[QUARANTINED]` output formatting to reduce `soft_fail` console noise, and presigned S3/R2 upload for `trace.zip` and failure screenshots) + discovery-time per-project `grepInvert` config helper for `skip` mode (zero native `skipped` report clutter; reports `skipped_by_manifest` with `manifest_version`).
 - [ ] **`2D` — Slack & Resilient Jira Adapters + Phase 2 Checkpoint**: Per-tenant Slack Block Kit approval/drift cards, async Jira River worker with fallback & Jira-Done → Burn-In webhook, Phase 2 checkpoint, and `docs/adr/002-river-transactional-jobs-and-drift-engine.md`.
@@ -36,6 +36,29 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-21
+- **Completed (`2A`)**:
+  - Integrated **River** (`github.com/riverqueue/river` v0.51.3 + `riverpgxv5`) on the existing `pgx/v5` `app_user` pool inside a dedicated `river` PostgreSQL schema, with `rivermigrate` + least-privilege `app_user` grants wired into `db.MigrateUp` (`apps/api/internal/db/migrate.go`).
+  - Added migration `apps/api/internal/db/migrations/00005_rerun_jobs.sql`: created `rerun_jobs` (`FORCE ROW LEVEL SECURITY`, `org_id`-leading indexes, in-flight uniqueness per `(org_id, quarantine_record_id, mode)` for `HEARTBEAT`/`BURN_IN`, composite FKs, and no `DELETE` privilege for `app_user`), added nullable `test_runs.rerun_job_id` composite tenant FK, added `quarantine_records.last_confirmed_at` / `consecutive_passes` and `repositories.default_branch` / `rerun_workflow_file`, and added narrow `SECURITY DEFINER` `river_list_org_ids()` returning only org UUIDs for per-tenant periodic sweep fan-out.
+  - Added `sqlc` queries (`apps/api/internal/db/queries/reruns.sql`), regenerated `apps/api/internal/db/sqlc/`, and updated `pkg/api/openapi.yaml` (`v0.4.0`) with `POST/GET /api/v1/quarantines/{id}/reruns`, `GET /api/v1/reruns/{id}`, and optional `rerun_job_id` on `POST /api/v1/ingest/runs`.
+  - Extended `apps/api/internal/policy` with `recovery_pass_threshold` (default `3`, `1..20`) and `heartbeat_interval_hours` (default `24`, `1..168`) with clamping & provenance.
+  - Implemented GitHub Actions `workflow_dispatch` adapter (`apps/api/internal/integrations/github/dispatch.go` + unit tests) classifying 5xx/429/network errors as retryable and 4xx config errors as non-retryable, plus `NoopWorkflowDispatcher` fallback when `GITHUB_DISPATCH_TOKEN`/`GITHUB_TOKEN` is unset.
+  - Implemented transactional outbox & deliberate re-run orchestration (`apps/api/internal/quarantine/reruns.go`, `river_workers.go`, `service.go`, `state_machine.go`):
+    - Atomic `WithTenantTx` + `riverClient.InsertTx` dispatch (`DispatchRerunArgs`) for `HEARTBEAT`, `BURN_IN`, and `DIAGNOSE` re-runs.
+    - `DispatchRerunWorker` (short `WithTenantTx` read -> outbound GitHub `workflow_dispatch` outside any DB tx -> short `WithTenantTx` outcome write + automatic River retry on 5xx; fails closed under RLS on mismatched `org_id`).
+    - Periodic `HeartbeatSweepWorker` fanning out via `river_list_org_ids()` and entering `WithTenantTx` per org under `FORCE ROW LEVEL SECURITY`.
+    - Bound `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` strictly to a verified `BURN_IN` `rerun_jobs` row (`passed_iterations >= resolved_policy.burn_in_runs`, `failed_iterations == 0`), rejecting unverified transitions with `409 burn_in_not_verified`.
+    - Multi-shard `rerun_job_id` ingestion tallying in `POST /api/v1/ingest/runs` driving `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` (and optional `auto_unquarantine_after_burnin -> HEALTHY`), burn-in known-failure (`-> QUARANTINED`) & drift-failure (`-> DRIFT_DETECTED`), heartbeat confirmation (`last_confirmed_at`), and passive consecutive-pass recovery detection (`QUARANTINED -> CANDIDATE_RECOVERY` + transactional `BURN_IN` enqueue).
+    - Wired River client, workers, periodic scheduler, and graceful `riverClient.Stop(shutdownCtx)` into `apps/api/cmd/server/main.go`.
+  - Added reusable `infra/workflows/quarantine-rerun.yml` (up to 5x parallel matrix sharding, safe `env:` input binding, regex-escaped `--grep`, optional `--project` & `--trace=on`) and optional `--rerun-job-id` / `QUARANTINE_RERUN_JOB_ID` / `rerun-job-id` support in `packages/qctl` and `packages/gha-action/action.yml`.
+  - Added `testcontainers-go` + `httptest.NewServer` + stub GitHub integration tests (`apps/api/test/integration/river_rerun_test.go`) and updated `rls_isolation_test.go` + `quarantine_domain_test.go`; verified `go test -race -count=1 ./...` 100% green.
+- **Gotchas / Edge Cases Discovered**:
+  - **PostgreSQL `ALTER TABLE ADD COLUMN` order vs. `sqlc` model reuse**: Columns added via `ALTER TABLE ... ADD COLUMN` appear at the end of PostgreSQL's column catalog. Listing them in a different position in `SELECT`/`RETURNING` causes `sqlc` to synthesize separate `*Row` structs instead of reusing `sqlcdb.QuarantineRecord` / `sqlcdb.Repository` / `sqlcdb.TestRun`. Always append newly migrated columns at the end of `SELECT`/`RETURNING` lists to match catalog order.
+  - **`sqlc` `RETURNS SETOF UUID` vs. `RETURNS TABLE(id UUID)`**: For single-column `SECURITY DEFINER` discovery functions like `river_list_org_ids()`, `RETURNS SETOF UUID` queried as `SELECT river_list_org_ids()::uuid AS org_id` avoids `sqlc` column-resolution failures.
+  - **Shared testcontainer River queue isolation**: Tests that use an insert-only River client (`StartWorkers: false`) leave unworked jobs in `river.river_job` that a subsequent worker-enabled test in the same `TestMain` container will immediately pick up. Truncating `river.river_job` at the start of `newRiverTestHarness` keeps every River integration test strictly isolated.
+- **Next Session Prompt Suggestion**: *"Start Slice 2B from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`1D`) Summary
 - **Date**: 2026-12-20
 - **Completed (`1D`)**:
   - Added migration `apps/api/internal/db/migrations/00004_clerk_auth_org_resolution.sql` with narrow `SECURITY DEFINER` boundary function `auth_resolve_external_org` (mirroring `auth_lookup_api_key`) so verified Clerk JWTs resolve/provision `organizations.external_auth_org_id -> organizations.id` without weakening `FORCE ROW LEVEL SECURITY` on `app_user`.

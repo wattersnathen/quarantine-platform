@@ -85,3 +85,20 @@ func TestResolve_OrgHardCeilingsClampInheritedDefaults(t *testing.T) {
 		t.Fatalf("expected non_default_keys=%v, got %v", wantNonDefault, snap.NonDefaultKeys)
 	}
 }
+
+func TestResolve_RecoveryAndHeartbeatClamping(t *testing.T) {
+	repoJSON := []byte(`{
+		"recovery_pass_threshold": 99,
+		"heartbeat_interval_hours": 0
+	}`)
+	snap := Resolve(nil, "org:1", repoJSON, "repo:1", nil)
+	if snap.Effective.RecoveryPassThreshold != MaxRecoveryPassThreshold {
+		t.Fatalf("expected recovery_pass_threshold clamped to %d, got %d", MaxRecoveryPassThreshold, snap.Effective.RecoveryPassThreshold)
+	}
+	if snap.Effective.HeartbeatIntervalHours != MinHeartbeatIntervalHours {
+		t.Fatalf("expected heartbeat_interval_hours clamped to %d, got %d", MinHeartbeatIntervalHours, snap.Effective.HeartbeatIntervalHours)
+	}
+	if len(snap.Clamped) != 2 {
+		t.Fatalf("expected 2 clamped fields, got %+v", snap.Clamped)
+	}
+}
