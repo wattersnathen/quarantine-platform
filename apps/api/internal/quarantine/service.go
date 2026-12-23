@@ -800,6 +800,25 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 					return err
 				}
 			}
+			// If exiting DIAGNOSING via manual PATCH transition, close any active drift incidents
+			// on this record so none are left stranded in an un-actionable OPEN/DIAGNOSING state.
+			if fromState == StateDiagnosing && toState != StateDiagnosing {
+				var resAction pgtype.Text
+				if toState == StateRegressionEscalated {
+					resAction = pgtype.Text{String: string(DriftActionEscalateRegression), Valid: true}
+				}
+				if err := q.ResolveAllActiveDriftIncidentsByRecord(ctx, sqlcdb.ResolveAllActiveDriftIncidentsByRecordParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					ResolutionAction:   resAction,
+					ResolutionNotes:    fmt.Sprintf("Resolved via quarantine state transition %s -> %s", fromState, toState),
+					FixPrUrl:           "",
+					ResolvedByActor:    pgtype.Text{String: tc.ActorID, Valid: true},
+					ExcludeID:          nil,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 
 		var appendedHash string
@@ -1386,6 +1405,19 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					Payload:     failPayload,
 				}); err != nil {
 					return err
+				}
+
+				// Stage 2 async drift triage (Invariants #9 & #12):
+				// On Stage 1 fingerprint miss for an actively quarantined spec, atomically enqueue
+				// DriftClassifyArgs on River inside this same WithTenantTx (zero synchronous LLM/embed calls).
+				if ev.fingerprintMiss && ev.quarantineRecordID != nil && s.hasJobInserter() {
+					if err := s.enqueueTx(ctx, tx, DriftClassifyArgs{
+						OrgID:              tc.OrgID,
+						QuarantineRecordID: *ev.quarantineRecordID,
+						TestRunResultID:    resRow.ID,
+					}, nil); err != nil {
+						return fmt.Errorf("enqueue drift classify job: %w", err)
+					}
 				}
 			}
 

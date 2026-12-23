@@ -524,20 +524,13 @@ export function QuarantineQueue() {
 
                       <td className="px-4 py-3.5 align-top text-right">
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          {item.status === 'DRIFT_DETECTED' && (
-                            <button
-                              type="button"
-                              disabled={updateMutation.isPending}
-                              onClick={() =>
-                                updateMutation.mutate({
-                                  id: item.id,
-                                  patch: { target_state: 'DIAGNOSING' },
-                                })
-                              }
+                          {(item.status === 'DRIFT_DETECTED' || item.status === 'DIAGNOSING') && (
+                            <Link
+                              href={`/drift?record_id=${item.id}`}
                               className="rounded-md bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
                             >
-                              Claim Drift
-                            </button>
+                              Diagnose Drift
+                            </Link>
                           )}
                           {item.status === 'PROPOSED_QUARANTINE' && (
                             <button

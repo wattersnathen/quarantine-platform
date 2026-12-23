@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
@@ -111,12 +112,46 @@ func main() {
 		logger.Warn("no GitHub workflow_dispatch credentials configured; dispatch jobs will fail closed until configured")
 	}
 
+	// Configure optional Stage 2 Drift Engine (Gemini REST adapter, HTTPS-enforced per CWE-319).
+	// Falls back safely to UnconfiguredEmbedder + UnconfiguredDriftJudge (flags UNCERTAIN for Workbench).
+	var (
+		driftEmbedder drift.Embedder   = drift.UnconfiguredEmbedder{}
+		driftJudge    drift.DriftJudge = drift.UnconfiguredDriftJudge{}
+	)
+	geminiBaseURL := strings.TrimSpace(os.Getenv("GEMINI_API_BASE_URL"))
+	if err := drift.ValidateAPIBaseURL(geminiBaseURL, false); err != nil {
+		logger.Error("invalid GEMINI_API_BASE_URL configuration", "error", err)
+		os.Exit(1)
+	}
+	if geminiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); geminiKey != "" {
+		gc, err := drift.NewGeminiClient(drift.GeminiConfig{
+			APIKey:         geminiKey,
+			BaseURL:        geminiBaseURL,
+			EmbeddingModel: strings.TrimSpace(os.Getenv("GEMINI_EMBEDDING_MODEL")),
+			JudgeModel:     strings.TrimSpace(os.Getenv("GEMINI_JUDGE_MODEL")),
+		})
+		if err != nil {
+			logger.Error("failed to configure Gemini Stage 2 drift client", "error", err)
+			os.Exit(1)
+		}
+		driftEmbedder = gc.EmbeddingProvider()
+		driftJudge = gc.JudgeProvider()
+		logger.Info("gemini Stage 2 drift classifier enabled",
+			"embedding_model", driftEmbedder.Model(),
+			"judge_model", driftJudge.Model(),
+		)
+	} else {
+		logger.Warn("GEMINI_API_KEY not set; Stage 2 drift misses will flag UNCERTAIN for human review in Drift Workbench")
+	}
+
 	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
 	qSvc := quarantine.NewService(pool)
 	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
-		Schema:       db.RiverSchema,
-		StartWorkers: startWorkers,
-		Logger:       logger,
+		Schema:        db.RiverSchema,
+		StartWorkers:  startWorkers,
+		Logger:        logger,
+		DriftEmbedder: driftEmbedder,
+		DriftJudge:    driftJudge,
 	})
 	if err != nil {
 		logger.Error("failed to initialize River client", "error", err)

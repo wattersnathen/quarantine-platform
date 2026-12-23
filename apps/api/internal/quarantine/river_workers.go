@@ -20,6 +20,7 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
@@ -433,13 +434,16 @@ func isHeartbeatDue(cand sqlcdb.ListHeartbeatCandidatesForOrgRow, eff policy.Eff
 
 // RiverConfig configures the Postgres-native River client and worker pool.
 type RiverConfig struct {
-	Schema            string
-	StartWorkers      bool
-	MaxWorkers        int
-	HeartbeatInterval time.Duration
-	Logger            *slog.Logger
-	TestOnly          bool
-	FastRetryForTest  bool
+	Schema                  string
+	StartWorkers            bool
+	MaxWorkers              int
+	HeartbeatInterval       time.Duration
+	Logger                  *slog.Logger
+	TestOnly                bool
+	FastRetryForTest        bool
+	DriftEmbedder           drift.Embedder
+	DriftJudge              drift.DriftJudge
+	DriftAutoAliasThreshold float64
 }
 
 type fastTestRetryPolicy struct{}
@@ -476,6 +480,21 @@ func NewRiverClient(
 		svc:    svc,
 		schema: schema,
 		logger: cfg.Logger,
+	})
+	embedder := cfg.DriftEmbedder
+	if embedder == nil {
+		embedder = drift.UnconfiguredEmbedder{}
+	}
+	judge := cfg.DriftJudge
+	if judge == nil {
+		judge = drift.UnconfiguredDriftJudge{}
+	}
+	river.AddWorker(workers, &DriftClassifyWorker{
+		pool:               pool,
+		embedder:           embedder,
+		judge:              judge,
+		autoAliasThreshold: cfg.DriftAutoAliasThreshold,
+		logger:             cfg.Logger,
 	})
 
 	rc := &river.Config{

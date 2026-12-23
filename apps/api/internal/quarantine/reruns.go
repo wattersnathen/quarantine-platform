@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
@@ -169,6 +170,19 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 				})
 				if err != nil {
 					return err
+				}
+				if recState == StateDiagnosing {
+					if err := q.ResolveAllActiveDriftIncidentsByRecord(ctx, sqlcdb.ResolveAllActiveDriftIncidentsByRecordParams{
+						OrgID:              tc.OrgID,
+						QuarantineRecordID: rec.ID,
+						ResolutionAction:   pgtype.Text{},
+						ResolutionNotes:    "Resolved via BURN_IN recovery rerun requested from DIAGNOSING",
+						FixPrUrl:           "",
+						ResolvedByActor:    pgtype.Text{String: tc.ActorID, Valid: true},
+						ExcludeID:          nil,
+					}); err != nil {
+						return err
+					}
 				}
 			case StateCandidateRecovery:
 				// Already in CANDIDATE_RECOVERY; proceed to create burn-in job (deduped below).

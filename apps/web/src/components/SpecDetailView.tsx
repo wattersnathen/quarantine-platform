@@ -342,9 +342,19 @@ export function SpecDetailView({ specId }: { specId: string }) {
         <div className="grid gap-6 lg:grid-cols-2">
           {/* Lifecycle & Transitions */}
           <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="h-4 w-4 text-indigo-400" />
-              <h2 className="text-sm font-semibold text-white">Active Quarantine Lifecycle</h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-4 w-4 text-indigo-400" />
+                <h2 className="text-sm font-semibold text-white">Active Quarantine Lifecycle</h2>
+              </div>
+              {(activeQ.status === 'DRIFT_DETECTED' || activeQ.status === 'DIAGNOSING') && (
+                <Link
+                  href={`/drift?record_id=${activeQ.id}`}
+                  className="rounded-lg bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
+                >
+                  Open Drift Workbench
+                </Link>
+              )}
             </div>
 
             <dl className="grid grid-cols-2 gap-3 text-xs">

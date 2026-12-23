@@ -1,0 +1,736 @@
+package quarantine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgvector/pgvector-go"
+	"github.com/riverqueue/river"
+
+	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
+)
+
+const (
+	// JobKindDriftClassify runs Stage 2 semantic drift triage asynchronously on Stage 1 misses.
+	JobKindDriftClassify = "drift.classify"
+)
+
+// DriftClassifyArgs carries tenant-scoped identity for asynchronous Stage 2 drift classification.
+// Unique by args so duplicate enqueues for the same trigger result collapse cleanly.
+type DriftClassifyArgs struct {
+	OrgID              uuid.UUID `json:"org_id" river:"unique"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id" river:"unique"`
+	TestRunResultID    uuid.UUID `json:"test_run_result_id" river:"unique"`
+}
+
+func (DriftClassifyArgs) Kind() string { return JobKindDriftClassify }
+
+func (DriftClassifyArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{
+		MaxAttempts: 5,
+		UniqueOpts: river.UniqueOpts{
+			ByArgs: true,
+		},
+	}
+}
+
+// DriftClassifyWorker runs Stage 2 failure-signature similarity triage strictly asynchronously:
+//  1. Short WithTenantTx read (FORCE ROW LEVEL SECURITY) + idempotency/Stage-1 short-circuit.
+//  2. Outbound Embedder + short WithTenantTx pgvector cosine similarity + outbound DriftJudge
+//     strictly outside any open database transaction (Invariant #12).
+//  3. Short WithTenantTx write applying either auto-alias (SAME_FAILURE_SIGNATURE >= threshold)
+//     or OPEN drift incident + centralized state machine transition to DRIFT_DETECTED.
+type DriftClassifyWorker struct {
+	river.WorkerDefaults[DriftClassifyArgs]
+	pool               *pgxpool.Pool
+	embedder           drift.Embedder
+	judge              drift.DriftJudge
+	autoAliasThreshold float64
+	logger             *slog.Logger
+}
+
+func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClassifyArgs]) error {
+	if job.Args.OrgID == uuid.Nil || job.Args.QuarantineRecordID == uuid.Nil || job.Args.TestRunResultID == uuid.Nil {
+		return river.JobCancel(errors.New("drift.classify requires non-nil org_id, quarantine_record_id, and test_run_result_id"))
+	}
+
+	tc := tenant.Context{
+		OrgID:     job.Args.OrgID,
+		ActorID:   "river:" + JobKindDriftClassify,
+		ActorType: "system",
+	}
+	tenantCtx := tenant.WithContext(ctx, tc)
+
+	// Step 1: Short tenant-scoped read transaction (FORCE ROW LEVEL SECURITY).
+	var (
+		resRow       sqlcdb.GetTestRunResultForDriftRow
+		recDetail    sqlcdb.GetQuarantineDetailByIDRow
+		signatures   []sqlcdb.ListFailureSignaturesForDriftByRecordRow
+		alreadyDone  bool
+		observedFP   fingerprint.Stage1Fingerprint
+		observedHash string
+	)
+	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		// Idempotency check: if an incident already exists for trigger_result_id, succeed cleanly.
+		if _, err := q.GetDriftIncidentByTriggerResultID(tenantCtx, sqlcdb.GetDriftIncidentByTriggerResultIDParams{
+			OrgID:           job.Args.OrgID,
+			TriggerResultID: job.Args.TestRunResultID,
+		}); err == nil {
+			alreadyDone = true
+			return nil
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+
+		var err error
+		resRow, err = q.GetTestRunResultForDrift(tenantCtx, sqlcdb.GetTestRunResultForDriftParams{
+			OrgID: job.Args.OrgID,
+			ID:    job.Args.TestRunResultID,
+		})
+		if err != nil {
+			return err
+		}
+
+		recDetail, err = q.GetQuarantineDetailByID(tenantCtx, sqlcdb.GetQuarantineDetailByIDParams{
+			OrgID: job.Args.OrgID,
+			ID:    job.Args.QuarantineRecordID,
+		})
+		if err != nil {
+			return err
+		}
+
+		// Fail closed if result and quarantine record do not belong to the same repository and spec
+		// (allowing Playwright wildcard variant="*" records to match concrete browser variants).
+		specMatches := resRow.TestSpecID == recDetail.TestSpecID ||
+			(strings.TrimSpace(recDetail.VariantKey) == "*" &&
+				resRow.ResultSuite == recDetail.Suite &&
+				resRow.ResultFilePath == recDetail.FilePath &&
+				resRow.ResultCanonicalName == recDetail.CanonicalName)
+		if resRow.RepoID != recDetail.RepoID || !specMatches {
+			return pgx.ErrNoRows
+		}
+
+		// If the quarantine record is already resolved or escalated to a regression, skip Stage 2.
+		if recDetail.ResolvedAt != nil || State(recDetail.Status) == StateRegressionEscalated {
+			alreadyDone = true
+			return nil
+		}
+
+		observedFP = fingerprint.ComputeStage1(fingerprint.FailureInput{
+			ErrorType:     resRow.ErrorType,
+			ErrorMessage:  resRow.ErrorMessage,
+			StackTrace:    resRow.StackTrace,
+			FailedLocator: resRow.FailedLocator,
+		})
+		observedHash = observedFP.StructuralHash
+		if resRow.StructuralHash.Valid && strings.TrimSpace(resRow.StructuralHash.String) != "" {
+			observedHash = strings.TrimSpace(resRow.StructuralHash.String)
+		}
+
+		// Short-circuit before calling external LLM/embedder if a concurrent worker or human
+		// already attached this structural_hash to the quarantine record!
+		matched, err := q.HasMatchingFailureSignature(tenantCtx, sqlcdb.HasMatchingFailureSignatureParams{
+			OrgID:              job.Args.OrgID,
+			QuarantineRecordID: recDetail.ID,
+			StructuralHash:     observedHash,
+		})
+		if err != nil {
+			return err
+		}
+		if matched {
+			alreadyDone = true
+			return nil
+		}
+
+		// Deduplicate active drift incidents by (quarantine_record_id, observed_hash) so repeated
+		// CI failures with the exact same unrecognized signature do not amplify LLM cost or
+		// create duplicate OPEN Workbench incidents before human triage.
+		activeHashExists, err := q.HasActiveDriftIncidentForHash(tenantCtx, sqlcdb.HasActiveDriftIncidentForHashParams{
+			OrgID:              job.Args.OrgID,
+			QuarantineRecordID: recDetail.ID,
+			ObservedHash:       observedHash,
+		})
+		if err != nil {
+			return err
+		}
+		if activeHashExists {
+			alreadyDone = true
+			return nil
+		}
+
+		signatures, err = q.ListFailureSignaturesForDriftByRecord(tenantCtx, sqlcdb.ListFailureSignaturesForDriftByRecordParams{
+			OrgID:              job.Args.OrgID,
+			QuarantineRecordID: recDetail.ID,
+		})
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Fail closed under RLS: record or result not visible in job.Args.OrgID.
+			return river.JobCancel(fmt.Errorf("drift context not found in org %s (record=%s result=%s)",
+				job.Args.OrgID, job.Args.QuarantineRecordID, job.Args.TestRunResultID))
+		}
+		return err
+	}
+	if alreadyDone {
+		return nil
+	}
+
+	// Step 2a: Optional outbound embeddings strictly outside any DB transaction (Invariant #12).
+	var (
+		obsEmbedding   []float32
+		embeddingModel string
+		simBySigID     = make(map[uuid.UUID]float64)
+		closestSigID   *uuid.UUID
+		closestSim     *float64
+	)
+
+	if w.embedder != nil && strings.TrimSpace(w.embedder.Model()) != "" {
+		embModel := strings.TrimSpace(w.embedder.Model())
+		type backfilledEmb struct {
+			sigID uuid.UUID
+			vec   []float32
+		}
+		var newlyEmbedded []backfilledEmb
+		embedFailedNonRetryable := false
+
+		for _, sig := range signatures {
+			if sig.HasEmbedding && sig.EmbeddingModel.Valid && sig.EmbeddingModel.String == embModel {
+				continue
+			}
+			var stackAnchor []string
+			if len(sig.StackAnchor) > 0 {
+				_ = json.Unmarshal(sig.StackAnchor, &stackAnchor)
+			}
+			text := drift.RenderSignatureEmbeddingText(sig.ErrorType, sig.NormalizedMessage, sig.FailedLocator, stackAnchor)
+			if text == "" {
+				continue
+			}
+			vec, embErr := w.embedder.Embed(ctx, text)
+			if embErr != nil {
+				if errors.Is(embErr, drift.ErrNotConfigured) {
+					embedFailedNonRetryable = true
+					break
+				}
+				if drift.IsRetryable(embErr) {
+					return embErr
+				}
+				if w.logger != nil {
+					w.logger.Warn("non-retryable baseline embedding error; proceeding to judge without vectors",
+						"org_id", job.Args.OrgID, "error", embErr)
+				}
+				embedFailedNonRetryable = true
+				break
+			}
+			if len(vec) == drift.EmbeddingDimensions {
+				newlyEmbedded = append(newlyEmbedded, backfilledEmb{sigID: sig.ID, vec: vec})
+			}
+		}
+
+		if !embedFailedNonRetryable {
+			obsText := drift.RenderSignatureEmbeddingText(
+				observedFP.ErrorType,
+				observedFP.NormalizedMessage,
+				observedFP.FailedLocator,
+				observedFP.StackAnchor,
+			)
+			if obsText != "" {
+				vec, embErr := w.embedder.Embed(ctx, obsText)
+				if embErr != nil {
+					if !errors.Is(embErr, drift.ErrNotConfigured) {
+						if drift.IsRetryable(embErr) {
+							return embErr
+						}
+						if w.logger != nil {
+							w.logger.Warn("non-retryable observed embedding error; proceeding to judge without vectors",
+								"org_id", job.Args.OrgID, "error", embErr)
+						}
+					}
+				} else if len(vec) == drift.EmbeddingDimensions {
+					obsEmbedding = vec
+					embeddingModel = embModel
+				}
+			}
+		}
+
+		// Step 2b: Short tenant-scoped tx to persist backfilled baseline embeddings and run
+		// real PostgreSQL pgvector cosine similarity (<=>) under FORCE ROW LEVEL SECURITY.
+		if len(newlyEmbedded) > 0 || len(obsEmbedding) == drift.EmbeddingDimensions {
+			if err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+				for _, item := range newlyEmbedded {
+					if err := q.UpdateFailureSignatureEmbedding(tenantCtx, sqlcdb.UpdateFailureSignatureEmbeddingParams{
+						OrgID:          job.Args.OrgID,
+						ID:             item.sigID,
+						Embedding1536:  pgvector.NewVector(item.vec),
+						EmbeddingModel: pgtype.Text{String: embModel, Valid: true},
+					}); err != nil {
+						return err
+					}
+				}
+				if len(obsEmbedding) == drift.EmbeddingDimensions {
+					matches, err := q.FindSimilarFailureSignatures(tenantCtx, sqlcdb.FindSimilarFailureSignaturesParams{
+						OrgID:              job.Args.OrgID,
+						QuarantineRecordID: recDetail.ID,
+						Embedding1536:      pgvector.NewVector(obsEmbedding),
+						EmbeddingModel:     pgtype.Text{String: embModel, Valid: true},
+						Limit:              5,
+					})
+					if err != nil {
+						return err
+					}
+					for idx, m := range matches {
+						sim := clampSimilarity(m.CosineSimilarity)
+						simBySigID[m.ID] = sim
+						if idx == 0 {
+							idCopy := m.ID
+							simCopy := sim
+							closestSigID = &idCopy
+							closestSim = &simCopy
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Build bounded DriftInput for Stage 2 judge.
+	baselineSnaps := make([]drift.SignatureSnapshot, 0, len(signatures))
+	for _, sig := range signatures {
+		var stackAnchor []string
+		if len(sig.StackAnchor) > 0 {
+			_ = json.Unmarshal(sig.StackAnchor, &stackAnchor)
+		}
+		var simPtr *float64
+		if sim, ok := simBySigID[sig.ID]; ok {
+			v := sim
+			simPtr = &v
+		}
+		baselineSnaps = append(baselineSnaps, drift.SignatureSnapshot{
+			ID:                sig.ID.String(),
+			StructuralHash:    sig.StructuralHash,
+			ErrorType:         sig.ErrorType,
+			NormalizedMessage: sig.NormalizedMessage,
+			StackAnchor:       stackAnchor,
+			FailedLocator:     sig.FailedLocator,
+			IsPrimary:         sig.IsPrimary,
+			CosineSimilarity:  simPtr,
+		})
+	}
+	if closestSigID == nil && len(signatures) > 0 {
+		idCopy := signatures[0].ID
+		closestSigID = &idCopy
+	}
+
+	driftInput := drift.DriftInput{
+		SpecCanonicalName:  recDetail.CanonicalName,
+		FilePath:           recDetail.FilePath,
+		VariantKey:         recDetail.VariantKey,
+		QuarantineReason:   recDetail.ReasonSummary,
+		BaselineSignatures: baselineSnaps,
+		ObservedFailure: drift.ObservedFailureSnapshot{
+			StructuralHash:    observedHash,
+			ErrorType:         observedFP.ErrorType,
+			NormalizedMessage: observedFP.NormalizedMessage,
+			RawErrorMessage:   resRow.ErrorMessage,
+			StackAnchor:       observedFP.StackAnchor,
+			FailedLocator:     observedFP.FailedLocator,
+		},
+		ClosestSimilarity: closestSim,
+	}
+
+	// Step 2c: Outbound Stage 2 DriftJudge strictly outside any DB transaction (Invariant #12).
+	judge := w.judge
+	if judge == nil {
+		judge = drift.UnconfiguredDriftJudge{}
+	}
+	verdict, judgeErr := judge.Classify(ctx, driftInput)
+	var cancelAfterPersist error
+	if judgeErr != nil {
+		if drift.IsRetryable(judgeErr) {
+			return judgeErr
+		}
+		// Log full provider error server-side only; NEVER persist raw upstream HTTP bodies
+		// into tenant-visible drift_incidents.explanation.
+		if w.logger != nil {
+			w.logger.Warn("non-retryable Stage 2 drift judge failure",
+				"org_id", job.Args.OrgID,
+				"quarantine_record_id", recDetail.ID,
+				"error", judgeErr,
+			)
+		}
+		sanitized := "Stage 2 drift judge encountered a non-retryable provider error; flagged for human review."
+		var ce *drift.ClassifyError
+		if errors.As(judgeErr, &ce) && ce.StatusCode > 0 {
+			sanitized = fmt.Sprintf("Stage 2 drift judge encountered a non-retryable provider error (HTTP %d); flagged for human review.", ce.StatusCode)
+		}
+		// Non-retryable provider failure (e.g. 401/400): fail safe into UNCERTAIN incident for
+		// human Workbench triage rather than silently dropping drift; persist BEFORE JobCancel (Invariant #24).
+		verdict = drift.JudgeVerdict{
+			Verdict:     drift.VerdictUncertain,
+			Confidence:  0.0,
+			DiffSummary: sanitized,
+			Model:       judge.Model(),
+		}
+		cancelAfterPersist = judgeErr
+	}
+	if !drift.ValidVerdict(verdict.Verdict) {
+		verdict.Verdict = drift.VerdictUncertain
+	}
+	if verdict.Confidence < 0 {
+		verdict.Confidence = 0
+	}
+	if verdict.Confidence > 1 {
+		verdict.Confidence = 1
+	}
+	if strings.TrimSpace(verdict.Model) == "" {
+		verdict.Model = judge.Model()
+	}
+
+	threshold := w.autoAliasThreshold
+	if threshold <= 0 || threshold > 1 {
+		threshold = drift.DefaultAutoAliasConfidence
+	}
+	simMeetsFloor := closestSim == nil || *closestSim >= drift.DefaultAutoAliasMinSimilarity
+	autoAlias := verdict.Verdict == drift.VerdictSameFailureSignature && verdict.Confidence >= threshold && simMeetsFloor
+	if verdict.Verdict == drift.VerdictSameFailureSignature && verdict.Confidence >= threshold && !simMeetsFloor {
+		verdict.DiffSummary = truncateError(
+			fmt.Sprintf("%s [Auto-alias withheld: pgvector cosine similarity %.2f is below minimum floor %.2f; flagged for human Workbench review.]",
+				verdict.DiffSummary, *closestSim, drift.DefaultAutoAliasMinSimilarity),
+			2000,
+		)
+	}
+
+	// Step 3: Short tenant-scoped write transaction enforcing canonical lock order,
+	// centralized state machine transitions, and DB-backed idempotency.
+	err = tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+		// Canonical lock order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
+		spec, err := q.GetTestSpecByIDForUpdate(tenantCtx, sqlcdb.GetTestSpecByIDForUpdateParams{
+			OrgID: job.Args.OrgID,
+			ID:    recDetail.TestSpecID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		rec, err := q.GetQuarantineRecordByIDForUpdate(tenantCtx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
+			OrgID: job.Args.OrgID,
+			ID:    recDetail.ID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if rec.ResolvedAt != nil || State(rec.Status) == StateRegressionEscalated {
+			return nil
+		}
+
+		// Re-check idempotency after acquiring locks.
+		if _, err := q.GetDriftIncidentByTriggerResultID(tenantCtx, sqlcdb.GetDriftIncidentByTriggerResultIDParams{
+			OrgID:           job.Args.OrgID,
+			TriggerResultID: job.Args.TestRunResultID,
+		}); err == nil {
+			return nil
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+
+		// Re-check whether a concurrent worker or human already attached this exact signature.
+		matched, err := q.HasMatchingFailureSignature(tenantCtx, sqlcdb.HasMatchingFailureSignatureParams{
+			OrgID:              job.Args.OrgID,
+			QuarantineRecordID: rec.ID,
+			StructuralHash:     observedHash,
+		})
+		if err != nil {
+			return err
+		}
+		if matched {
+			return nil
+		}
+
+		// Re-check active hash deduplication under lock so concurrent workers never create
+		// duplicate OPEN incidents for the same observed_hash.
+		if !autoAlias {
+			activeHashExists, err := q.HasActiveDriftIncidentForHash(tenantCtx, sqlcdb.HasActiveDriftIncidentForHashParams{
+				OrgID:              job.Args.OrgID,
+				QuarantineRecordID: rec.ID,
+				ObservedHash:       observedHash,
+			})
+			if err != nil {
+				return err
+			}
+			if activeHashExists {
+				return nil
+			}
+		}
+
+		resolvedPolicy, err := resolveRepoPolicyTx(tenantCtx, q, job.Args.OrgID, spec.RepoID)
+		if err != nil {
+			return err
+		}
+
+		stackAnchorBytes, err := json.Marshal(nonNilStringSlice(observedFP.StackAnchor))
+		if err != nil {
+			return err
+		}
+
+		var simParam pgtype.Float8
+		if closestSim != nil {
+			simParam = pgtype.Float8{Float64: clampSimilarity(*closestSim), Valid: true}
+		}
+		var embModelParam pgtype.Text
+		if embeddingModel != "" {
+			embModelParam = pgtype.Text{String: embeddingModel, Valid: true}
+		}
+
+		now := time.Now().UTC()
+		diagStatus := string(DriftStatusOpen)
+		var resAction, resBy pgtype.Text
+		var resolvedAt *time.Time
+		if autoAlias {
+			diagStatus = string(DriftStatusAutoAliased)
+			resAction = pgtype.Text{String: string(DriftActionAutoAliased), Valid: true}
+			resBy = pgtype.Text{String: tc.ActorID, Valid: true}
+			resolvedAt = &now
+		}
+
+		// Savepoint-wrapped insert so a concurrent 23505 on (org_id, trigger_result_id)
+		// never aborts the outer transaction.
+		sp, err := tx.Begin(tenantCtx)
+		if err != nil {
+			return fmt.Errorf("begin drift incident savepoint: %w", err)
+		}
+		incident, err := sqlcdb.New(sp).CreateDriftIncident(tenantCtx, sqlcdb.CreateDriftIncidentParams{
+			OrgID:                     job.Args.OrgID,
+			RepoID:                    spec.RepoID,
+			QuarantineRecordID:        rec.ID,
+			TestSpecID:                spec.ID,
+			TriggerResultID:           job.Args.TestRunResultID,
+			ObservedHash:              observedHash,
+			ObservedErrorType:         observedFP.ErrorType,
+			ObservedNormalizedMessage: observedFP.NormalizedMessage,
+			ObservedStackAnchor:       stackAnchorBytes,
+			ObservedFailedLocator:     observedFP.FailedLocator,
+			ClosestSignatureID:        closestSigID,
+			VectorSimilarity:          simParam,
+			EmbeddingModel:            embModelParam,
+			JudgeModel:                verdict.Model,
+			LlmVerdict:                string(verdict.Verdict),
+			Confidence:                verdict.Confidence,
+			Explanation:               verdict.DiffSummary,
+			DiagnosisStatus:           diagStatus,
+			AssignedActor:             "",
+			ResolutionAction:          resAction,
+			ResolutionNotes:           "",
+			FixPrUrl:                  "",
+			ResolvedByActor:           resBy,
+			ResolvedAt:                resolvedAt,
+		})
+		if err != nil {
+			_ = sp.Rollback(tenantCtx)
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return nil
+			}
+			return err
+		}
+		if err := sp.Commit(tenantCtx); err != nil {
+			return fmt.Errorf("release drift incident savepoint: %w", err)
+		}
+
+		if autoAlias {
+			sigRow, err := q.UpsertFailureSignature(tenantCtx, sqlcdb.UpsertFailureSignatureParams{
+				OrgID:              job.Args.OrgID,
+				QuarantineRecordID: rec.ID,
+				StructuralHash:     observedHash,
+				ErrorType:          observedFP.ErrorType,
+				NormalizedMessage:  observedFP.NormalizedMessage,
+				StackAnchor:        stackAnchorBytes,
+				FailedLocator:      observedFP.FailedLocator,
+				IsPrimary:          false,
+			})
+			if err != nil {
+				return err
+			}
+			if len(obsEmbedding) == drift.EmbeddingDimensions && embeddingModel != "" {
+				if err := q.UpdateFailureSignatureEmbedding(tenantCtx, sqlcdb.UpdateFailureSignatureEmbeddingParams{
+					OrgID:          job.Args.OrgID,
+					ID:             sigRow.ID,
+					Embedding1536:  pgvector.NewVector(obsEmbedding),
+					EmbeddingModel: pgtype.Text{String: embeddingModel, Valid: true},
+				}); err != nil {
+					return err
+				}
+			}
+			if err := q.IncrementQuarantineMaskedCIHits(tenantCtx, sqlcdb.IncrementQuarantineMaskedCIHitsParams{
+				OrgID: job.Args.OrgID,
+				ID:    rec.ID,
+			}); err != nil {
+				return err
+			}
+
+			// If a Burn-In or Heartbeat rerun had already optimistically moved this record into
+			// DRIFT_DETECTED on Stage 1 miss, and Stage 2 confirmed this is the SAME signature
+			// with zero other active drift incidents, restore the record to QUARANTINED via the
+			// centralized state machine so it is never stranded in DRIFT_DETECTED with 0 open incidents.
+			if State(rec.Status) == StateDriftDetected {
+				remaining, err := q.CountActiveDriftIncidentsByRecord(tenantCtx, sqlcdb.CountActiveDriftIncidentsByRecordParams{
+					OrgID:              job.Args.OrgID,
+					QuarantineRecordID: rec.ID,
+				})
+				if err != nil {
+					return err
+				}
+				if remaining == 0 {
+					rec, spec, err = transitionRecordSystemTx(tenantCtx, q, tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
+						"drift_incident_id": incident.ID,
+						"trigger":           "stage2_auto_alias_recovery",
+					})
+					if err != nil {
+						return err
+					}
+					rec, spec, err = transitionRecordSystemTx(tenantCtx, q, tc, rec, spec, StateQuarantined, resolvedPolicy, map[string]any{
+						"drift_incident_id":     incident.ID,
+						"alias_signature_id":    sigRow.ID,
+						"alias_structural_hash": observedHash,
+						"trigger":               "stage2_auto_alias_recovery",
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
+
+			aliasPayload, err := json.Marshal(map[string]any{
+				"drift_incident_id":     incident.ID,
+				"quarantine_record_id":  rec.ID,
+				"test_spec_id":          spec.ID,
+				"trigger_result_id":     job.Args.TestRunResultID,
+				"alias_signature_id":    sigRow.ID,
+				"alias_structural_hash": observedHash,
+				"llm_verdict":           verdict.Verdict,
+				"confidence":            verdict.Confidence,
+				"vector_similarity":     closestSim,
+				"judge_model":           verdict.Model,
+				"resolved_policy":       resolvedPolicy,
+			})
+			if err != nil {
+				return err
+			}
+			_, err = q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+				OrgID:       job.Args.OrgID,
+				EventType:   "quarantine.drift.aliased",
+				AggregateID: rec.ID,
+				ActorID:     tc.ActorID,
+				ActorType:   tc.ActorType,
+				Payload:     aliasPayload,
+			})
+			return err
+		}
+
+		// NEW_FAILURE_SIGNATURE or UNCERTAIN (or low-confidence/low-similarity SAME):
+		// Transition QUARANTINED / CANDIDATE_RECOVERY / PROPOSED_UNQUARANTINE -> DRIFT_DETECTED
+		// through the centralized state machine so unverified unquarantine proposals are also paused.
+		curState := State(rec.Status)
+		if curState == StateQuarantined || curState == StateCandidateRecovery || curState == StateProposedUnquarantine {
+			if curState == StateCandidateRecovery {
+				if err := q.CancelStaleActiveBurnInJobs(tenantCtx, sqlcdb.CancelStaleActiveBurnInJobsParams{
+					OrgID:              job.Args.OrgID,
+					QuarantineRecordID: rec.ID,
+					RecoveryCycle:      rec.RecoveryCycle,
+				}); err != nil {
+					return err
+				}
+			}
+			if _, _, err := transitionRecordSystemTx(tenantCtx, q, tc, rec, spec, StateDriftDetected, resolvedPolicy, map[string]any{
+				"drift_incident_id": incident.ID,
+				"trigger_result_id": job.Args.TestRunResultID,
+				"observed_hash":     observedHash,
+				"llm_verdict":       verdict.Verdict,
+				"confidence":        verdict.Confidence,
+				"vector_similarity": closestSim,
+				"judge_model":       verdict.Model,
+				"trigger":           "stage2_drift_classify",
+			}); err != nil {
+				return err
+			}
+			return q.ResetQuarantineConsecutivePasses(tenantCtx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+				OrgID: job.Args.OrgID,
+				ID:    rec.ID,
+			})
+		}
+
+		// Record is already DRIFT_DETECTED, DIAGNOSING, or another active state:
+		// record immutable audit event for the additional drift incident without invalid transition.
+		obsPayload, err := json.Marshal(map[string]any{
+			"drift_incident_id":    incident.ID,
+			"quarantine_record_id": rec.ID,
+			"test_spec_id":         spec.ID,
+			"trigger_result_id":    job.Args.TestRunResultID,
+			"observed_hash":        observedHash,
+			"llm_verdict":          verdict.Verdict,
+			"confidence":           verdict.Confidence,
+			"vector_similarity":    closestSim,
+			"judge_model":          verdict.Model,
+			"current_state":        curState,
+			"resolved_policy":      resolvedPolicy,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+			OrgID:       job.Args.OrgID,
+			EventType:   "quarantine.drift.observed",
+			AggregateID: rec.ID,
+			ActorID:     tc.ActorID,
+			ActorType:   tc.ActorType,
+			Payload:     obsPayload,
+		})
+		return err
+	})
+	if err != nil {
+		// Propagate DB persistence failures BEFORE any JobCancel so River retries on transient DB errors (Invariant #24).
+		return err
+	}
+	if cancelAfterPersist != nil {
+		return river.JobCancel(cancelAfterPersist)
+	}
+	return nil
+}
+
+func clampSimilarity(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	if v > 1.0 {
+		return 1.0
+	}
+	if v < -1.0 {
+		return -1.0
+	}
+	return v
+}
+
+// compile-time check that policy package remains referenced for ResolvedPolicySnapshot provenance.
+var _ policy.ResolvedPolicySnapshot

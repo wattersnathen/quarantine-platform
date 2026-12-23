@@ -38,6 +38,36 @@ type DomainEvent struct {
 	OccurredAt  time.Time `json:"occurred_at"`
 }
 
+type DriftIncident struct {
+	ID                        uuid.UUID     `json:"id"`
+	OrgID                     uuid.UUID     `json:"org_id"`
+	RepoID                    uuid.UUID     `json:"repo_id"`
+	QuarantineRecordID        uuid.UUID     `json:"quarantine_record_id"`
+	TestSpecID                uuid.UUID     `json:"test_spec_id"`
+	TriggerResultID           uuid.UUID     `json:"trigger_result_id"`
+	ObservedHash              string        `json:"observed_hash"`
+	ObservedErrorType         string        `json:"observed_error_type"`
+	ObservedNormalizedMessage string        `json:"observed_normalized_message"`
+	ObservedStackAnchor       []byte        `json:"observed_stack_anchor"`
+	ObservedFailedLocator     string        `json:"observed_failed_locator"`
+	ClosestSignatureID        *uuid.UUID    `json:"closest_signature_id"`
+	VectorSimilarity          pgtype.Float8 `json:"vector_similarity"`
+	EmbeddingModel            pgtype.Text   `json:"embedding_model"`
+	JudgeModel                string        `json:"judge_model"`
+	LlmVerdict                string        `json:"llm_verdict"`
+	Confidence                float64       `json:"confidence"`
+	Explanation               string        `json:"explanation"`
+	DiagnosisStatus           string        `json:"diagnosis_status"`
+	AssignedActor             string        `json:"assigned_actor"`
+	ResolutionAction          pgtype.Text   `json:"resolution_action"`
+	ResolutionNotes           string        `json:"resolution_notes"`
+	FixPrUrl                  string        `json:"fix_pr_url"`
+	ResolvedByActor           pgtype.Text   `json:"resolved_by_actor"`
+	ResolvedAt                *time.Time    `json:"resolved_at"`
+	CreatedAt                 time.Time     `json:"created_at"`
+	UpdatedAt                 time.Time     `json:"updated_at"`
+}
+
 type FailureSignature struct {
 	ID                 uuid.UUID       `json:"id"`
 	OrgID              uuid.UUID       `json:"org_id"`

@@ -1029,6 +1029,26 @@ func TestRiverRerun_HeartbeatSweepAndPassiveRecoveryGuards(t *testing.T) {
 		t.Fatalf("expected consecutive_passes=0 when same run had a drift failure, got %d", afterMixed.ConsecutivePasses)
 	}
 
+	// Slice 2B integration: the drift failure above legitimately enqueues Stage 2 drift.classify
+	// (UnconfiguredDriftJudge -> UNCERTAIN -> DRIFT_DETECTED). Wait for it deterministically and
+	// resolve it back to QUARANTINED before exercising passive consecutive-pass recovery.
+	waitForDriftJobsCompleted(t, recA.ID, 1)
+	_, bMixedDrift := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/drift", recA.ID), humanA, nil)
+	var mixedDriftList struct {
+		Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+	}
+	_ = json.Unmarshal(bMixedDrift, &mixedDriftList)
+	if len(mixedDriftList.Items) != 1 {
+		t.Fatalf("expected 1 Stage 2 drift incident from mixed drift failure, got %d", len(mixedDriftList.Items))
+	}
+	resp, body = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/drift/%s/resolve", recA.ID, mixedDriftList.Items[0].ID), humanA, map[string]any{
+		"action": "append_signature",
+		"notes":  "Acknowledge secondary error before testing passive recovery",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve mixed drift incident before passive recovery: %d %s", resp.StatusCode, string(body))
+	}
+
 	// Passive recovery detection: 2 consecutive clean passing CI runs (recovery_pass_threshold=2) automatically
 	// transition QUARANTINED -> CANDIDATE_RECOVERY and enqueue + dispatch a BURN_IN rerun job via River!
 	for i := 0; i < 2; i++ {

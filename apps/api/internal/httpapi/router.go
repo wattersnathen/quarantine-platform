@@ -75,6 +75,14 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Patch("/{id}", h.handleUpdateQuarantine)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/reruns", h.handleListRerunsByQuarantine)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/reruns", h.handleCreateRerun)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/drift", h.handleListDriftByQuarantine)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/claim", h.handleClaimDriftIncident)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/resolve", h.handleResolveDriftIncident)
+		})
+
+		r.Route("/drift-incidents", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListDriftIncidents)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetDriftIncident)
 		})
 
 		r.Route("/reruns", func(r chi.Router) {

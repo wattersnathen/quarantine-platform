@@ -6,6 +6,7 @@ import {
   Activity,
   Building2,
   FlaskConical,
+  GitCompareArrows,
   KeyRound,
   ShieldAlert,
 } from 'lucide-react';
@@ -126,6 +127,7 @@ export function AppShell({
 
   const navItems = [
     { href: '/', label: 'Quarantine Queue', icon: ShieldAlert },
+    { href: '/drift', label: 'Drift Workbench', icon: GitCompareArrows },
     { href: '/specs', label: 'Specs Explorer', icon: FlaskConical },
     { href: '/settings', label: 'Setup & API Keys', icon: KeyRound },
   ];
