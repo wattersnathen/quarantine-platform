@@ -75,6 +75,8 @@ func runCmd(args []string) int {
 	reportPath := fs.String("report-path", envOrDefault("QUARANTINE_REPORT_PATH", ""), "Path to test runner report file")
 	suite := fs.String("suite", envOrDefault("QUARANTINE_SUITE", runner.DefaultSuite), "Logical test suite name")
 	runType := fs.String("run-type", envOrDefault("QUARANTINE_RUN_TYPE", runner.DefaultRunType), "Run type: ci | quarantine_rerun | burn_in | diagnose")
+	rerunJobIDStr := fs.String("rerun-job-id", envOrDefault("QUARANTINE_RERUN_JOB_ID", ""), "Optional originating rerun_jobs UUID for HEARTBEAT/BURN_IN/DIAGNOSE runs")
+	rerunExecKey := fs.String("rerun-execution-key", envOrDefault("QUARANTINE_RERUN_EXECUTION_KEY", ""), "Unique shard/execution idempotency key (required when --rerun-job-id is set)")
 	branch := fs.String("branch", detectBranch(), "Git branch name (auto-detected in GitHub Actions)")
 	commitSHA := fs.String("commit-sha", envOrDefault("QUARANTINE_COMMIT_SHA", os.Getenv("GITHUB_SHA")), "Git commit SHA (auto-detected in GitHub Actions)")
 	prNumberStr := fs.String("pr-number", detectPRNumber(), "Pull request number (auto-detected in GitHub Actions)")
@@ -142,6 +144,16 @@ func runCmd(args []string) int {
 		prNum = &v
 	}
 
+	var rerunJobID *uuid.UUID
+	if trimmed := strings.TrimSpace(*rerunJobIDStr); trimmed != "" {
+		parsed, err := uuid.Parse(trimmed)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "qctl run: invalid --rerun-job-id %q: %v\n", trimmed, err)
+			return 2
+		}
+		rerunJobID = &parsed
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -153,6 +165,8 @@ func runCmd(args []string) int {
 		ReportPath:        *reportPath,
 		Suite:             *suite,
 		RunType:           *runType,
+		RerunJobID:        rerunJobID,
+		RerunExecutionKey: strings.TrimSpace(*rerunExecKey),
 		Branch:            *branch,
 		CommitSHA:         *commitSHA,
 		PRNumber:          prNum,

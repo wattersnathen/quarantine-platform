@@ -47,6 +47,8 @@ type Config struct {
 	ReportPath        string
 	Suite             string
 	RunType           string
+	RerunJobID        *uuid.UUID
+	RerunExecutionKey string
 	Branch            string
 	CommitSHA         string
 	PRNumber          *int32
@@ -92,15 +94,17 @@ type ManifestResponse struct {
 // IngestRunRequest mirrors POST /api/v1/ingest/runs.
 // Invariant #6: Clients NEVER send authoritative test_key, structural_hash, or ci_verdict.
 type IngestRunRequest struct {
-	RepoID          uuid.UUID                `json:"repo_id"`
-	RunType         string                   `json:"run_type"`
-	GithubRunID     string                   `json:"github_run_id,omitempty"`
-	Branch          string                   `json:"branch,omitempty"`
-	CommitSHA       string                   `json:"commit_sha,omitempty"`
-	PRNumber        *int32                   `json:"pr_number,omitempty"`
-	ManifestVersion string                   `json:"manifest_version,omitempty"`
-	Observations    []report.TestObservation `json:"observations"`
-	RunErrors       []report.RunError        `json:"run_errors,omitempty"`
+	RepoID            uuid.UUID                `json:"repo_id"`
+	RunType           string                   `json:"run_type"`
+	GithubRunID       string                   `json:"github_run_id,omitempty"`
+	Branch            string                   `json:"branch,omitempty"`
+	CommitSHA         string                   `json:"commit_sha,omitempty"`
+	PRNumber          *int32                   `json:"pr_number,omitempty"`
+	ManifestVersion   string                   `json:"manifest_version,omitempty"`
+	RerunJobID        *uuid.UUID               `json:"rerun_job_id,omitempty"`
+	RerunExecutionKey string                   `json:"rerun_execution_key,omitempty"`
+	Observations      []report.TestObservation `json:"observations"`
+	RunErrors         []report.RunError        `json:"run_errors,omitempty"`
 }
 
 // IngestResultItem mirrors one evaluated result returned by POST /api/v1/ingest/runs.

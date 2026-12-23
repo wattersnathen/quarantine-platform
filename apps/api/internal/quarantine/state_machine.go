@@ -30,18 +30,23 @@ const (
 )
 
 var (
-	ErrValidation             = errors.New("validation error")
-	ErrInvalidState           = errors.New("invalid quarantine state")
-	ErrInvalidTransition      = errors.New("invalid quarantine state transition")
-	ErrAgentApprovalForbidden = errors.New("agent principals cannot approve quarantines or directly unquarantine specs")
-	ErrHumanApprovalRequired  = errors.New("human user principal (actor_type=user) is required for approval actions")
-	ErrMissingApprovalScope   = errors.New("principal lacks quarantine:approve scope")
-	ErrInvalidEnforcementMode = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
-	ErrBudgetExceeded         = errors.New("repository active quarantine budget exceeded")
-	ErrRepoScopeMismatch      = errors.New("API key is scoped to a different repository")
-	ErrActiveQuarantineExists = errors.New("spec already has an active quarantine record")
-	ErrRecordAlreadyResolved  = errors.New("quarantine record is already resolved")
-	ErrNotFound               = errors.New("resource not found")
+	ErrValidation              = errors.New("validation error")
+	ErrInvalidState            = errors.New("invalid quarantine state")
+	ErrInvalidTransition       = errors.New("invalid quarantine state transition")
+	ErrAgentApprovalForbidden  = errors.New("agent principals cannot approve quarantines or directly unquarantine specs")
+	ErrHumanApprovalRequired   = errors.New("human user principal (actor_type=user) is required for approval actions")
+	ErrMissingApprovalScope    = errors.New("principal lacks quarantine:approve scope")
+	ErrInvalidEnforcementMode  = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
+	ErrBudgetExceeded          = errors.New("repository active quarantine budget exceeded")
+	ErrRepoScopeMismatch       = errors.New("API key is scoped to a different repository")
+	ErrActiveQuarantineExists  = errors.New("spec already has an active quarantine record")
+	ErrRecordAlreadyResolved   = errors.New("quarantine record is already resolved")
+	ErrBurnInNotVerified       = errors.New("verified burn-in rerun meeting resolved_policy.burn_in_runs is required before proposing unquarantine")
+	ErrActiveRerunExists       = errors.New("an active rerun job of this mode is already in progress for this quarantine record")
+	ErrDuplicateRerunExecution = errors.New("rerun_execution_key has already been ingested for this rerun job")
+	ErrJobQueueUnavailable     = errors.New("background job queue is not configured")
+	ErrInvalidRerunMode        = errors.New("invalid rerun mode (must be HEARTBEAT, BURN_IN, or DIAGNOSE)")
+	ErrNotFound                = errors.New("resource not found")
 )
 
 // allowedTransitions is the single source of truth for the quarantine lifecycle state machine
@@ -138,14 +143,24 @@ func ValidateApprovalAuthority(tc tenant.Context, action string) error {
 	return nil
 }
 
-// ValidateTransition enforces both state-machine graph validity (Invariant #8)
-// and human-in-the-loop governance boundaries (Invariant #15).
-func ValidateTransition(from, to State, tc tenant.Context) error {
+// ValidateSystemTransition validates state-machine graph validity (Invariant #8)
+// for platform-driven automated transitions (e.g., verified Burn-In completion,
+// consecutive-pass recovery detection, or drift detection during re-runs).
+func ValidateSystemTransition(from, to State) error {
 	if !ValidState(from) || !ValidState(to) {
 		return fmt.Errorf("%w: %q -> %q", ErrInvalidState, from, to)
 	}
 	if !CanTransition(from, to) {
 		return fmt.Errorf("%w: %s -> %s is not permitted", ErrInvalidTransition, from, to)
+	}
+	return nil
+}
+
+// ValidateTransition enforces both state-machine graph validity (Invariant #8)
+// and human-in-the-loop governance boundaries (Invariant #15).
+func ValidateTransition(from, to State, tc tenant.Context) error {
+	if err := ValidateSystemTransition(from, to); err != nil {
+		return err
 	}
 
 	// Transitions that activate quarantine, approve unquarantine, reject proposals,
@@ -167,8 +182,9 @@ func requiresHumanApproval(from, to State) bool {
 		// Rejecting a quarantine proposal requires approval authority.
 		return true
 	case from == StateCandidateRecovery && to == StateProposedUnquarantine:
-		// Until Slice 2A binds this transition to verified rerun_jobs counts,
-		// require human approval so propose-only agents cannot fabricate burn-in completion.
+		// Slice 2A binds this transition to a verified BURN_IN rerun_jobs row
+		// (passed_iterations >= resolved_policy.burn_in_runs, failed_iterations == 0).
+		// Caller-driven manual transitions also still require human approval authority.
 		return true
 	case from == StateProposedUnquarantine && to == StateHealthy:
 		// Approving unquarantine requires human approval (auto-unquarantine is system-driven, not agent).

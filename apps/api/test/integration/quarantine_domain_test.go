@@ -312,18 +312,56 @@ func TestQuarantineDomain_LifecycleStateMachineAgentGovernanceAndCrossTenantIsol
 		t.Fatalf("INVARIANT #10 VIOLATION: expected FK restrict (23503) blocking repo deletion with quarantine history, got %v", delErr)
 	}
 
-	// 7. Valid Burn-In recovery path: QUARANTINED -> CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE -> HEALTHY.
-	for _, nextState := range []quarantine.State{
-		quarantine.StateCandidateRecovery,
-		quarantine.StateProposedUnquarantine,
-		quarantine.StateHealthy,
-	} {
-		resp, body = doJSONRequest(t, http.MethodPatch, fmt.Sprintf("/api/v1/quarantines/%s", created.ID), humanTokenA, map[string]any{
-			"target_state": string(nextState),
+	// 7. Valid Burn-In recovery path: QUARANTINED -> CANDIDATE_RECOVERY -> verified BURN_IN rerun -> PROPOSED_UNQUARANTINE -> HEALTHY.
+	resp, body = doJSONRequest(t, http.MethodPatch, fmt.Sprintf("/api/v1/quarantines/%s", created.ID), humanTokenA, map[string]any{
+		"target_state": string(quarantine.StateCandidateRecovery),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 transitioning to CANDIDATE_RECOVERY, got %d: %s", resp.StatusCode, string(body))
+	}
+	// Slice 2A Burn-In gate: transitioning to PROPOSED_UNQUARANTINE without verified burn-in MUST fail (409).
+	resp, body = doJSONRequest(t, http.MethodPatch, fmt.Sprintf("/api/v1/quarantines/%s", created.ID), humanTokenA, map[string]any{
+		"target_state": string(quarantine.StateProposedUnquarantine),
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict without verified burn-in rerun, got %d: %s", resp.StatusCode, string(body))
+	}
+	// Trigger BURN_IN (default burn_in_runs=10) and ingest 10 passing observations -> advances to PROPOSED_UNQUARANTINE.
+	resp, body = doJSONRequest(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/reruns", created.ID), humanTokenA, map[string]any{
+		"mode": "BURN_IN",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating BURN_IN rerun, got %d: %s", resp.StatusCode, string(body))
+	}
+	var burnInJob quarantine.RerunJobDTO
+	_ = json.Unmarshal(body, &burnInJob)
+	passObs := make([]map[string]any, 0, burnInJob.TargetIterations)
+	for i := 0; i < int(burnInJob.TargetIterations); i++ {
+		passObs = append(passObs, map[string]any{
+			"suite":              "web-e2e",
+			"file_path":          "tests/checkout.spec.ts",
+			"describe_hierarchy": []string{"Checkout"},
+			"test_title":         "submits card payment",
+			"variant":            "chromium",
+			"raw_outcome":        "passed",
 		})
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("expected 200 transitioning to %s, got %d: %s", nextState, resp.StatusCode, string(body))
-		}
+	}
+	resp, body = doJSONRequest(t, http.MethodPost, "/api/v1/ingest/runs", humanTokenA, map[string]any{
+		"repo_id":             repoA,
+		"run_type":            "burn_in",
+		"rerun_job_id":        burnInJob.ID,
+		"rerun_execution_key": "domain-test-burnin-shard-1",
+		"observations":        passObs,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 ingesting verified burn-in passes, got %d: %s", resp.StatusCode, string(body))
+	}
+	// Human approves PROPOSED_UNQUARANTINE -> HEALTHY.
+	resp, body = doJSONRequest(t, http.MethodPatch, fmt.Sprintf("/api/v1/quarantines/%s", created.ID), humanTokenA, map[string]any{
+		"target_state": string(quarantine.StateHealthy),
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 transitioning PROPOSED_UNQUARANTINE -> HEALTHY, got %d: %s", resp.StatusCode, string(body))
 	}
 
 	// Confirm resolved_at is populated, full resolved_policy snapshot is embedded in events, and audit trail is complete.

@@ -1,0 +1,528 @@
+package quarantine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
+	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+)
+
+const (
+	// JobKindDispatchRerun dispatches a single deliberate re-run job to GitHub Actions.
+	JobKindDispatchRerun = "rerun.dispatch"
+	// JobKindHeartbeatSweep periodically sweeps active quarantined specs across orgs.
+	JobKindHeartbeatSweep = "rerun.heartbeat_sweep"
+)
+
+// DispatchRerunArgs carries the tenant-scoped identity for an outbound workflow_dispatch.
+// Every River job embeds OrgID so workers enter tenant.WithTenantTx before querying domain tables.
+type DispatchRerunArgs struct {
+	OrgID      uuid.UUID `json:"org_id" river:"unique"`
+	RerunJobID uuid.UUID `json:"rerun_job_id" river:"unique"`
+}
+
+func (DispatchRerunArgs) Kind() string { return JobKindDispatchRerun }
+
+func (DispatchRerunArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{
+		MaxAttempts: 5,
+		UniqueOpts: river.UniqueOpts{
+			ByArgs: true,
+		},
+	}
+}
+
+// HeartbeatSweepArgs triggers a tenant-isolated heartbeat sweep across organizations.
+type HeartbeatSweepArgs struct {
+	ForceAll bool `json:"force_all,omitempty"`
+}
+
+func (HeartbeatSweepArgs) Kind() string { return JobKindHeartbeatSweep }
+
+func (HeartbeatSweepArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{
+		MaxAttempts: 3,
+	}
+}
+
+// DispatchRerunWorker loads rerun_jobs inside a short WithTenantTx, verifies the target
+// repository is authorized by the organization's bound GitHub installation (CWE-862),
+// calls GitHub workflow_dispatch strictly outside any DB transaction (Invariant #12),
+// and persists the outcome conditionally (WHERE status = 'PENDING') so late dispatch
+// bookkeeping never overwrites progress committed by ingestion.
+type DispatchRerunWorker struct {
+	river.WorkerDefaults[DispatchRerunArgs]
+	pool       *pgxpool.Pool
+	dispatcher github.WorkflowDispatcher
+	logger     *slog.Logger
+}
+
+func (w *DispatchRerunWorker) Work(ctx context.Context, job *river.Job[DispatchRerunArgs]) error {
+	if job.Args.OrgID == uuid.Nil || job.Args.RerunJobID == uuid.Nil {
+		return river.JobCancel(errors.New("rerun.dispatch requires non-nil org_id and rerun_job_id"))
+	}
+
+	tc := tenant.Context{
+		OrgID:     job.Args.OrgID,
+		ActorID:   "river:" + JobKindDispatchRerun,
+		ActorType: "system",
+	}
+	tenantCtx := tenant.WithContext(ctx, tc)
+
+	// Step 1: Short tenant-scoped read transaction (FORCE ROW LEVEL SECURITY).
+	var dispatchCtx sqlcdb.GetRerunJobDispatchContextRow
+	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		row, err := q.GetRerunJobDispatchContext(tenantCtx, sqlcdb.GetRerunJobDispatchContextParams{
+			OrgID: job.Args.OrgID,
+			ID:    job.Args.RerunJobID,
+		})
+		if err != nil {
+			return err
+		}
+		dispatchCtx = row
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Fail closed: row does not exist in job.Args.OrgID under RLS. Never retry or leak.
+			return river.JobCancel(fmt.Errorf("rerun job %s not found in org %s", job.Args.RerunJobID, job.Args.OrgID))
+		}
+		return err
+	}
+
+	// Idempotency guard: if already dispatched or progressed by ingestion, succeed cleanly.
+	if RerunStatus(dispatchCtx.Status) != RerunStatusPending {
+		return nil
+	}
+
+	// Defense-in-depth authorization check (CWE-862):
+	// - When GitHub App per-installation mode is active (or multi-org dispatcher), EVERY repository
+	//   must be bound to a verified org_github_installations row owned by this org.
+	// - Even in single-org-pinned static token mode (Invariant #23), if the repo records a
+	//   github_installation_id, verify it still authorizes github_full_name.
+	requiresBinding := github.DispatcherRequiresInstallationBinding(w.dispatcher) || dispatchCtx.GithubInstallationID.Valid
+	if requiresBinding {
+		if !dispatchCtx.GithubInstallationID.Valid ||
+			!dispatchCtx.InstallationAccountLogin.Valid ||
+			!github.InstallationAuthorizesRepo(
+				dispatchCtx.InstallationAccountLogin.String,
+				dispatchCtx.InstallationAllowedRepos,
+				dispatchCtx.GithubFullName,
+			) {
+			authErr := &github.DispatchError{
+				StatusCode: 403,
+				Retryable:  false,
+				Message:    fmt.Sprintf("repository %q is not bound to an authorized GitHub installation for this organization", dispatchCtx.GithubFullName),
+			}
+			// Persist terminal failure BEFORE cancelling so DB errors remain retryable.
+			if dbErr := w.recordDispatchError(tenantCtx, tc, dispatchCtx, authErr, false, job.Attempt, true); dbErr != nil {
+				return dbErr
+			}
+			return river.JobCancel(authErr)
+		}
+	}
+
+	// Step 2: Outbound GitHub Actions workflow_dispatch strictly outside any DB transaction (Invariant #12).
+	traceMode := "off"
+	if RerunMode(dispatchCtx.Mode) == RerunModeDiagnose {
+		traceMode = "on"
+	}
+	ref := strings.TrimSpace(dispatchCtx.Ref)
+	if ref == "" {
+		ref = strings.TrimSpace(dispatchCtx.DefaultBranch)
+		if ref == "" {
+			ref = "main"
+		}
+	}
+	workflowFile := strings.TrimSpace(dispatchCtx.RerunWorkflowFile)
+	if workflowFile == "" {
+		workflowFile = "quarantine-rerun.yml"
+	}
+
+	dispatchReq := github.WorkflowDispatchRequest{
+		OrgID:          job.Args.OrgID,
+		InstallationID: dispatchCtx.GithubInstallationID.Int64,
+		RepoFullName:   dispatchCtx.GithubFullName,
+		WorkflowFile:   workflowFile,
+		Ref:            ref,
+		Inputs: map[string]string{
+			"mode":           dispatchCtx.Mode,
+			"rerun_job_id":   dispatchCtx.ID.String(),
+			"repo_id":        dispatchCtx.RepoID.String(),
+			"suite":          dispatchCtx.Suite,
+			"spec_file":      dispatchCtx.FilePath,
+			"test_title":     dispatchCtx.TestTitle,
+			"canonical_name": dispatchCtx.CanonicalName,
+			"variant":        dispatchCtx.VariantKey,
+			"repeat_count":   strconv.Itoa(int(dispatchCtx.TargetIterations)),
+			"trace":          traceMode,
+		},
+	}
+
+	dispatchErr := w.dispatcher.DispatchWorkflow(ctx, dispatchReq)
+
+	// Step 3: Short tenant-scoped write transaction preserving any ingestion progress
+	// (WHERE status = 'PENDING') and propagating DB persistence failures before JobCancel.
+	if dispatchErr != nil {
+		retryable := github.IsRetryable(dispatchErr)
+		isFinal := !retryable || job.Attempt >= job.MaxAttempts
+
+		if dbErr := w.recordDispatchError(tenantCtx, tc, dispatchCtx, dispatchErr, retryable, job.Attempt, isFinal); dbErr != nil {
+			return dbErr
+		}
+		if !retryable {
+			return river.JobCancel(dispatchErr)
+		}
+		return dispatchErr
+	}
+
+	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if _, err := q.MarkRerunJobDispatched(tenantCtx, sqlcdb.MarkRerunJobDispatchedParams{
+			OrgID:   job.Args.OrgID,
+			ID:      job.Args.RerunJobID,
+			Column3: "",
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Row already progressed via ingestion (RUNNING/PASSED/FAILED); preserve committed state.
+				return nil
+			}
+			return err
+		}
+		payload, err := json.Marshal(map[string]any{
+			"rerun_job_id":   job.Args.RerunJobID,
+			"mode":           dispatchCtx.Mode,
+			"repo_full_name": dispatchCtx.GithubFullName,
+			"workflow_file":  workflowFile,
+			"ref":            ref,
+			"repeat_count":   dispatchCtx.TargetIterations,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+			OrgID:       job.Args.OrgID,
+			EventType:   "rerun.dispatched",
+			AggregateID: dispatchCtx.QuarantineRecordID,
+			ActorID:     tc.ActorID,
+			ActorType:   tc.ActorType,
+			Payload:     payload,
+		})
+		return err
+	})
+}
+
+func (w *DispatchRerunWorker) recordDispatchError(
+	tenantCtx context.Context,
+	tc tenant.Context,
+	dispatchCtx sqlcdb.GetRerunJobDispatchContextRow,
+	dispatchErr error,
+	retryable bool,
+	attempt int,
+	isFinal bool,
+) error {
+	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if _, err := q.MarkRerunJobDispatchError(tenantCtx, sqlcdb.MarkRerunJobDispatchErrorParams{
+			OrgID:        dispatchCtx.OrgID,
+			ID:           dispatchCtx.ID,
+			ErrorMessage: truncateError(dispatchErr.Error(), 1000),
+			Column4:      isFinal,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// Ingestion already moved this job out of PENDING; do not overwrite committed results.
+				return nil
+			}
+			return err
+		}
+		if isFinal {
+			payload, err := json.Marshal(map[string]any{
+				"rerun_job_id": dispatchCtx.ID,
+				"mode":         dispatchCtx.Mode,
+				"error":        truncateError(dispatchErr.Error(), 1000),
+				"retryable":    retryable,
+				"attempts":     attempt,
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+				OrgID:       dispatchCtx.OrgID,
+				EventType:   "rerun.dispatch.failed",
+				AggregateID: dispatchCtx.QuarantineRecordID,
+				ActorID:     tc.ActorID,
+				ActorType:   tc.ActorType,
+				Payload:     payload,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// HeartbeatSweepWorker iterates org UUIDs from the narrow river_list_org_ids() boundary
+// and enters tenant.WithTenantTx per org (strict FORCE ROW LEVEL SECURITY) to repair
+// any orphaned PENDING jobs whose River dispatch exhausted retries and schedule HEARTBEAT
+// re-run jobs for skip-mode and stale soft_fail quarantined specs.
+type HeartbeatSweepWorker struct {
+	river.WorkerDefaults[HeartbeatSweepArgs]
+	pool   *pgxpool.Pool
+	svc    *Service
+	schema string
+	logger *slog.Logger
+}
+
+func (w *HeartbeatSweepWorker) Work(ctx context.Context, job *river.Job[HeartbeatSweepArgs]) error {
+	orgIDs, err := sqlcdb.New(w.pool).ListRiverOrgIDs(ctx)
+	if err != nil {
+		return fmt.Errorf("list org ids for heartbeat sweep: %w", err)
+	}
+
+	now := time.Now().UTC()
+	var sweepErr error
+
+	for _, orgID := range orgIDs {
+		tc := tenant.Context{
+			OrgID:     orgID,
+			ActorID:   "river:" + JobKindHeartbeatSweep,
+			ActorType: "system",
+		}
+		tenantCtx := tenant.WithContext(ctx, tc)
+
+		orgErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+			// Terminal-state repair: mark any PENDING rerun_jobs whose River dispatch job is
+			// already discarded/cancelled as FAILED so a DB blip during retry exhaustion can
+			// never leave an active rerun wedged indefinitely.
+			if err := repairOrphanedPendingRerunsTx(tenantCtx, tx, w.schema, orgID); err != nil {
+				return err
+			}
+
+			candidates, err := q.ListHeartbeatCandidatesForOrg(tenantCtx, orgID)
+			if err != nil {
+				return err
+			}
+			if len(candidates) == 0 {
+				return nil
+			}
+
+			policyCache := make(map[uuid.UUID]policy.ResolvedPolicySnapshot)
+			for _, cand := range candidates {
+				snap, ok := policyCache[cand.RepoID]
+				if !ok {
+					snap, err = resolveRepoPolicyTx(tenantCtx, q, orgID, cand.RepoID)
+					if err != nil {
+						return err
+					}
+					policyCache[cand.RepoID] = snap
+				}
+
+				if !isHeartbeatDue(cand, snap.Effective, now, job.Args.ForceAll) {
+					continue
+				}
+
+				ref := strings.TrimSpace(cand.DefaultBranch)
+				if ref == "" {
+					ref = "main"
+				}
+				_, err := w.svc.createRerunInTx(tenantCtx, q, tx, tc, createRerunTxParams{
+					RepoID:             cand.RepoID,
+					QuarantineRecordID: cand.QuarantineRecordID,
+					TestSpecID:         cand.TestSpecID,
+					Mode:               RerunModeHeartbeat,
+					TriggerReason:      "heartbeat_schedule",
+					Ref:                ref,
+					RecoveryCycle:      cand.RecoveryCycle,
+					TargetIterations:   1,
+					ResolvedPolicy:     snap,
+				})
+				if err != nil && !errors.Is(err, ErrActiveRerunExists) {
+					return err
+				}
+			}
+			return nil
+		})
+		if orgErr != nil {
+			if w.logger != nil {
+				w.logger.Error("heartbeat sweep failed for org", "org_id", orgID, "error", orgErr)
+			}
+			sweepErr = errors.Join(sweepErr, orgErr)
+		}
+	}
+
+	return sweepErr
+}
+
+func repairOrphanedPendingRerunsTx(ctx context.Context, tx pgx.Tx, riverSchema string, orgID uuid.UUID) error {
+	schema := strings.TrimSpace(riverSchema)
+	if schema == "" {
+		schema = db.RiverSchema
+	}
+	// Runs inside tenant.WithTenantTx (FORCE ROW LEVEL SECURITY on rerun_jobs).
+	query := fmt.Sprintf(`
+		UPDATE rerun_jobs rj
+		SET status = 'FAILED',
+		    error_message = COALESCE(NULLIF(rj.error_message, ''), 'dispatch job exhausted retries or was cancelled'),
+		    completed_at = COALESCE(rj.completed_at, now()),
+		    updated_at = now()
+		WHERE rj.org_id = $1
+		  AND rj.status = 'PENDING'
+		  AND EXISTS (
+		      SELECT 1
+		      FROM %s.river_job j
+		      WHERE j.kind = $2
+		        AND j.args->>'rerun_job_id' = rj.id::text
+		        AND j.state IN ('discarded', 'cancelled')
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM %s.river_job j2
+		      WHERE j2.kind = $2
+		        AND j2.args->>'rerun_job_id' = rj.id::text
+		        AND j2.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
+		  )
+	`, pgx.Identifier{schema}.Sanitize(), pgx.Identifier{schema}.Sanitize())
+
+	_, err := tx.Exec(ctx, query, orgID, JobKindDispatchRerun)
+	return err
+}
+
+func isHeartbeatDue(cand sqlcdb.ListHeartbeatCandidatesForOrgRow, eff policy.EffectivePolicy, now time.Time, forceAll bool) bool {
+	if forceAll {
+		return cand.EnforcementMode == policy.ModeSkip
+	}
+	interval := time.Duration(eff.HeartbeatIntervalHours) * time.Hour
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+
+	// Skip-mode specs receive zero PR signal; probe them every HeartbeatIntervalHours.
+	// Soft-fail specs receive passive PR signal; probe them only if unconfirmed for 2x interval.
+	threshold := interval
+	if cand.EnforcementMode == policy.ModeSoftFail {
+		threshold = 2 * interval
+	}
+
+	lastSignal := cand.CreatedAt
+	if cand.QuarantinedAt != nil {
+		lastSignal = *cand.QuarantinedAt
+	}
+	if cand.LastConfirmedAt != nil {
+		lastSignal = *cand.LastConfirmedAt
+	} else if cand.EnforcementMode == policy.ModeSkip {
+		return now.Sub(lastSignal) >= threshold
+	}
+	return now.Sub(lastSignal) >= threshold
+}
+
+// RiverConfig configures the Postgres-native River client and worker pool.
+type RiverConfig struct {
+	Schema            string
+	StartWorkers      bool
+	MaxWorkers        int
+	HeartbeatInterval time.Duration
+	Logger            *slog.Logger
+	TestOnly          bool
+	FastRetryForTest  bool
+}
+
+type fastTestRetryPolicy struct{}
+
+func (fastTestRetryPolicy) NextRetry(_ *rivertype.JobRow) time.Time {
+	return time.Now().Add(75 * time.Millisecond)
+}
+
+// NewRiverClient builds a River client using the existing pgx/v5 app_user pool.
+// When StartWorkers is false, the client operates in insert-only mode (useful for
+// transactional outbox tests or API-only nodes).
+func NewRiverClient(
+	pool *pgxpool.Pool,
+	svc *Service,
+	dispatcher github.WorkflowDispatcher,
+	cfg RiverConfig,
+) (*river.Client[pgx.Tx], error) {
+	schema := strings.TrimSpace(cfg.Schema)
+	if schema == "" {
+		schema = db.RiverSchema
+	}
+	if dispatcher == nil {
+		dispatcher = github.UnconfiguredWorkflowDispatcher{Logger: cfg.Logger}
+	}
+
+	workers := river.NewWorkers()
+	river.AddWorker(workers, &DispatchRerunWorker{
+		pool:       pool,
+		dispatcher: dispatcher,
+		logger:     cfg.Logger,
+	})
+	river.AddWorker(workers, &HeartbeatSweepWorker{
+		pool:   pool,
+		svc:    svc,
+		schema: schema,
+		logger: cfg.Logger,
+	})
+
+	rc := &river.Config{
+		Schema:   schema,
+		Workers:  workers,
+		Logger:   cfg.Logger,
+		TestOnly: cfg.TestOnly,
+	}
+
+	if cfg.FastRetryForTest {
+		rc.RetryPolicy = fastTestRetryPolicy{}
+	}
+
+	if cfg.StartWorkers {
+		maxWorkers := cfg.MaxWorkers
+		if maxWorkers <= 0 {
+			maxWorkers = 10
+		}
+		rc.Queues = map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: maxWorkers},
+		}
+
+		hbInterval := cfg.HeartbeatInterval
+		if hbInterval <= 0 {
+			hbInterval = 1 * time.Hour
+		}
+		rc.PeriodicJobs = []*river.PeriodicJob{
+			river.NewPeriodicJob(
+				river.PeriodicInterval(hbInterval),
+				func() (river.JobArgs, *river.InsertOpts) {
+					return HeartbeatSweepArgs{}, nil
+				},
+				&river.PeriodicJobOpts{RunOnStart: false},
+			),
+		}
+	}
+
+	return river.NewClient(riverpgxv5.New(pool), rc)
+}
+
+func truncateError(msg string, maxLen int) string {
+	if len(msg) <= maxLen {
+		return msg
+	}
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut]
+}

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.3.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 1D — Clerk JWT Auth, Spec Detail & Web UI).
+  version: 0.4.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2A — River Queue & Re-Run Orchestrator).
 servers:
   - url: http://localhost:8080
 security:
@@ -264,6 +264,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: Duplicate rerun execution key (`code: duplicate_rerun_execution`) when repeating the same `(rerun_job_id, rerun_execution_key)`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/quarantines:
     get:
@@ -379,6 +385,136 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/quarantines/{id}/reruns:
+    get:
+      summary: List deliberate re-run jobs (HEARTBEAT, BURN_IN, DIAGNOSE) for a quarantine record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: List of re-run jobs for the quarantine record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RerunJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      summary: Trigger a deliberate HEARTBEAT, BURN_IN, or DIAGNOSE re-run job via transactional River dispatch
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRerunRequest"
+      responses:
+        "201":
+          description: Re-run job created and River dispatch job enqueued atomically
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerunJob"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/reruns/{id}:
+    get:
+      summary: Fetch a single re-run job by ID in the authenticated organization
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Re-run job detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RerunJob"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/integrations/github/installations:
+    get:
+      summary: List GitHub App installations bound to the authenticated organization
+      responses:
+        "200":
+          description: List of bound GitHub App installations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GitHubInstallation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Bind or update a GitHub App installation for the authenticated organization (requires human approval authority)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertGitHubInstallationRequest"
+      responses:
+        "201":
+          description: GitHub App installation bound to organization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubInstallation"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           $ref: "#/components/responses/Conflict"
 
@@ -863,6 +999,13 @@ components:
           type: integer
         manifest_version:
           type: string
+        rerun_job_id:
+          type: [string, "null"]
+          format: uuid
+          description: Optional originating rerun_jobs UUID when ingesting HEARTBEAT, BURN_IN, or DIAGNOSE execution results
+        rerun_execution_key:
+          type: string
+          description: Required unique shard/execution idempotency key when rerun_job_id is provided (prevents duplicate iteration credit)
         suite:
           type: string
           description: Suite name when supplying raw_report
@@ -932,6 +1075,9 @@ components:
           enum: [pass, fail]
         manifest_version:
           type: [string, "null"]
+        rerun_job_id:
+          type: [string, "null"]
+          format: uuid
         policy_overrides_active:
           type: object
           required: [non_default_keys]
@@ -1077,6 +1223,11 @@ components:
         resolved_at:
           type: [string, "null"]
           format: date-time
+        last_confirmed_at:
+          type: [string, "null"]
+          format: date-time
+        consecutive_passes:
+          type: integer
         signatures:
           type: array
           items:
@@ -1259,3 +1410,117 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SpecRunResult"
+
+    RerunMode:
+      type: string
+      enum: [HEARTBEAT, BURN_IN, DIAGNOSE]
+
+    RerunStatus:
+      type: string
+      enum: [PENDING, DISPATCHED, RUNNING, PASSED, FAILED, CANCELLED]
+
+    CreateRerunRequest:
+      type: object
+      required: [mode]
+      properties:
+        mode:
+          $ref: "#/components/schemas/RerunMode"
+        ref:
+          type: string
+          description: Optional git branch or commit SHA to dispatch against (defaults to repository default_branch)
+        target_iterations:
+          type: integer
+          minimum: 1
+          maximum: 50
+          description: Optional iteration count (defaults to resolved_policy.burn_in_runs for BURN_IN, 1 for HEARTBEAT/DIAGNOSE)
+        trigger_reason:
+          type: string
+
+    RerunJob:
+      type: object
+      required: [id, org_id, repo_id, quarantine_record_id, test_spec_id, mode, trigger_reason, ref, target_iterations, passed_iterations, failed_iterations, status, error_message, created_by_actor, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        quarantine_record_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        mode:
+          $ref: "#/components/schemas/RerunMode"
+        trigger_reason:
+          type: string
+        ref:
+          type: string
+        target_iterations:
+          type: integer
+        passed_iterations:
+          type: integer
+        failed_iterations:
+          type: integer
+        github_workflow_run_id:
+          type: [string, "null"]
+        status:
+          $ref: "#/components/schemas/RerunStatus"
+        error_message:
+          type: string
+        created_by_actor:
+          type: string
+        dispatched_at:
+          type: [string, "null"]
+          format: date-time
+        completed_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    GitHubInstallation:
+      type: object
+      required: [id, org_id, github_installation_id, github_account_login, allowed_repositories, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        github_installation_id:
+          type: integer
+          format: int64
+        github_account_login:
+          type: string
+        allowed_repositories:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+
+    UpsertGitHubInstallationRequest:
+      type: object
+      required: [github_installation_id, github_account_login]
+      properties:
+        github_installation_id:
+          type: integer
+          format: int64
+        github_account_login:
+          type: string
+        allowed_repositories:
+          type: array
+          items:
+            type: string

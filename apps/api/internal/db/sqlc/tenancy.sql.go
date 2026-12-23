@@ -71,7 +71,7 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (Cre
 const createRepository = `-- name: CreateRepository :one
 INSERT INTO repositories (org_id, github_full_name, github_installation_id, policy_config)
 VALUES ($1, $2, $3, $4)
-RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
 `
 
 type CreateRepositoryParams struct {
@@ -96,6 +96,8 @@ func (q *Queries) CreateRepository(ctx context.Context, arg CreateRepositoryPara
 		&i.GithubInstallationID,
 		&i.PolicyConfig,
 		&i.CreatedAt,
+		&i.DefaultBranch,
+		&i.RerunWorkflowFile,
 	)
 	return i, err
 }
@@ -163,7 +165,7 @@ func (q *Queries) GetOrganizationByID(ctx context.Context, id uuid.UUID) (Organi
 }
 
 const getRepositoryByID = `-- name: GetRepositoryByID :one
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
 FROM repositories
 WHERE org_id = $1 AND id = $2
 `
@@ -183,6 +185,8 @@ func (q *Queries) GetRepositoryByID(ctx context.Context, arg GetRepositoryByIDPa
 		&i.GithubInstallationID,
 		&i.PolicyConfig,
 		&i.CreatedAt,
+		&i.DefaultBranch,
+		&i.RerunWorkflowFile,
 	)
 	return i, err
 }
@@ -272,7 +276,7 @@ func (q *Queries) ListOrgMemberships(ctx context.Context, orgID uuid.UUID) ([]Or
 }
 
 const listRepositories = `-- name: ListRepositories :many
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
 FROM repositories
 WHERE org_id = $1
 ORDER BY created_at DESC
@@ -294,6 +298,8 @@ func (q *Queries) ListRepositories(ctx context.Context, orgID uuid.UUID) ([]Repo
 			&i.GithubInstallationID,
 			&i.PolicyConfig,
 			&i.CreatedAt,
+			&i.DefaultBranch,
+			&i.RerunWorkflowFile,
 		); err != nil {
 			return nil, err
 		}

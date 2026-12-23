@@ -11,10 +11,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -60,12 +63,83 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Enforce HTTPS on GITHUB_API_URL before configuring any dispatcher (CWE-319).
+	ghAPIURL := strings.TrimSpace(os.Getenv("GITHUB_API_URL"))
+	if err := github.ValidateAPIBaseURL(ghAPIURL, false); err != nil {
+		logger.Error("invalid GITHUB_API_URL configuration", "error", err)
+		os.Exit(1)
+	}
+
+	// Initialize Postgres-native River transactional job queue & periodic scheduler on the app_user pool.
+	// Multi-tenant authorization (CWE-862): prefer per-installation GitHub App tokens; static PATs MUST
+	// be explicitly bound to a single allowed org UUID (GITHUB_DISPATCH_ALLOWED_ORG_ID).
+	var dispatcher github.WorkflowDispatcher = github.UnconfiguredWorkflowDispatcher{Logger: logger}
+	if appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID")); appID != "" {
+		pemStr := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
+		if pemStr == "" {
+			logger.Error("GITHUB_APP_ID is set but GITHUB_APP_PRIVATE_KEY is missing")
+			os.Exit(1)
+		}
+		privKey, err := github.ParseRSAPrivateKeyPEM([]byte(pemStr))
+		if err != nil {
+			logger.Error("failed to parse GITHUB_APP_PRIVATE_KEY", "error", err)
+			os.Exit(1)
+		}
+		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
+			BaseURL: ghAPIURL,
+			TokenProvider: &github.AppInstallationTokenProvider{
+				AppID:      appID,
+				PrivateKey: privKey,
+				BaseURL:    ghAPIURL,
+			},
+		})
+		logger.Info("github app per-installation workflow_dispatch client enabled", "app_id", appID)
+	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
+		rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_ALLOWED_ORG_ID"))
+		allowedOrgID, err := uuid.Parse(rawOrgID)
+		if err != nil || allowedOrgID == uuid.Nil {
+			logger.Error("GITHUB_DISPATCH_TOKEN requires a valid GITHUB_DISPATCH_ALLOWED_ORG_ID UUID to prevent cross-tenant dispatch")
+			os.Exit(1)
+		}
+		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
+			BaseURL:      ghAPIURL,
+			Token:        ghToken,
+			AllowedOrgID: allowedOrgID,
+		})
+		logger.Info("github single-org workflow_dispatch client enabled", "allowed_org_id", allowedOrgID)
+	} else {
+		logger.Warn("no GitHub workflow_dispatch credentials configured; dispatch jobs will fail closed until configured")
+	}
+
+	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
+	qSvc := quarantine.NewService(pool)
+	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
+		Schema:       db.RiverSchema,
+		StartWorkers: startWorkers,
+		Logger:       logger,
+	})
+	if err != nil {
+		logger.Error("failed to initialize River client", "error", err)
+		os.Exit(1)
+	}
+	qSvc.SetJobInserter(riverClient)
+
+	if startWorkers {
+		if err := riverClient.Start(ctx); err != nil {
+			logger.Error("failed to start River workers", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("river workers and periodic heartbeat scheduler started", "schema", db.RiverSchema)
+	}
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	var routerCfg httpapi.Config
+	routerCfg := httpapi.Config{
+		JobInserter: riverClient,
+	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string
 		if rawAzp := strings.TrimSpace(os.Getenv("CLERK_AUTHORIZED_PARTIES")); rawAzp != "" {
@@ -110,7 +184,17 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		if startWorkers {
+			if err := riverClient.Stop(shutdownCtx); err != nil {
+				logger.Error("river graceful stop error", "error", err)
+			}
+		}
 	case err := <-errCh:
+		if startWorkers {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = riverClient.Stop(stopCtx)
+			cancel()
+		}
 		if err != nil {
 			logger.Error("server error", "error", err)
 			os.Exit(1)
