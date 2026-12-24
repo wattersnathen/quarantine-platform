@@ -8,6 +8,7 @@ import type {
   DriftResolutionAction,
   EnforcementMode,
   Organization,
+  PresignArtifactDownloadResponse,
   QuarantineDetail,
   Repository,
   ResolveDriftIncidentResponse,
@@ -156,6 +157,11 @@ export const platformAPI = {
   },
 
   getSpecDetail: (id: string) => request<TestSpecDetail>(`v1/specs/${id}`),
+
+  getArtifactDownloadURL: (artifactId: string) =>
+    request<PresignArtifactDownloadResponse>(
+      `v1/artifacts/${encodeURIComponent(artifactId)}/download-url`,
+    ),
 
   listDriftIncidents: (params?: {
     repo_id?: string;

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.5.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2B — Stage 2 Drift Detection & Workbench).
+  version: 0.6.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2C — Playwright Tier 1 Plugin & Presigned Artifacts).
 servers:
   - url: http://localhost:8080
 security:
@@ -778,6 +778,63 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
 
+  /api/v1/artifacts/presign:
+    post:
+      summary: Mint a tenant-prefixed S3/R2 presigned PUT URL for uploading a Playwright trace or failure screenshot
+      description: Requires runs:ingest scope. Server generates object_key under orgs/{org_id}/repos/{repo_id}/ and signs Content-Type + Content-Length. Fails closed with 503 when artifact storage is unconfigured.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PresignArtifactUploadRequest"
+      responses:
+        "201":
+          description: Presigned upload directive and registered artifact metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresignArtifactUploadResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/artifacts/{id}/download-url:
+    get:
+      summary: Mint a short-lived presigned GET URL for a tenant-owned artifact
+      description: Requires quarantine:read scope. Verifies tenant ownership via RLS and repo scope before signing a short-lived GET URL with safe Content-Disposition/Content-Type overrides.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Short-lived presigned download URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresignArtifactDownloadResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -812,6 +869,12 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     Conflict:
       description: State machine transition conflict, duplicate resource, or policy budget exceeded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailable:
+      description: Required downstream subsystem (e.g. artifact storage or job queue) is unconfigured or unavailable
       content:
         application/json:
           schema:
@@ -1149,14 +1212,7 @@ components:
         artifacts:
           type: array
           items:
-            type: object
-            properties:
-              name:
-                type: string
-              content_type:
-                type: string
-              path:
-                type: string
+            $ref: "#/components/schemas/AttachmentRef"
         diagnostic_context:
           type: object
           additionalProperties: true
@@ -1554,6 +1610,13 @@ components:
           type: string
         failed_locator:
           type: string
+        artifact_urls:
+          type: array
+          items:
+            $ref: "#/components/schemas/AttachmentRef"
+        diagnostic_context:
+          type: object
+          additionalProperties: true
         duration_ms:
           type: integer
         retry_count:
@@ -1937,3 +2000,111 @@ components:
           $ref: "#/components/schemas/DriftIncidentDetail"
         rerun_job:
           $ref: "#/components/schemas/RerunJob"
+
+    AttachmentRef:
+      type: object
+      required: [name]
+      properties:
+        artifact_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        filename:
+          type: string
+        content_type:
+          type: string
+        path:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+
+    PresignArtifactUploadRequest:
+      type: object
+      required: [repo_id, name, filename, content_type, size_bytes]
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        test_run_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+          example: trace
+        filename:
+          type: string
+          example: trace.zip
+        content_type:
+          type: string
+          example: application/zip
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 52428800
+        sha256_hex:
+          type: string
+          description: Optional lowercase 64-char SHA-256 hex digest
+
+    PresignedRequestDirective:
+      type: object
+      required: [method, url, expires_at]
+      properties:
+        method:
+          type: string
+          enum: [PUT, GET]
+        url:
+          type: string
+          format: uri
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        expires_at:
+          type: string
+          format: date-time
+
+    PresignArtifactUploadResponse:
+      type: object
+      required: [artifact_id, repo_id, object_key, name, filename, content_type, size_bytes, upload]
+      properties:
+        artifact_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        object_key:
+          type: string
+        name:
+          type: string
+        filename:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        upload:
+          $ref: "#/components/schemas/PresignedRequestDirective"
+
+    PresignArtifactDownloadResponse:
+      type: object
+      required: [artifact_id, name, filename, content_type, size_bytes, download]
+      properties:
+        artifact_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        filename:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        download:
+          $ref: "#/components/schemas/PresignedRequestDirective"

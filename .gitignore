@@ -1,6 +1,7 @@
 # Go binaries & build artifacts
 bin/
 dist/
+dist-tests/
 *.exe
 *.exe~
 *.dll

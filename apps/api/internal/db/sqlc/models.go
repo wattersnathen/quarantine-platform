@@ -26,6 +26,24 @@ type ApiKey struct {
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
+type Artifact struct {
+	ID              uuid.UUID  `json:"id"`
+	OrgID           uuid.UUID  `json:"org_id"`
+	RepoID          uuid.UUID  `json:"repo_id"`
+	TestRunID       *uuid.UUID `json:"test_run_id"`
+	TestRunResultID *uuid.UUID `json:"test_run_result_id"`
+	ObjectKey       string     `json:"object_key"`
+	Name            string     `json:"name"`
+	Filename        string     `json:"filename"`
+	ContentType     string     `json:"content_type"`
+	SizeBytes       int64      `json:"size_bytes"`
+	Sha256Hex       string     `json:"sha256_hex"`
+	Status          string     `json:"status"`
+	CreatedByActor  string     `json:"created_by_actor"`
+	CreatedAt       time.Time  `json:"created_at"`
+	AttachedAt      *time.Time `json:"attached_at"`
+}
+
 type DomainEvent struct {
 	Seq         int64     `json:"seq"`
 	OrgID       uuid.UUID `json:"org_id"`

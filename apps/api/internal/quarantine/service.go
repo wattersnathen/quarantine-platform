@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
@@ -42,9 +43,10 @@ const (
 // and CI run ingestion. Every database operation executes inside tenant.WithTenantTx
 // and every state mutation passes through the centralized state machine (Invariants #3, #8, #9).
 type Service struct {
-	pool   *pgxpool.Pool
-	jobsMu sync.RWMutex
-	jobs   JobInserter
+	pool              *pgxpool.Pool
+	jobsMu            sync.RWMutex
+	jobs              JobInserter
+	artifactPresigner artifacts.Presigner
 }
 
 // NewService creates a quarantine domain Service backed by the app_user pgxpool.
@@ -1340,10 +1342,65 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 
 		// 4. Persist test_run_results and emit spec.failure.ingested events atomically.
 		resultItems := make([]IngestResultItem, 0, len(evaluated))
+		claimedArtifactIDs := make(map[uuid.UUID]struct{})
 		for _, ev := range evaluated {
+			var attachIDs []uuid.UUID
+			normalizedArtifacts := make([]report.AttachmentRef, 0, len(ev.obs.Artifacts))
+			for _, att := range ev.obs.Artifacts {
+				rawID := strings.TrimSpace(att.ArtifactID)
+				if rawID == "" {
+					// Legacy Tier 0 local attachment reference (no presigned artifact ID).
+					normalizedArtifacts = append(normalizedArtifacts, report.AttachmentRef{
+						Name:        strings.TrimSpace(att.Name),
+						Filename:    strings.TrimSpace(att.Filename),
+						ContentType: strings.TrimSpace(att.ContentType),
+						Path:        strings.TrimSpace(att.Path),
+						SizeBytes:   att.SizeBytes,
+					})
+					continue
+				}
+				artID, parseErr := uuid.Parse(rawID)
+				if parseErr != nil || artID == uuid.Nil {
+					return fmt.Errorf("%w: invalid artifact_id %q", ErrValidation, rawID)
+				}
+				if _, dup := claimedArtifactIDs[artID]; dup {
+					return fmt.Errorf("%w: duplicate artifact_id %s in run", ErrValidation, artID)
+				}
+				artRow, artErr := q.GetArtifactByID(ctx, sqlcdb.GetArtifactByIDParams{
+					OrgID: tc.OrgID,
+					ID:    artID,
+				})
+				if artErr != nil {
+					if errors.Is(artErr, pgx.ErrNoRows) {
+						return fmt.Errorf("%w: artifact %s not found in organization", ErrValidation, artID)
+					}
+					return artErr
+				}
+				if artRow.RepoID != in.RepoID {
+					return fmt.Errorf("%w: artifact %s does not belong to repo %s", ErrValidation, artID, in.RepoID)
+				}
+				if artRow.Status != "PENDING" || artRow.TestRunResultID != nil {
+					return fmt.Errorf("%w: artifact %s is already attached", ErrValidation, artID)
+				}
+				if artRow.TestRunID != nil && *artRow.TestRunID != run.ID {
+					return fmt.Errorf("%w: artifact %s belongs to a different test run", ErrValidation, artID)
+				}
+
+				claimedArtifactIDs[artID] = struct{}{}
+				attachIDs = append(attachIDs, artID)
+				// Store strictly server-verified artifact metadata on test_run_results.
+				normalizedArtifacts = append(normalizedArtifacts, report.AttachmentRef{
+					ArtifactID:  artRow.ID.String(),
+					Name:        artRow.Name,
+					Filename:    artRow.Filename,
+					ContentType: artRow.ContentType,
+					SizeBytes:   artRow.SizeBytes,
+				})
+			}
+
 			artBytes := []byte("[]")
-			if len(ev.obs.Artifacts) > 0 {
-				if b, mErr := json.Marshal(ev.obs.Artifacts); mErr == nil {
+			if len(normalizedArtifacts) > 0 {
+				if b, mErr := json.Marshal(normalizedArtifacts); mErr == nil {
 					artBytes = b
 				}
 			}
@@ -1383,6 +1440,23 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			})
 			if err != nil {
 				return err
+			}
+
+			for _, artID := range attachIDs {
+				runIDCopy := run.ID
+				resIDCopy := resRow.ID
+				if _, attachErr := q.AttachArtifactToResult(ctx, sqlcdb.AttachArtifactToResultParams{
+					OrgID:           tc.OrgID,
+					ID:              artID,
+					RepoID:          in.RepoID,
+					TestRunID:       &runIDCopy,
+					TestRunResultID: &resIDCopy,
+				}); attachErr != nil {
+					if errors.Is(attachErr, pgx.ErrNoRows) {
+						return fmt.Errorf("%w: artifact %s could not be attached (already attached or invalid)", ErrValidation, artID)
+					}
+					return attachErr
+				}
 			}
 
 			if ev.obs.RawOutcome.IsFailure() {

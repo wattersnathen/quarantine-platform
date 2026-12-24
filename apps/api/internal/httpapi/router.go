@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
@@ -18,6 +19,7 @@ type Config struct {
 	JWTVerifier        tenant.JWTVerifier
 	CORSAllowedOrigins []string
 	JobInserter        quarantine.JobInserter
+	ArtifactPresigner  artifacts.Presigner
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -37,9 +39,13 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 		r.Use(corsMiddleware(cfg.CORSAllowedOrigins))
 	}
 
+	qSvc := quarantine.NewServiceWithJobs(pool, cfg.JobInserter)
+	if cfg.ArtifactPresigner != nil {
+		qSvc.SetArtifactPresigner(cfg.ArtifactPresigner)
+	}
 	h := &handler{
 		pool: pool,
-		qSvc: quarantine.NewServiceWithJobs(pool, cfg.JobInserter),
+		qSvc: qSvc,
 	}
 
 	r.Get("/healthz", h.handleHealthz)
@@ -66,6 +72,11 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 
 		r.Route("/ingest", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeRunsIngest)).Post("/runs", h.handleIngestRuns)
+		})
+
+		r.Route("/artifacts", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeRunsIngest)).Post("/presign", h.handlePresignArtifactUpload)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/download-url", h.handleGetArtifactDownloadURL)
 		})
 
 		r.Route("/quarantines", func(r chi.Router) {

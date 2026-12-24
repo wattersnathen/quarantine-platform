@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
@@ -172,8 +173,36 @@ func main() {
 		port = "8080"
 	}
 
+	// Configure optional S3/R2/MinIO artifact presigner (HTTPS-enforced per Invariant #23).
+	// Falls back to fail-closed UnconfiguredPresigner when ARTIFACT_S3_BUCKET is unset.
+	var artifactPresigner artifacts.Presigner = artifacts.UnconfiguredPresigner{}
+	if bucket := strings.TrimSpace(os.Getenv("ARTIFACT_S3_BUCKET")); bucket != "" {
+		forcePathStyle := !strings.EqualFold(strings.TrimSpace(os.Getenv("ARTIFACT_S3_FORCE_PATH_STYLE")), "false")
+		allowInsecureLoopback := strings.EqualFold(strings.TrimSpace(os.Getenv("ARTIFACT_S3_ALLOW_INSECURE_LOOPBACK")), "true")
+		p, err := artifacts.NewS3Presigner(artifacts.S3Config{
+			Endpoint:              strings.TrimSpace(os.Getenv("ARTIFACT_S3_ENDPOINT")),
+			PublicEndpoint:        strings.TrimSpace(os.Getenv("ARTIFACT_S3_PUBLIC_ENDPOINT")),
+			Bucket:                bucket,
+			Region:                strings.TrimSpace(os.Getenv("ARTIFACT_S3_REGION")),
+			AccessKeyID:           strings.TrimSpace(os.Getenv("ARTIFACT_S3_ACCESS_KEY_ID")),
+			SecretAccessKey:       strings.TrimSpace(os.Getenv("ARTIFACT_S3_SECRET_ACCESS_KEY")),
+			SessionToken:          strings.TrimSpace(os.Getenv("ARTIFACT_S3_SESSION_TOKEN")),
+			ForcePathStyle:        forcePathStyle,
+			AllowInsecureLoopback: allowInsecureLoopback,
+		})
+		if err != nil {
+			logger.Error("invalid ARTIFACT_S3_* configuration", "error", err)
+			os.Exit(1)
+		}
+		artifactPresigner = p
+		logger.Info("S3/R2 artifact presigner enabled", "bucket", bucket, "force_path_style", forcePathStyle)
+	} else {
+		logger.Warn("ARTIFACT_S3_BUCKET not set; artifact presign/download endpoints will fail closed (503)")
+	}
+
 	routerCfg := httpapi.Config{
-		JobInserter: riverClient,
+		JobInserter:       riverClient,
+		ArtifactPresigner: artifactPresigner,
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string

@@ -2,6 +2,7 @@ package quarantine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
 
 // ListSpecsFilter filters GET /api/v1/specs.
@@ -60,25 +62,27 @@ type TestSpecSummary struct {
 
 // SpecRunResult represents a single observed execution of a spec inside a test run.
 type SpecRunResult struct {
-	ID               uuid.UUID `json:"id"`
-	TestRunID        uuid.UUID `json:"test_run_id"`
-	TestSpecID       uuid.UUID `json:"test_spec_id"`
-	RawOutcome       string    `json:"raw_outcome"`
-	EffectiveOutcome string    `json:"effective_outcome"`
-	StructuralHash   *string   `json:"structural_hash"`
-	ErrorType        string    `json:"error_type"`
-	ErrorMessage     string    `json:"error_message"`
-	StackTrace       string    `json:"stack_trace"`
-	FailedLocator    string    `json:"failed_locator"`
-	DurationMs       int32     `json:"duration_ms"`
-	RetryCount       int32     `json:"retry_count"`
-	RunType          string    `json:"run_type"`
-	GithubRunID      *string   `json:"github_run_id"`
-	Branch           string    `json:"branch"`
-	CommitSHA        string    `json:"commit_sha"`
-	PRNumber         *int32    `json:"pr_number"`
-	CIVerdict        string    `json:"ci_verdict"`
-	CreatedAt        time.Time `json:"created_at"`
+	ID                uuid.UUID              `json:"id"`
+	TestRunID         uuid.UUID              `json:"test_run_id"`
+	TestSpecID        uuid.UUID              `json:"test_spec_id"`
+	RawOutcome        string                 `json:"raw_outcome"`
+	EffectiveOutcome  string                 `json:"effective_outcome"`
+	StructuralHash    *string                `json:"structural_hash"`
+	ErrorType         string                 `json:"error_type"`
+	ErrorMessage      string                 `json:"error_message"`
+	StackTrace        string                 `json:"stack_trace"`
+	FailedLocator     string                 `json:"failed_locator"`
+	ArtifactURLs      []report.AttachmentRef `json:"artifact_urls"`
+	DiagnosticContext map[string]any         `json:"diagnostic_context"`
+	DurationMs        int32                  `json:"duration_ms"`
+	RetryCount        int32                  `json:"retry_count"`
+	RunType           string                 `json:"run_type"`
+	GithubRunID       *string                `json:"github_run_id"`
+	Branch            string                 `json:"branch"`
+	CommitSHA         string                 `json:"commit_sha"`
+	PRNumber          *int32                 `json:"pr_number"`
+	CIVerdict         string                 `json:"ci_verdict"`
+	CreatedAt         time.Time              `json:"created_at"`
 }
 
 // TestSpecDetail is returned by GET /api/v1/specs/{id}.
@@ -250,26 +254,43 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 
 		results := make([]SpecRunResult, 0, len(resRows))
 		for _, rr := range resRows {
+			artifactList := []report.AttachmentRef{}
+			if len(rr.ArtifactUrls) > 0 {
+				var decoded []report.AttachmentRef
+				if jsonErr := json.Unmarshal(rr.ArtifactUrls, &decoded); jsonErr == nil && decoded != nil {
+					artifactList = decoded
+				}
+			}
+			diagCtx := map[string]any{}
+			if len(rr.DiagnosticContext) > 0 {
+				var decoded map[string]any
+				if jsonErr := json.Unmarshal(rr.DiagnosticContext, &decoded); jsonErr == nil && decoded != nil {
+					diagCtx = decoded
+				}
+			}
+
 			results = append(results, SpecRunResult{
-				ID:               rr.ID,
-				TestRunID:        rr.TestRunID,
-				TestSpecID:       rr.TestSpecID,
-				RawOutcome:       rr.RawOutcome,
-				EffectiveOutcome: rr.EffectiveOutcome,
-				StructuralHash:   pgTextPtr(rr.StructuralHash),
-				ErrorType:        rr.ErrorType,
-				ErrorMessage:     rr.ErrorMessage,
-				StackTrace:       rr.StackTrace,
-				FailedLocator:    rr.FailedLocator,
-				DurationMs:       rr.DurationMs,
-				RetryCount:       rr.RetryCount,
-				RunType:          rr.RunType,
-				GithubRunID:      pgTextPtr(rr.GithubRunID),
-				Branch:           rr.Branch,
-				CommitSHA:        rr.CommitSha,
-				PRNumber:         pgInt4Ptr(rr.PrNumber),
-				CIVerdict:        rr.CiVerdict,
-				CreatedAt:        rr.CreatedAt,
+				ID:                rr.ID,
+				TestRunID:         rr.TestRunID,
+				TestSpecID:        rr.TestSpecID,
+				RawOutcome:        rr.RawOutcome,
+				EffectiveOutcome:  rr.EffectiveOutcome,
+				StructuralHash:    pgTextPtr(rr.StructuralHash),
+				ErrorType:         rr.ErrorType,
+				ErrorMessage:      rr.ErrorMessage,
+				StackTrace:        rr.StackTrace,
+				FailedLocator:     rr.FailedLocator,
+				ArtifactURLs:      artifactList,
+				DiagnosticContext: diagCtx,
+				DurationMs:        rr.DurationMs,
+				RetryCount:        rr.RetryCount,
+				RunType:           rr.RunType,
+				GithubRunID:       pgTextPtr(rr.GithubRunID),
+				Branch:            rr.Branch,
+				CommitSHA:         rr.CommitSha,
+				PRNumber:          pgInt4Ptr(rr.PrNumber),
+				CIVerdict:         rr.CiVerdict,
+				CreatedAt:         rr.CreatedAt,
 			})
 		}
 

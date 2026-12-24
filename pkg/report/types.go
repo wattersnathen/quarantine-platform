@@ -44,10 +44,15 @@ func (o RawOutcome) IsFailure() bool {
 }
 
 // AttachmentRef captures a reference to a runner artifact (e.g. Playwright trace.zip or screenshot).
+// When uploaded via POST /api/v1/artifacts/presign, ArtifactID references the verified tenant-owned
+// artifacts row and is validated & attached server-side during POST /api/v1/ingest/runs.
 type AttachmentRef struct {
+	ArtifactID  string `json:"artifact_id,omitempty"`
 	Name        string `json:"name"`
+	Filename    string `json:"filename,omitempty"`
 	ContentType string `json:"content_type,omitempty"`
 	Path        string `json:"path,omitempty"`
+	SizeBytes   int64  `json:"size_bytes,omitempty"`
 }
 
 // TestObservation is the framework-agnostic raw observation emitted by pkg/report parsers

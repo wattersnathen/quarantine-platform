@@ -479,6 +479,8 @@ SELECT
     trr.error_message,
     trr.stack_trace,
     trr.failed_locator,
+    trr.artifact_urls,
+    trr.diagnostic_context,
     trr.duration_ms,
     trr.retry_count,
     trr.created_at,

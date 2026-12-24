@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 2 — In Progress (`2B` Complete; Next: `2C — Playwright Tier 1 Plugin & Artifacts`)
-- **Next Recommended Slice**: `2C — Playwright Tier 1 Plugin & Artifacts`
+- **Active Phase**: Phase 2 — In Progress (`2C` Complete; Next: `2D — Slack & Resilient Jira Adapters + Phase 2 Checkpoint`)
+- **Next Recommended Slice**: `2D — Slack & Resilient Jira Adapters + Phase 2 Checkpoint`
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`
 
 ---
@@ -20,7 +20,7 @@
 ### Phase 2 — River Orchestration, Stage 2 Drift, Playwright Tier 1 & Integrations
 - [x] **`2A` — River Queue & Re-Run Orchestrator**: Integrate `River` on existing `pgx/v5` pool, transactional `InsertTx` job dispatch, GitHub `workflow_dispatch` Heartbeat & Burn-In orchestration + `infra/workflows/quarantine-rerun.yml`, bind `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` to verified `rerun_jobs` (`passed_iterations >= resolved_policy.burn_in_runs`), integration tests.
 - [x] **`2B` — Stage 2 Drift Detection & Workbench**: Async `DriftClassifyJob` (`pgvector` similarity + structured LLM judge), `drift_incidents` schema + endpoints, Next.js Drift Diagnosis Workbench.
-- [ ] **`2C` — Playwright Tier 1 Plugin & Artifacts**: `@quarantine/playwright-reporter` (pure observation, muted `[QUARANTINED]` output formatting to reduce `soft_fail` console noise, and presigned S3/R2 upload for `trace.zip` and failure screenshots) + discovery-time per-project `grepInvert` config helper for `skip` mode (zero native `skipped` report clutter; reports `skipped_by_manifest` with `manifest_version`).
+- [x] **`2C` — Playwright Tier 1 Plugin & Artifacts**: `@quarantine/playwright-reporter` (pure observation, muted `[QUARANTINED]` output formatting to reduce `soft_fail` console noise, and presigned S3/R2 upload for `trace.zip` and failure screenshots) + discovery-time per-project `grepInvert` config helper for `skip` mode (zero native `skipped` report clutter; reports `skipped_by_manifest` with `manifest_version`).
 - [ ] **`2D` — Slack & Resilient Jira Adapters + Phase 2 Checkpoint**: Per-tenant Slack Block Kit approval/drift cards, async Jira River worker with fallback & Jira-Done → Burn-In webhook, Phase 2 checkpoint, and `docs/adr/002-river-transactional-jobs-and-drift-engine.md`.
 
 ### Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics
@@ -36,6 +36,25 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-24
+- **Completed (`2C`)**:
+  - Added migration `apps/api/internal/db/migrations/00007_artifacts.sql`: created `artifacts` with `org_id`, `ENABLE + FORCE ROW LEVEL SECURITY`, DB-level `CHECK` enforcing `orgs/{org_id}/repos/{repo_id}/%` key prefix and banning `..`, composite tenant FKs (`repositories`, `test_runs`, `test_run_results`), `org_id`-leading secondary indexes, and least-privilege `app_user` grants (no `DELETE`).
+  - Added `sqlc` queries (`apps/api/internal/db/queries/artifacts.sql`) and projected `artifact_urls` + `diagnostic_context` onto `ListRecentResultsBySpecID` (`quarantine.sql`), regenerated `apps/api/internal/db/sqlc/`, extended `pkg/report.AttachmentRef` with additive `artifact_id`/`filename`/`size_bytes`, and updated `pkg/api/openapi.yaml` (`v0.6.0`) with `POST /api/v1/artifacts/presign` and `GET /api/v1/artifacts/{id}/download-url`.
+  - Built stdlib AWS SigV4 S3/R2/MinIO presigner (`apps/api/internal/artifacts/presigner.go` + unit tests): HTTPS-enforced endpoint validation with canonicalized host/default-port stripping (CWE-319), virtual-hosted IP-literal guard, `Content-Type` + `Content-Length` PUT signing, safe `response-content-disposition` (`inline` only for safe raster images, `attachment` for zips/other types) + `response-content-type` GET signing, `VerifyPresignedURL` test helper, and fail-closed `UnconfiguredPresigner` (`503 artifact_storage_unconfigured`).
+  - Implemented tenant-scoped artifact domain service (`apps/api/internal/quarantine/artifacts.go`), HTTP handlers (`apps/api/internal/httpapi/artifact_handlers.go`), router routes (`runs:ingest` for presign PUT, `quarantine:read` for presign GET), and `apps/api/cmd/server/main.go` `ARTIFACT_S3_*` wiring. Wired atomic one-time `PENDING -> ATTACHED` binding inside `POST /api/v1/ingest/runs` so only server-verified tenant/repo artifact metadata is stored on `test_run_results.artifact_urls`.
+  - Built `@quarantine/playwright-reporter` (`packages/playwright-reporter/`):
+    - Pure observation `QuarantinePlaywrightReporter` capturing Playwright project/variant, retries, tags, annotations, errors, and locators with exact parity to `pkg/report/playwright.go`; uploads `trace.zip` and failure screenshots via presigned PUT only for failed specs (or `diagnose` runs) with symlink rejection, bounded fd reads, fail-fast circuit breaker (`503`/`401`/`403`/transport errors) + wall-clock upload deadline, and CWE-201 sanitized error logs; renders muted `[QUARANTINED]` console output; obeys authoritative `ci_verdict` via Playwright's `onEnd` status override with strict 3s fail-open fallback.
+    - Discovery-time per-project `grepInvert` config helpers (`withQuarantineSkip`, `applyQuarantineSkip`, `fetchQuarantineSkipManifest`) inheriting top-level `config.grepInvert`, excluding single-project `skip` specs without affecting other browsers, leaving `0` native Playwright `skipped` rows, and coordinating `skipped_by_manifest` + `manifest_version` reporting while guarding against `--project`, `--grep`/`-g`/`--grep-invert`, positional filters, and multi-shard duplication.
+  - Wired Next.js `ArtifactLinkList` (`apps/web/src/components/ArtifactLinkList.tsx`) into `SpecDetailView.tsx` and `DriftWorkbenchView.tsx` to mint short-lived presigned GET download URLs on demand with entity-keyed reset and stale-request guards.
+  - Added full `testcontainers-go` + `httptest.NewServer` + SigV4-verifying stub S3 integration tests (`apps/api/test/integration/artifacts_presign_test.go`), `internal/artifacts` unit tests, 11 `@quarantine/playwright-reporter` unit tests, and live Playwright 1.66.1 E2E test (`packages/playwright-reporter/tests/playwright-e2e.mjs` + `make test-reporter`); fixed all 9 findings from the Pre-PR Adversarial Security & Concurrency Self-Review and verified `go test -race -count=1 ./...`, `gofmt`, `go vet`, `make web-build`, and `make test-reporter` 100% green.
+- **Gotchas / Edge Cases Discovered**:
+  - **Playwright `project.grepInvert` overrides top-level `config.grepInvert`**: Playwright resolves project `grepInvert` via `takeFirst(project.grepInvert, config.grepInvert)`. Setting `project.grepInvert` without inheriting `config.grepInvert` silently discards top-level exclusions like `/@manual/`. Always merge against `proj.grepInvert ?? config.grepInvert`.
+  - **Playwright CLI `--project` & `--grep` do not mutate `config.projects` / `config.grep`**: In `onBegin(config, suite)`, `config.projects` still lists all configured projects and `config.grep` remains `/.*/` even when CLI `--project` or `--grep` was passed. Intersecting `extractCliProjects(process.argv)` and treating `--grep`/`-g`/`--grep-invert` as narrowing CLI args prevents phantom `skipped_by_manifest` observations.
+  - **AWS SigV4 `Host` canonicalization vs. WHATWG `URL`**: Browsers and Node `fetch` lowercase hostnames and strip explicit default ports (`:443` / `:80`); Go's `url.Parse` preserves `base.Host` verbatim. Canonicalizing `Host` in `ValidateEndpointURL` prevents `403 SignatureDoesNotMatch` when endpoints specify `:443` or uppercase characters.
+  - **Filename truncation boundary vs. `..` constraint**: Collapsing `..` *before* truncating a >120-char filename can re-introduce `..` when the slice lands on a dot immediately before `.zip`. Trim trailing `.` from the truncated stem and re-collapse `..` after concatenation.
+- **Next Session Prompt Suggestion**: *"Start Slice 2D from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`2B`) Summary
 - **Date**: 2026-12-23
 - **Completed (`2B`)**:
   - Added migration `apps/api/internal/db/migrations/00006_drift_incidents.sql`: added composite `(org_id, id)` unique constraints on `failure_signatures` and `test_run_results`, added partial `HNSW` cosine index on `failure_signatures(embedding_1536)` + tenant/model filter index, and created `drift_incidents` with `org_id`, `ENABLE + FORCE ROW LEVEL SECURITY`, composite tenant foreign keys, `UNIQUE (org_id, trigger_result_id)` idempotency key, `org_id`-leading secondary indexes, and least-privilege `app_user` grants (no `DELETE`).

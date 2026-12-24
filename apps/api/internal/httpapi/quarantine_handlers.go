@@ -489,6 +489,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "drift_incident_already_resolved", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "job_queue_unavailable", err.Error())
+	case errors.Is(err, quarantine.ErrStorageUnconfigured):
+		writeError(w, http.StatusServiceUnavailable, "artifact_storage_unconfigured", err.Error())
 	case errors.Is(err, quarantine.ErrValidation),
 		errors.Is(err, quarantine.ErrInvalidState),
 		errors.Is(err, quarantine.ErrInvalidEnforcementMode),
