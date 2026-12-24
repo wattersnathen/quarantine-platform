@@ -137,13 +137,85 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await page.getByRole('button', { name: 'Switch to skip' }).first().click();
     await expect(page.getByTestId('quarantine-table')).toContainText('skip');
 
-    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records leak (RLS verified)
+    // 8b. Stage 2 Drift Detection & Drift Diagnosis Workbench E2E:
+    // Ingest a NEW failure signature on the quarantined spec -> live River DriftClassifyWorker
+    // creates an OPEN UNCERTAIN incident and transitions the spec to DRIFT_DETECTED.
+    const ingestDrift = await request.post(`${API_URL}/api/v1/ingest/runs`, {
+      headers: { Authorization: `Bearer ${plaintextKey}` },
+      data: {
+        repo_id: createdRepo!.id,
+        branch: 'feat/e2e-drift',
+        commit_sha: '333cccc',
+        pr_number: 102,
+        observations: [
+          {
+            suite: 'web-e2e',
+            file_path: 'tests/checkout.spec.ts',
+            describe_hierarchy: ['Checkout'],
+            test_title: 'completes payment',
+            variant: 'chromium',
+            raw_outcome: 'failed',
+            duration_ms: 1200,
+            error_type: 'AssertionError',
+            error_message: 'expect(response.status()).toBe(200) // Received 502 Bad Gateway',
+            stack_trace: 'at tests/checkout.spec.ts:58:9',
+            failed_locator: 'POST /api/payments',
+            diagnostic_context: {
+              datadog_trace: 'https://app.datadoghq.com/logs?trace=e2e-999',
+            },
+          },
+        ],
+      },
+    });
+    expect(ingestDrift.status()).toBe(201);
+
+    // Deterministically wait for the async River drift.classify worker to commit the OPEN incident
+    // before navigating to the Drift Workbench so slower CI runners never race a single fetch.
+    await expect
+      .poll(
+        async () => {
+          const driftListResp = await request.get(`${API_URL}/api/v1/drift-incidents?active_only=true`, {
+            headers: { Authorization: `Bearer ${plaintextKey}` },
+          });
+          if (driftListResp.status() !== 200) return 0;
+          const body = (await driftListResp.json()) as { items: Array<{ id: string }> };
+          return body.items.length;
+        },
+        { timeout: 15000, intervals: [100, 250, 500] },
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    // Navigate to Drift Diagnosis Workbench and inspect the committed incident
+    await page.getByRole('link', { name: 'Drift Workbench' }).click();
+    await expect(page.getByTestId('drift-detail-workbench')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('TimeoutError');
+    await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('AssertionError');
+    await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('502 Bad Gateway');
+    await expect(page.getByTestId('drift-detail-workbench')).toContainText(
+      'https://app.datadoghq.com/logs?trace=e2e-999',
+    );
+
+    // Claim diagnosis then resolve via Append Known Signature -> returns to QUARANTINED
+    await page.getByTestId('claim-drift-btn').click();
+    await expect(page.getByTestId('drift-detail-workbench')).toContainText('DIAGNOSING');
+    await page.getByTestId('resolve-append-signature-btn').click();
+    await expect(page.getByTestId('drift-detail-workbench')).toContainText('RESOLVED');
+    await expect(page.getByTestId('drift-detail-workbench')).toContainText('QUARANTINED');
+
+    // Return to Quarantine Queue before org-switch check
+    await page.getByRole('link', { name: 'Quarantine Queue', exact: true }).click();
+    await expect(page.getByTestId('quarantine-table')).toContainText('Checkout > completes payment');
+
+    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records or drift incidents leak (RLS verified)
     const switcher = page.getByTestId('org-switcher');
     const globexOption = await switcher.locator('option', { hasText: 'Globex Corp' }).getAttribute('value');
     expect(globexOption).toBeTruthy();
     await switcher.selectOption(globexOption!);
 
     await expect(page.getByText('No quarantine records match your filters.')).toBeVisible();
+
+    await page.getByRole('link', { name: 'Drift Workbench' }).click();
+    await expect(page.getByText('No drift incidents here')).toBeVisible();
 
     await page.getByRole('link', { name: 'Setup & API Keys' }).click();
     await expect(page.getByTestId('org-summary')).toContainText('Globex Corp');

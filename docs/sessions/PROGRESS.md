@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 2 — In Progress (`2A` Complete; Next: `2B — Stage 2 Drift Detection & Workbench`)
-- **Next Recommended Slice**: `2B — Stage 2 Drift Detection & Workbench`
+- **Active Phase**: Phase 2 — In Progress (`2B` Complete; Next: `2C — Playwright Tier 1 Plugin & Artifacts`)
+- **Next Recommended Slice**: `2C — Playwright Tier 1 Plugin & Artifacts`
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`
 
 ---
@@ -19,7 +19,7 @@
 
 ### Phase 2 — River Orchestration, Stage 2 Drift, Playwright Tier 1 & Integrations
 - [x] **`2A` — River Queue & Re-Run Orchestrator**: Integrate `River` on existing `pgx/v5` pool, transactional `InsertTx` job dispatch, GitHub `workflow_dispatch` Heartbeat & Burn-In orchestration + `infra/workflows/quarantine-rerun.yml`, bind `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` to verified `rerun_jobs` (`passed_iterations >= resolved_policy.burn_in_runs`), integration tests.
-- [ ] **`2B` — Stage 2 Drift Detection & Workbench**: Async `DriftClassifyJob` (`pgvector` similarity + structured LLM judge), `drift_incidents` schema + endpoints, Next.js Drift Diagnosis Workbench.
+- [x] **`2B` — Stage 2 Drift Detection & Workbench**: Async `DriftClassifyJob` (`pgvector` similarity + structured LLM judge), `drift_incidents` schema + endpoints, Next.js Drift Diagnosis Workbench.
 - [ ] **`2C` — Playwright Tier 1 Plugin & Artifacts**: `@quarantine/playwright-reporter` (pure observation, muted `[QUARANTINED]` output formatting to reduce `soft_fail` console noise, and presigned S3/R2 upload for `trace.zip` and failure screenshots) + discovery-time per-project `grepInvert` config helper for `skip` mode (zero native `skipped` report clutter; reports `skipped_by_manifest` with `manifest_version`).
 - [ ] **`2D` — Slack & Resilient Jira Adapters + Phase 2 Checkpoint**: Per-tenant Slack Block Kit approval/drift cards, async Jira River worker with fallback & Jira-Done → Burn-In webhook, Phase 2 checkpoint, and `docs/adr/002-river-transactional-jobs-and-drift-engine.md`.
 
@@ -36,6 +36,27 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-23
+- **Completed (`2B`)**:
+  - Added migration `apps/api/internal/db/migrations/00006_drift_incidents.sql`: added composite `(org_id, id)` unique constraints on `failure_signatures` and `test_run_results`, added partial `HNSW` cosine index on `failure_signatures(embedding_1536)` + tenant/model filter index, and created `drift_incidents` with `org_id`, `ENABLE + FORCE ROW LEVEL SECURITY`, composite tenant foreign keys, `UNIQUE (org_id, trigger_result_id)` idempotency key, `org_id`-leading secondary indexes, and least-privilege `app_user` grants (no `DELETE`).
+  - Added `sqlc` queries (`apps/api/internal/db/queries/drift.sql`) including real `pgvector` cosine similarity (`1.0 - (embedding_1536 <=> $3)`), active-hash dedupe, and multi-incident sibling resolution, regenerated `apps/api/internal/db/sqlc/`, and updated `pkg/api/openapi.yaml` (`v0.5.0`) with `GET /api/v1/drift-incidents`, `GET /api/v1/drift-incidents/{id}`, `GET /api/v1/quarantines/{id}/drift`, `POST /api/v1/quarantines/{id}/drift/{incident_id}/claim`, and `POST /api/v1/quarantines/{id}/drift/{incident_id}/resolve`.
+  - Built provider-agnostic Stage 2 drift package (`apps/api/internal/drift/`):
+    - `Embedder` + `DriftJudge` interfaces strictly scoped to Invariant #16 (`SAME_FAILURE_SIGNATURE` | `NEW_FAILURE_SIGNATURE` | `UNCERTAIN`), with stdlib HTTPS `GeminiClient` (`gemini-embedding-001` 1536-dim + `gemini-2.5-flash` structured JSON schema, `x-goog-api-key` header, HTTPS enforcement + cross-host/downgrade redirect blocking per Invariant #23) and fail-safe `UnconfiguredEmbedder` / `UnconfiguredDriftJudge` (`UNCERTAIN` -> human Workbench review).
+  - Implemented async `DriftClassifyWorker` (`apps/api/internal/quarantine/drift_worker.go`), Workbench domain service (`apps/api/internal/quarantine/drift.go`), HTTP handlers (`apps/api/internal/httpapi/drift_handlers.go`), router routes, and `apps/api/cmd/server/main.go` startup wiring:
+    - Transactional `drift.classify` River enqueue inside `POST /api/v1/ingest/runs` on Stage 1 fingerprint misses (zero synchronous LLM/embedding calls — Invariant #12).
+    - 3-phase worker (`WithTenantTx` read + Stage-1/active-hash dedupe -> outbound embed + `pgvector` cosine similarity + outbound judge strictly outside DB tx -> `WithTenantTx` write with `pgvector` similarity floor `0.70` guardrail on auto-aliasing, centralized state-machine transitions including `PROPOSED_UNQUARANTINE -> DRIFT_DETECTED` and Burn-In/Heartbeat `AUTO_ALIASED` recovery, sanitized non-retryable error explanations, and DB-error propagation before `river.JobCancel`).
+    - Workbench claim (`DRIFT_DETECTED -> DIAGNOSING`) and resolve (`append_signature`, `escalate_regression`, `link_fix_pr` with HTTPS URL validation + atomic `BURN_IN` enqueue), enforcing Invariant #15/#16 human approval authority (`actor_type = 'user'` + `quarantine:approve`) and multi-incident sibling cleanup so zero `OPEN` incidents are ever stranded.
+  - Built Next.js **Drift Diagnosis Workbench** (`apps/web/src/components/DriftWorkbenchView.tsx`, `/drift`, `/drift/[id]`, nav item in `AppShell.tsx`, and direct links from `QuarantineQueue.tsx` and `SpecDetailView.tsx`) with side-by-side Baseline vs. Observed Failure diff, Stage 2 similarity summary, XSS-safe `https://` `diagnostic_context`/artifact links, and 1-click Claim / Append Signature / Escalate Regression / Link Fix PR actions.
+  - Added full `testcontainers-go` + `httptest.NewServer` + real `pgvector` integration tests (`apps/api/test/integration/drift_stage2_test.go`), `internal/drift` unit tests, and extended hermetic Playwright E2E smoke test (`apps/web/e2e/smoke.spec.ts`); verified `go test -race -count=1 ./...`, `gofmt`, `go vet`, `make web-build`, and `make test-web-e2e` 100% green after addressing all 8 findings from the Pre-PR Adversarial Security & Concurrency Self-Review.
+  - **PR #7 CodeRabbit Review Hardening**: Addressed all findings — pinned `DriftClassifyArgs` with `OriginRecoveryCycle` + locked cycle/state validation so delayed/retried jobs can never cancel a newer Burn-In, persisted sanitized `UNCERTAIN` incidents on retry-budget exhaustion (`job.Attempt >= job.MaxAttempts`), switched `FindSimilarFailureSignatures` to an exact `MATERIALIZED` tenant/record CTE + fail-closed similarity floor when an embedder is configured, bound `link_fix_pr` strictly to `https://github.com/<repo>/pull/<n>` with explicit opt-in `trigger_burn_in` (default `false`) and fail-closed `503` when job queue is absent, redacted secrets before external Gemini calls + sanitized server-side error logs, preserved closest signature when capping judge evidence to 5, chained `noSecretRedirectPolicy` ahead of any caller `CheckRedirect`, and hardened Next.js Workbench (cursor pagination, incident-scoped drafts, stale-mutation selection guards, server-state-accurate messages, 409/Refresh detail sync, and record-level fallback when no Stage 2 incident exists).
+- **Gotchas / Edge Cases Discovered**:
+  - **PostgreSQL `pgvector` float rounding vs. `CHECK (vector_similarity <= 1.0)`**: `1.0 - (v <=> v)` can occasionally exceed `1.0` by floating-point epsilon (`1.0000000000000002`); always clamp `cosine_similarity` to `[-1.0, 1.0]` in Go before inserting.
+  - **Multi-incident & active-hash stranding**: Repeated CI misses on the same unrecognized hash before triage must be deduplicated on `(org_id, quarantine_record_id, observed_hash)` to prevent LLM cost amplification and duplicate `OPEN` incidents; resolving one distinct hash via `append_signature` must keep `DIAGNOSING` until zero active incidents remain, while exiting diagnosis (`escalate_regression`, `link_fix_pr`, or manual `PATCH`) must close all active incidents on that record.
+  - **Prompt-injection defense-in-depth on `autoAlias`**: When `pgvector` embeddings are available, requiring a minimum cosine similarity floor (`0.70`) alongside LLM judge confidence (`0.85`) prevents a prompt-injected test error message or LLM hallucination from silently masking an orthogonal failure.
+  - **Next.js E2E `tsconfig.json` / `next-env.d.ts` auto-mutation**: Running `make test-web-e2e` with custom `NEXT_DIST_DIR=.next-e2e` causes Next.js dev server to rewrite `tsconfig.json` and `next-env.d.ts`; check `git status` after E2E runs and restore those two files before committing.
+- **Next Session Prompt Suggestion**: *"Start Slice 2C from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`2A`) Summary
 - **Date**: 2026-12-21
 - **Completed (`2A`)**:
   - Integrated **River** (`github.com/riverqueue/river` v0.51.3 + `riverpgxv5`) on the existing `pgx/v5` `app_user` pool inside a dedicated `river` PostgreSQL schema, with `rivermigrate` + least-privilege `app_user` grants wired into `db.MigrateUp` (`apps/api/internal/db/migrate.go`).

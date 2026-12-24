@@ -30,23 +30,26 @@ const (
 )
 
 var (
-	ErrValidation              = errors.New("validation error")
-	ErrInvalidState            = errors.New("invalid quarantine state")
-	ErrInvalidTransition       = errors.New("invalid quarantine state transition")
-	ErrAgentApprovalForbidden  = errors.New("agent principals cannot approve quarantines or directly unquarantine specs")
-	ErrHumanApprovalRequired   = errors.New("human user principal (actor_type=user) is required for approval actions")
-	ErrMissingApprovalScope    = errors.New("principal lacks quarantine:approve scope")
-	ErrInvalidEnforcementMode  = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
-	ErrBudgetExceeded          = errors.New("repository active quarantine budget exceeded")
-	ErrRepoScopeMismatch       = errors.New("API key is scoped to a different repository")
-	ErrActiveQuarantineExists  = errors.New("spec already has an active quarantine record")
-	ErrRecordAlreadyResolved   = errors.New("quarantine record is already resolved")
-	ErrBurnInNotVerified       = errors.New("verified burn-in rerun meeting resolved_policy.burn_in_runs is required before proposing unquarantine")
-	ErrActiveRerunExists       = errors.New("an active rerun job of this mode is already in progress for this quarantine record")
-	ErrDuplicateRerunExecution = errors.New("rerun_execution_key has already been ingested for this rerun job")
-	ErrJobQueueUnavailable     = errors.New("background job queue is not configured")
-	ErrInvalidRerunMode        = errors.New("invalid rerun mode (must be HEARTBEAT, BURN_IN, or DIAGNOSE)")
-	ErrNotFound                = errors.New("resource not found")
+	ErrValidation                   = errors.New("validation error")
+	ErrInvalidState                 = errors.New("invalid quarantine state")
+	ErrInvalidTransition            = errors.New("invalid quarantine state transition")
+	ErrAgentApprovalForbidden       = errors.New("agent principals cannot approve quarantines or directly unquarantine specs")
+	ErrHumanApprovalRequired        = errors.New("human user principal (actor_type=user) is required for approval actions")
+	ErrMissingApprovalScope         = errors.New("principal lacks quarantine:approve scope")
+	ErrInvalidEnforcementMode       = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
+	ErrBudgetExceeded               = errors.New("repository active quarantine budget exceeded")
+	ErrRepoScopeMismatch            = errors.New("API key is scoped to a different repository")
+	ErrActiveQuarantineExists       = errors.New("spec already has an active quarantine record")
+	ErrRecordAlreadyResolved        = errors.New("quarantine record is already resolved")
+	ErrBurnInNotVerified            = errors.New("verified burn-in rerun meeting resolved_policy.burn_in_runs is required before proposing unquarantine")
+	ErrActiveRerunExists            = errors.New("an active rerun job of this mode is already in progress for this quarantine record")
+	ErrDuplicateRerunExecution      = errors.New("rerun_execution_key has already been ingested for this rerun job")
+	ErrJobQueueUnavailable          = errors.New("background job queue is not configured")
+	ErrInvalidRerunMode             = errors.New("invalid rerun mode (must be HEARTBEAT, BURN_IN, or DIAGNOSE)")
+	ErrDriftIncidentAlreadyResolved = errors.New("drift incident is already resolved")
+	ErrInvalidDriftAction           = errors.New("invalid drift resolution action (must be append_signature, escalate_regression, or link_fix_pr)")
+	ErrInvalidDriftStatus           = errors.New("invalid drift diagnosis status")
+	ErrNotFound                     = errors.New("resource not found")
 )
 
 // allowedTransitions is the single source of truth for the quarantine lifecycle state machine
@@ -83,8 +86,9 @@ var allowedTransitions = map[State]map[State]bool{
 		StateDriftDetected:        true,
 	},
 	StateProposedUnquarantine: {
-		StateHealthy:     true,
-		StateQuarantined: true,
+		StateHealthy:       true,
+		StateQuarantined:   true,
+		StateDriftDetected: true,
 	},
 	StateRetired: {
 		StateHealthy: true,

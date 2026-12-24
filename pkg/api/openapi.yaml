@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.4.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2A — River Queue & Re-Run Orchestrator).
+  version: 0.5.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2B — Stage 2 Drift Detection & Workbench).
 servers:
   - url: http://localhost:8080
 security:
@@ -594,6 +594,189 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/v1/drift-incidents:
+    get:
+      summary: List Stage 2 drift incidents for the authenticated organization (OPEN/DIAGNOSING pinned first)
+      parameters:
+        - name: repo_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: quarantine_record_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/DriftDiagnosisStatus"
+        - name: active_only
+          in: query
+          schema:
+            type: boolean
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: List of drift incidents
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, has_more]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DriftIncidentSummary"
+                  has_more:
+                    type: boolean
+                  next_offset:
+                    type: [integer, "null"]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/drift-incidents/{id}:
+    get:
+      summary: Fetch full Drift Diagnosis Workbench detail including baseline signatures, observed failure, Stage 2 similarity triage, and tenant diagnostic_context
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Drift incident detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriftIncidentDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/drift:
+    get:
+      summary: List drift incidents for a specific quarantine record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Drift incidents for the quarantine record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DriftIncidentSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/drift/{incident_id}/claim:
+    post:
+      summary: Claim an open drift incident for diagnosis (transitions DRIFT_DETECTED -> DIAGNOSING)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: incident_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Updated drift incident detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriftIncidentDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/quarantines/{id}/drift/{incident_id}/resolve:
+    post:
+      summary: Resolve a drift incident via append_signature, escalate_regression, or link_fix_pr
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: incident_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveDriftIncidentRequest"
+      responses:
+        "200":
+          description: Resolved drift incident detail and optional triggered burn-in rerun
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveDriftIncidentResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
 
 components:
   securitySchemes:
@@ -1524,3 +1707,233 @@ components:
           type: array
           items:
             type: string
+
+    DriftVerdict:
+      type: string
+      enum: [SAME_FAILURE_SIGNATURE, NEW_FAILURE_SIGNATURE, UNCERTAIN]
+
+    DriftDiagnosisStatus:
+      type: string
+      enum: [OPEN, DIAGNOSING, RESOLVED, AUTO_ALIASED]
+
+    DriftResolutionAction:
+      type: string
+      enum: [append_signature, escalate_regression, link_fix_pr]
+
+    DriftIncidentSummary:
+      type: object
+      required:
+        - id
+        - org_id
+        - repo_id
+        - repo_github_full_name
+        - quarantine_record_id
+        - test_spec_id
+        - trigger_result_id
+        - suite
+        - file_path
+        - canonical_name
+        - variant_key
+        - spec_current_state
+        - quarantine_status
+        - enforcement_mode
+        - reason_summary
+        - owner_handle
+        - observed_hash
+        - observed_error_type
+        - observed_normalized_message
+        - observed_stack_anchor
+        - observed_failed_locator
+        - judge_model
+        - llm_verdict
+        - confidence
+        - explanation
+        - diagnosis_status
+        - assigned_actor
+        - resolution_notes
+        - fix_pr_url
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        repo_github_full_name:
+          type: string
+        quarantine_record_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        trigger_result_id:
+          type: string
+          format: uuid
+        suite:
+          type: string
+        file_path:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        spec_current_state:
+          $ref: "#/components/schemas/SpecState"
+        quarantine_status:
+          $ref: "#/components/schemas/SpecState"
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        reason_summary:
+          type: string
+        owner_handle:
+          type: string
+        observed_hash:
+          type: string
+        observed_error_type:
+          type: string
+        observed_normalized_message:
+          type: string
+        observed_stack_anchor:
+          type: array
+          items:
+            type: string
+        observed_failed_locator:
+          type: string
+        closest_signature_id:
+          type: [string, "null"]
+          format: uuid
+        vector_similarity:
+          type: [number, "null"]
+        embedding_model:
+          type: [string, "null"]
+        judge_model:
+          type: string
+        llm_verdict:
+          $ref: "#/components/schemas/DriftVerdict"
+        confidence:
+          type: number
+        explanation:
+          type: string
+        diagnosis_status:
+          $ref: "#/components/schemas/DriftDiagnosisStatus"
+        assigned_actor:
+          type: string
+        resolution_action:
+          type: [string, "null"]
+        resolution_notes:
+          type: string
+        fix_pr_url:
+          type: string
+        resolved_by_actor:
+          type: [string, "null"]
+        resolved_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DriftObservedResult:
+      type: object
+      required:
+        - test_run_id
+        - trigger_result_id
+        - run_type
+        - branch
+        - commit_sha
+        - raw_error_type
+        - raw_error_message
+        - raw_stack_trace
+        - raw_failed_locator
+        - artifact_urls
+        - diagnostic_context
+        - duration_ms
+        - retry_count
+        - observed_at
+      properties:
+        test_run_id:
+          type: string
+          format: uuid
+        trigger_result_id:
+          type: string
+          format: uuid
+        run_type:
+          type: string
+        github_run_id:
+          type: [string, "null"]
+        branch:
+          type: string
+        commit_sha:
+          type: string
+        pr_number:
+          type: [integer, "null"]
+        raw_error_type:
+          type: string
+        raw_error_message:
+          type: string
+        raw_stack_trace:
+          type: string
+        raw_failed_locator:
+          type: string
+        artifact_urls:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        diagnostic_context:
+          type: object
+          additionalProperties: true
+        duration_ms:
+          type: integer
+        retry_count:
+          type: integer
+        observed_at:
+          type: string
+          format: date-time
+
+    DriftIncidentDetail:
+      allOf:
+        - $ref: "#/components/schemas/DriftIncidentSummary"
+        - type: object
+          required: [baseline_signatures, observed_result]
+          properties:
+            baseline_signatures:
+              type: array
+              items:
+                $ref: "#/components/schemas/FailureSignature"
+            observed_result:
+              $ref: "#/components/schemas/DriftObservedResult"
+
+    ResolveDriftIncidentRequest:
+      type: object
+      required: [action]
+      properties:
+        action:
+          $ref: "#/components/schemas/DriftResolutionAction"
+        notes:
+          type: string
+        fix_pr_url:
+          type: string
+          description: Required GitHub pull request URL matching this repository (https://github.com/{owner}/{repo}/pull/{number}) when action is link_fix_pr
+        trigger_burn_in:
+          type: boolean
+          default: false
+          description: Opt-in flag for link_fix_pr to immediately enqueue BURN_IN on default_branch ONLY when the linked fix PR is already merged (fails closed with 503 if job queue is unavailable)
+
+    ResolveDriftIncidentResponse:
+      type: object
+      required: [incident]
+      properties:
+        incident:
+          $ref: "#/components/schemas/DriftIncidentDetail"
+        rerun_job:
+          $ref: "#/components/schemas/RerunJob"

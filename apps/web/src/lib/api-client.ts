@@ -2,10 +2,15 @@ import type {
   APIErrorPayload,
   APIKey,
   CreateAPIKeyResponse,
+  DriftDiagnosisStatus,
+  DriftIncidentDetail,
+  DriftIncidentSummary,
+  DriftResolutionAction,
   EnforcementMode,
   Organization,
   QuarantineDetail,
   Repository,
+  ResolveDriftIncidentResponse,
   ResolvedPolicySnapshot,
   SpecState,
   TestSpecDetail,
@@ -88,6 +93,9 @@ export const platformAPI = {
     return request<{ items: QuarantineDetail[] }>(`v1/quarantines${suffix}`);
   },
 
+  getQuarantine: (id: string) =>
+    request<QuarantineDetail>(`v1/quarantines/${encodeURIComponent(id)}`),
+
   createQuarantine: (body: {
     action?: 'quarantine' | 'propose';
     test_spec_id?: string;
@@ -148,4 +156,61 @@ export const platformAPI = {
   },
 
   getSpecDetail: (id: string) => request<TestSpecDetail>(`v1/specs/${id}`),
+
+  listDriftIncidents: (params?: {
+    repo_id?: string;
+    quarantine_record_id?: string;
+    status?: DriftDiagnosisStatus;
+    active_only?: boolean;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    if (params?.quarantine_record_id) qs.set('quarantine_record_id', params.quarantine_record_id);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.active_only) qs.set('active_only', 'true');
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      items: DriftIncidentSummary[];
+      has_more: boolean;
+      next_offset: number | null;
+    }>(`v1/drift-incidents${suffix}`);
+  },
+
+  getDriftIncident: (id: string) =>
+    request<DriftIncidentDetail>(`v1/drift-incidents/${encodeURIComponent(id)}`),
+
+  listDriftByQuarantine: (recordId: string) =>
+    request<{ items: DriftIncidentSummary[] }>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/drift`,
+    ),
+
+  claimDriftIncident: (recordId: string, incidentId: string) =>
+    request<DriftIncidentDetail>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/drift/${encodeURIComponent(incidentId)}/claim`,
+      {
+        method: 'POST',
+      },
+    ),
+
+  resolveDriftIncident: (
+    recordId: string,
+    incidentId: string,
+    body: {
+      action: DriftResolutionAction;
+      notes?: string;
+      fix_pr_url?: string;
+      trigger_burn_in?: boolean;
+    },
+  ) =>
+    request<ResolveDriftIncidentResponse>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/drift/${encodeURIComponent(incidentId)}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
 };

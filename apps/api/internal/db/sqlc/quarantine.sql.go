@@ -332,6 +332,7 @@ SELECT
     qr.resolved_at,
     qr.last_confirmed_at,
     qr.consecutive_passes,
+    qr.recovery_cycle,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -368,6 +369,7 @@ type GetQuarantineDetailByIDRow struct {
 	ResolvedAt        *time.Time  `json:"resolved_at"`
 	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
 	ConsecutivePasses int32       `json:"consecutive_passes"`
+	RecoveryCycle     int32       `json:"recovery_cycle"`
 	CreatedAt         time.Time   `json:"created_at"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 	RepoID            uuid.UUID   `json:"repo_id"`
@@ -398,6 +400,7 @@ func (q *Queries) GetQuarantineDetailByID(ctx context.Context, arg GetQuarantine
 		&i.ResolvedAt,
 		&i.LastConfirmedAt,
 		&i.ConsecutivePasses,
+		&i.RecoveryCycle,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.RepoID,
@@ -925,6 +928,7 @@ SELECT
     qr.resolved_at,
     qr.last_confirmed_at,
     qr.consecutive_passes,
+    qr.recovery_cycle,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -969,6 +973,7 @@ type ListQuarantinesRow struct {
 	ResolvedAt        *time.Time  `json:"resolved_at"`
 	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
 	ConsecutivePasses int32       `json:"consecutive_passes"`
+	RecoveryCycle     int32       `json:"recovery_cycle"`
 	CreatedAt         time.Time   `json:"created_at"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 	RepoID            uuid.UUID   `json:"repo_id"`
@@ -1010,6 +1015,7 @@ func (q *Queries) ListQuarantines(ctx context.Context, arg ListQuarantinesParams
 			&i.ResolvedAt,
 			&i.LastConfirmedAt,
 			&i.ConsecutivePasses,
+			&i.RecoveryCycle,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.RepoID,
@@ -1047,6 +1053,7 @@ SELECT
     qr.resolved_at,
     qr.last_confirmed_at,
     qr.consecutive_passes,
+    qr.recovery_cycle,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -1084,6 +1091,7 @@ type ListQuarantinesBySpecIDRow struct {
 	ResolvedAt        *time.Time  `json:"resolved_at"`
 	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
 	ConsecutivePasses int32       `json:"consecutive_passes"`
+	RecoveryCycle     int32       `json:"recovery_cycle"`
 	CreatedAt         time.Time   `json:"created_at"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 	RepoID            uuid.UUID   `json:"repo_id"`
@@ -1120,6 +1128,7 @@ func (q *Queries) ListQuarantinesBySpecID(ctx context.Context, arg ListQuarantin
 			&i.ResolvedAt,
 			&i.LastConfirmedAt,
 			&i.ConsecutivePasses,
+			&i.RecoveryCycle,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.RepoID,

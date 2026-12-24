@@ -485,12 +485,16 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "active_rerun_exists", err.Error())
 	case errors.Is(err, quarantine.ErrDuplicateRerunExecution):
 		writeError(w, http.StatusConflict, "duplicate_rerun_execution", err.Error())
+	case errors.Is(err, quarantine.ErrDriftIncidentAlreadyResolved):
+		writeError(w, http.StatusConflict, "drift_incident_already_resolved", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "job_queue_unavailable", err.Error())
 	case errors.Is(err, quarantine.ErrValidation),
 		errors.Is(err, quarantine.ErrInvalidState),
 		errors.Is(err, quarantine.ErrInvalidEnforcementMode),
-		errors.Is(err, quarantine.ErrInvalidRerunMode):
+		errors.Is(err, quarantine.ErrInvalidRerunMode),
+		errors.Is(err, quarantine.ErrInvalidDriftAction),
+		errors.Is(err, quarantine.ErrInvalidDriftStatus):
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 	default:
 		slog.Error("unhandled domain error", "error", err)

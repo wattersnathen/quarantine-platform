@@ -189,3 +189,95 @@ export interface TestSpecDetail {
   quarantine_history: QuarantineDetail[];
   recent_results: SpecRunResult[];
 }
+
+export type DriftVerdict =
+  | 'SAME_FAILURE_SIGNATURE'
+  | 'NEW_FAILURE_SIGNATURE'
+  | 'UNCERTAIN';
+
+export type DriftDiagnosisStatus = 'OPEN' | 'DIAGNOSING' | 'RESOLVED' | 'AUTO_ALIASED';
+
+export type DriftResolutionAction =
+  | 'append_signature'
+  | 'escalate_regression'
+  | 'link_fix_pr';
+
+export interface DriftIncidentSummary {
+  id: string;
+  org_id: string;
+  repo_id: string;
+  repo_github_full_name: string;
+  quarantine_record_id: string;
+  test_spec_id: string;
+  trigger_result_id: string;
+  suite: string;
+  file_path: string;
+  canonical_name: string;
+  variant_key: string;
+  spec_current_state: SpecState;
+  quarantine_status: SpecState;
+  enforcement_mode: EnforcementMode;
+  reason_summary: string;
+  owner_handle: string;
+  observed_hash: string;
+  observed_error_type: string;
+  observed_normalized_message: string;
+  observed_stack_anchor: string[];
+  observed_failed_locator: string;
+  closest_signature_id: string | null;
+  vector_similarity: number | null;
+  embedding_model: string | null;
+  judge_model: string;
+  llm_verdict: DriftVerdict;
+  confidence: number;
+  explanation: string;
+  diagnosis_status: DriftDiagnosisStatus;
+  assigned_actor: string;
+  resolution_action: string | null;
+  resolution_notes: string;
+  fix_pr_url: string;
+  resolved_by_actor: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DriftObservedResult {
+  test_run_id: string;
+  trigger_result_id: string;
+  run_type: string;
+  github_run_id: string | null;
+  branch: string;
+  commit_sha: string;
+  pr_number: number | null;
+  raw_error_type: string;
+  raw_error_message: string;
+  raw_stack_trace: string;
+  raw_failed_locator: string;
+  artifact_urls: Array<Record<string, unknown>>;
+  diagnostic_context: Record<string, unknown>;
+  duration_ms: number;
+  retry_count: number;
+  observed_at: string;
+}
+
+export interface DriftIncidentDetail extends DriftIncidentSummary {
+  baseline_signatures: FailureSignature[];
+  observed_result: DriftObservedResult;
+}
+
+export interface RerunJobSummary {
+  id: string;
+  mode: 'HEARTBEAT' | 'BURN_IN' | 'DIAGNOSE';
+  status: string;
+  target_iterations: number;
+  passed_iterations: number;
+  failed_iterations: number;
+  ref: string;
+  created_at: string;
+}
+
+export interface ResolveDriftIncidentResponse {
+  incident: DriftIncidentDetail;
+  rerun_job?: RerunJobSummary;
+}
