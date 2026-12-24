@@ -211,6 +211,22 @@ func (q *Queries) CreateDriftIncident(ctx context.Context, arg CreateDriftIncide
 }
 
 const findSimilarFailureSignatures = `-- name: FindSimilarFailureSignatures :many
+WITH record_sigs AS MATERIALIZED (
+    SELECT
+        id,
+        structural_hash,
+        error_type,
+        normalized_message,
+        stack_anchor,
+        failed_locator,
+        is_primary,
+        embedding_1536
+    FROM failure_signatures
+    WHERE org_id = $1
+      AND quarantine_record_id = $2
+      AND embedding_1536 IS NOT NULL
+      AND embedding_model = $4
+)
 SELECT
     id,
     structural_hash,
@@ -220,11 +236,7 @@ SELECT
     failed_locator,
     is_primary,
     (1.0 - (embedding_1536 <=> $3))::double precision AS cosine_similarity
-FROM failure_signatures
-WHERE org_id = $1
-  AND quarantine_record_id = $2
-  AND embedding_1536 IS NOT NULL
-  AND embedding_model = $4
+FROM record_sigs
 ORDER BY embedding_1536 <=> $3 ASC
 LIMIT $5
 `
@@ -248,6 +260,9 @@ type FindSimilarFailureSignaturesRow struct {
 	CosineSimilarity  float64   `json:"cosine_similarity"`
 }
 
+// Uses a MATERIALIZED CTE filtered strictly by (org_id, quarantine_record_id, embedding_model)
+// via the tenant-leading B-tree index so per-record similarity ranking is always 100% exact
+// and never suffers recall loss from global approximate HNSW post-filtering across tenants.
 func (q *Queries) FindSimilarFailureSignatures(ctx context.Context, arg FindSimilarFailureSignaturesParams) ([]FindSimilarFailureSignaturesRow, error) {
 	rows, err := q.db.Query(ctx, findSimilarFailureSignatures,
 		arg.OrgID,

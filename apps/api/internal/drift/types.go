@@ -113,11 +113,12 @@ type SignatureSnapshot struct {
 }
 
 // ObservedFailureSnapshot describes the newly observed failure that missed Stage 1.
+// Only Stage 1 normalized & redacted fields are transmitted to external LLM judges
+// so raw CI secrets/PII never leave the platform.
 type ObservedFailureSnapshot struct {
 	StructuralHash    string   `json:"structural_hash"`
 	ErrorType         string   `json:"error_type"`
 	NormalizedMessage string   `json:"normalized_message"`
-	RawErrorMessage   string   `json:"raw_error_message"`
 	StackAnchor       []string `json:"stack_anchor"`
 	FailedLocator     string   `json:"failed_locator"`
 }

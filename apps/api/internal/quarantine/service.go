@@ -1053,13 +1053,14 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		// 2. Pre-evaluate every observation server-side so test_runs is written with the
 		// authoritative ci_verdict in the same atomic transaction.
 		type evaluatedObs struct {
-			obs                report.TestObservation
-			spec               sqlcdb.TestSpec
-			effectiveOutcome   string
-			structuralHash     pgtype.Text
-			fp                 *fingerprint.Stage1Fingerprint
-			quarantineRecordID *uuid.UUID
-			fingerprintMiss    bool
+			obs                 report.TestObservation
+			spec                sqlcdb.TestSpec
+			effectiveOutcome    string
+			structuralHash      pgtype.Text
+			fp                  *fingerprint.Stage1Fingerprint
+			quarantineRecordID  *uuid.UUID
+			originRecoveryCycle int32
+			fingerprintMiss     bool
 		}
 
 		evaluated := make([]evaluatedObs, 0, len(in.Observations))
@@ -1224,6 +1225,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				case activeRec != nil && IsActiveQuarantineState(specState):
 					recID := activeRec.ID
 					ev.quarantineRecordID = &recID
+					ev.originRecoveryCycle = activeRec.RecoveryCycle
 					failedQuarantinedRecs[activeRec.ID] = true
 					matched, err := q.HasMatchingFailureSignature(ctx, sqlcdb.HasMatchingFailureSignatureParams{
 						OrgID:              tc.OrgID,
@@ -1407,14 +1409,17 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					return err
 				}
 
-				// Stage 2 async drift triage (Invariants #9 & #12):
+				// Stage 2 async drift triage (Invariants #9, #12, #23, #24):
 				// On Stage 1 fingerprint miss for an actively quarantined spec, atomically enqueue
-				// DriftClassifyArgs on River inside this same WithTenantTx (zero synchronous LLM/embed calls).
-				if ev.fingerprintMiss && ev.quarantineRecordID != nil && s.hasJobInserter() {
+				// DriftClassifyArgs with OriginRecoveryCycle inside this same WithTenantTx
+				// (failing closed with ErrJobQueueUnavailable if the queue is unconfigured).
+				if ev.fingerprintMiss && ev.quarantineRecordID != nil {
+					originCycle := ev.originRecoveryCycle
 					if err := s.enqueueTx(ctx, tx, DriftClassifyArgs{
-						OrgID:              tc.OrgID,
-						QuarantineRecordID: *ev.quarantineRecordID,
-						TestRunResultID:    resRow.ID,
+						OrgID:               tc.OrgID,
+						QuarantineRecordID:  *ev.quarantineRecordID,
+						TestRunResultID:     resRow.ID,
+						OriginRecoveryCycle: &originCycle,
 					}, nil); err != nil {
 						return fmt.Errorf("enqueue drift classify job: %w", err)
 					}

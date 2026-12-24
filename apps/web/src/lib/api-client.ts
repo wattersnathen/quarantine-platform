@@ -93,6 +93,9 @@ export const platformAPI = {
     return request<{ items: QuarantineDetail[] }>(`v1/quarantines${suffix}`);
   },
 
+  getQuarantine: (id: string) =>
+    request<QuarantineDetail>(`v1/quarantines/${encodeURIComponent(id)}`),
+
   createQuarantine: (body: {
     action?: 'quarantine' | 'propose';
     test_spec_id?: string;

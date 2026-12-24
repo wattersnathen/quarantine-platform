@@ -31,11 +31,13 @@ const (
 )
 
 // DriftClassifyArgs carries tenant-scoped identity for asynchronous Stage 2 drift classification.
-// Unique by args so duplicate enqueues for the same trigger result collapse cleanly.
+// Unique by (org_id, quarantine_record_id, test_run_result_id) so duplicate enqueues collapse cleanly,
+// and carries OriginRecoveryCycle so delayed/retried jobs can never cancel a newer recovery cycle's Burn-In.
 type DriftClassifyArgs struct {
-	OrgID              uuid.UUID `json:"org_id" river:"unique"`
-	QuarantineRecordID uuid.UUID `json:"quarantine_record_id" river:"unique"`
-	TestRunResultID    uuid.UUID `json:"test_run_result_id" river:"unique"`
+	OrgID               uuid.UUID `json:"org_id" river:"unique"`
+	QuarantineRecordID  uuid.UUID `json:"quarantine_record_id" river:"unique"`
+	TestRunResultID     uuid.UUID `json:"test_run_result_id" river:"unique"`
+	OriginRecoveryCycle *int32    `json:"origin_recovery_cycle,omitempty"`
 }
 
 func (DriftClassifyArgs) Kind() string { return JobKindDriftClassify }
@@ -78,12 +80,14 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 
 	// Step 1: Short tenant-scoped read transaction (FORCE ROW LEVEL SECURITY).
 	var (
-		resRow       sqlcdb.GetTestRunResultForDriftRow
-		recDetail    sqlcdb.GetQuarantineDetailByIDRow
-		signatures   []sqlcdb.ListFailureSignaturesForDriftByRecordRow
-		alreadyDone  bool
-		observedFP   fingerprint.Stage1Fingerprint
-		observedHash string
+		resRow        sqlcdb.GetTestRunResultForDriftRow
+		recDetail     sqlcdb.GetQuarantineDetailByIDRow
+		signatures    []sqlcdb.ListFailureSignaturesForDriftByRecordRow
+		alreadyDone   bool
+		observedFP    fingerprint.Stage1Fingerprint
+		observedHash  string
+		expectedCycle int32
+		readState     State
 	)
 	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		// Idempotency check: if an incident already exists for trigger_result_id, succeed cleanly.
@@ -130,6 +134,18 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			alreadyDone = true
 			return nil
 		}
+
+		// Recovery-cycle boundary check (Invariant #24): if a newer recovery cycle has already
+		// started since this failure was ingested, discard this stale classification cleanly.
+		expectedCycle = recDetail.RecoveryCycle
+		if job.Args.OriginRecoveryCycle != nil {
+			expectedCycle = *job.Args.OriginRecoveryCycle
+			if recDetail.RecoveryCycle != expectedCycle {
+				alreadyDone = true
+				return nil
+			}
+		}
+		readState = State(recDetail.Status)
 
 		observedFP = fingerprint.ComputeStage1(fingerprint.FailureInput{
 			ErrorType:     resRow.ErrorType,
@@ -193,14 +209,15 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 
 	// Step 2a: Optional outbound embeddings strictly outside any DB transaction (Invariant #12).
 	var (
-		obsEmbedding   []float32
-		embeddingModel string
-		simBySigID     = make(map[uuid.UUID]float64)
-		closestSigID   *uuid.UUID
-		closestSim     *float64
+		obsEmbedding       []float32
+		embeddingModel     string
+		simBySigID         = make(map[uuid.UUID]float64)
+		closestSigID       *uuid.UUID
+		closestSim         *float64
+		embedderConfigured = w.embedder != nil && strings.TrimSpace(w.embedder.Model()) != ""
 	)
 
-	if w.embedder != nil && strings.TrimSpace(w.embedder.Model()) != "" {
+	if embedderConfigured {
 		embModel := strings.TrimSpace(w.embedder.Model())
 		type backfilledEmb struct {
 			sigID uuid.UUID
@@ -227,12 +244,12 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 					embedFailedNonRetryable = true
 					break
 				}
-				if drift.IsRetryable(embErr) {
+				if drift.IsRetryable(embErr) && job.Attempt < job.MaxAttempts {
 					return embErr
 				}
 				if w.logger != nil {
-					w.logger.Warn("non-retryable baseline embedding error; proceeding to judge without vectors",
-						"org_id", job.Args.OrgID, "error", embErr)
+					logSanitizedProviderError(w.logger, "baseline embedding unavailable; proceeding without vectors",
+						job.Args.OrgID, recDetail.ID, embErr, job.Attempt, job.MaxAttempts)
 				}
 				embedFailedNonRetryable = true
 				break
@@ -253,12 +270,12 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				vec, embErr := w.embedder.Embed(ctx, obsText)
 				if embErr != nil {
 					if !errors.Is(embErr, drift.ErrNotConfigured) {
-						if drift.IsRetryable(embErr) {
+						if drift.IsRetryable(embErr) && job.Attempt < job.MaxAttempts {
 							return embErr
 						}
 						if w.logger != nil {
-							w.logger.Warn("non-retryable observed embedding error; proceeding to judge without vectors",
-								"org_id", job.Args.OrgID, "error", embErr)
+							logSanitizedProviderError(w.logger, "observed embedding unavailable; proceeding without vectors",
+								job.Args.OrgID, recDetail.ID, embErr, job.Attempt, job.MaxAttempts)
 						}
 					}
 				} else if len(vec) == drift.EmbeddingDimensions {
@@ -349,7 +366,6 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			StructuralHash:    observedHash,
 			ErrorType:         observedFP.ErrorType,
 			NormalizedMessage: observedFP.NormalizedMessage,
-			RawErrorMessage:   resRow.ErrorMessage,
 			StackAnchor:       observedFP.StackAnchor,
 			FailedLocator:     observedFP.FailedLocator,
 		},
@@ -364,32 +380,43 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 	verdict, judgeErr := judge.Classify(ctx, driftInput)
 	var cancelAfterPersist error
 	if judgeErr != nil {
-		if drift.IsRetryable(judgeErr) {
+		isRetryable := drift.IsRetryable(judgeErr)
+		if isRetryable && job.Attempt < job.MaxAttempts {
 			return judgeErr
 		}
-		// Log full provider error server-side only; NEVER persist raw upstream HTTP bodies
-		// into tenant-visible drift_incidents.explanation.
+		// Log ONLY sanitized error metadata server-side (never raw upstream HTTP bodies that
+		// could echo tenant failure evidence into operational logs).
 		if w.logger != nil {
-			w.logger.Warn("non-retryable Stage 2 drift judge failure",
-				"org_id", job.Args.OrgID,
-				"quarantine_record_id", recDetail.ID,
-				"error", judgeErr,
-			)
+			logSanitizedProviderError(w.logger, "Stage 2 drift judge failed; persisting UNCERTAIN incident for human review",
+				job.Args.OrgID, recDetail.ID, judgeErr, job.Attempt, job.MaxAttempts)
 		}
-		sanitized := "Stage 2 drift judge encountered a non-retryable provider error; flagged for human review."
 		var ce *drift.ClassifyError
-		if errors.As(judgeErr, &ce) && ce.StatusCode > 0 {
-			sanitized = fmt.Sprintf("Stage 2 drift judge encountered a non-retryable provider error (HTTP %d); flagged for human review.", ce.StatusCode)
+		statusCode := 0
+		if errors.As(judgeErr, &ce) {
+			statusCode = ce.StatusCode
 		}
-		// Non-retryable provider failure (e.g. 401/400): fail safe into UNCERTAIN incident for
-		// human Workbench triage rather than silently dropping drift; persist BEFORE JobCancel (Invariant #24).
+		var sanitized string
+		switch {
+		case isRetryable && statusCode > 0:
+			sanitized = fmt.Sprintf("Stage 2 drift judge remained unavailable after %d attempts (HTTP %d); flagged for human review.", job.Attempt, statusCode)
+		case isRetryable:
+			sanitized = fmt.Sprintf("Stage 2 drift judge remained unavailable after %d attempts; flagged for human review.", job.Attempt)
+		case statusCode > 0:
+			sanitized = fmt.Sprintf("Stage 2 drift judge encountered a non-retryable provider error (HTTP %d); flagged for human review.", statusCode)
+		default:
+			sanitized = "Stage 2 drift judge encountered a non-retryable provider error; flagged for human review."
+		}
+		// Fail safe into an UNCERTAIN incident for human Workbench triage rather than silently
+		// dropping drift on non-retryable errors OR exhausted retry budgets; persist BEFORE JobCancel (Invariant #24).
 		verdict = drift.JudgeVerdict{
 			Verdict:     drift.VerdictUncertain,
 			Confidence:  0.0,
 			DiffSummary: sanitized,
 			Model:       judge.Model(),
 		}
-		cancelAfterPersist = judgeErr
+		if !isRetryable {
+			cancelAfterPersist = judgeErr
+		}
 	}
 	if !drift.ValidVerdict(verdict.Verdict) {
 		verdict.Verdict = drift.VerdictUncertain
@@ -408,14 +435,25 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 	if threshold <= 0 || threshold > 1 {
 		threshold = drift.DefaultAutoAliasConfidence
 	}
-	simMeetsFloor := closestSim == nil || *closestSim >= drift.DefaultAutoAliasMinSimilarity
+	// Fail-closed similarity floor: when an embedder is configured and baseline signatures exist,
+	// require actual pgvector cosine similarity evidence >= 0.70 before auto-aliasing.
+	simRequired := embedderConfigured && len(signatures) > 0
+	simMeetsFloor := (!simRequired && closestSim == nil) || (closestSim != nil && *closestSim >= drift.DefaultAutoAliasMinSimilarity)
 	autoAlias := verdict.Verdict == drift.VerdictSameFailureSignature && verdict.Confidence >= threshold && simMeetsFloor
 	if verdict.Verdict == drift.VerdictSameFailureSignature && verdict.Confidence >= threshold && !simMeetsFloor {
-		verdict.DiffSummary = truncateError(
-			fmt.Sprintf("%s [Auto-alias withheld: pgvector cosine similarity %.2f is below minimum floor %.2f; flagged for human Workbench review.]",
-				verdict.DiffSummary, *closestSim, drift.DefaultAutoAliasMinSimilarity),
-			2000,
-		)
+		if closestSim == nil {
+			verdict.DiffSummary = truncateError(
+				fmt.Sprintf("%s [Auto-alias withheld: required pgvector similarity evidence was unavailable; flagged for human Workbench review.]",
+					verdict.DiffSummary),
+				2000,
+			)
+		} else {
+			verdict.DiffSummary = truncateError(
+				fmt.Sprintf("%s [Auto-alias withheld: pgvector cosine similarity %.2f is below minimum floor %.2f; flagged for human Workbench review.]",
+					verdict.DiffSummary, *closestSim, drift.DefaultAutoAliasMinSimilarity),
+				2000,
+			)
+		}
 	}
 
 	// Step 3: Short tenant-scoped write transaction enforcing canonical lock order,
@@ -443,6 +481,16 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			return err
 		}
 		if rec.ResolvedAt != nil || State(rec.Status) == StateRegressionEscalated {
+			return nil
+		}
+
+		// Recovery-cycle boundary guard (Invariant #24): if a newer recovery cycle (e.g. fix PR
+		// linked or passive recovery started) began after this failure was ingested/read, reject
+		// this stale write so pre-fix evidence can NEVER cancel a newer Burn-In or re-open drift.
+		if rec.RecoveryCycle != expectedCycle {
+			return nil
+		}
+		if readState != StateCandidateRecovery && State(rec.Status) == StateCandidateRecovery {
 			return nil
 		}
 
@@ -730,6 +778,23 @@ func clampSimilarity(v float64) float64 {
 		return -1.0
 	}
 	return v
+}
+
+func logSanitizedProviderError(logger *slog.Logger, msg string, orgID, recordID uuid.UUID, err error, attempt, maxAttempts int) {
+	statusCode := 0
+	retryable := drift.IsRetryable(err)
+	var ce *drift.ClassifyError
+	if errors.As(err, &ce) {
+		statusCode = ce.StatusCode
+	}
+	logger.Warn(msg,
+		"org_id", orgID,
+		"quarantine_record_id", recordID,
+		"status_code", statusCode,
+		"retryable", retryable,
+		"attempt", attempt,
+		"max_attempts", maxAttempts,
+	)
 }
 
 // compile-time check that policy package remains referenced for ResolvedPolicySnapshot provenance.

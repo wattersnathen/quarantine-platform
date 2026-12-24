@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -500,6 +501,14 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 			return err
 		}
 
+		// For link_fix_pr, bind the PR URL strictly to this repository's GitHub pull request path
+		// so operators/agents cannot attach arbitrary unrelated URLs or another repository's PR.
+		if in.Action == DriftActionLinkFixPR {
+			if err := validateRepoFixPRURL(fixPRURL, repoRow.GithubFullName); err != nil {
+				return fmt.Errorf("%w: fix_pr_url %v", ErrValidation, err)
+			}
+		}
+
 		// Ensure state machine path DRIFT_DETECTED -> DIAGNOSING -> <target> is always respected.
 		if State(rec.Status) == StateDriftDetected {
 			if err := ValidateTransition(StateDriftDetected, StateDiagnosing, tc); err != nil {
@@ -645,58 +654,54 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 			}
 		}
 
-		// Optionally trigger Burn-In verification atomically inside the same WithTenantTx
-		// when linking a fix PR (defaults to true when River queue is configured).
+		// Trigger Burn-In verification ONLY when explicitly opted in via trigger_burn_in=true
+		// (confirming the linked fix PR is already merged on the repository's default_branch).
+		// When requested, NEVER silently skip on a missing job queue — createRerunInTx fails
+		// closed with ErrJobQueueUnavailable (503) and rolls back this transaction.
 		var rerunDTO *RerunJobDTO
-		if in.Action == DriftActionLinkFixPR {
-			shouldTrigger := s.hasJobInserter()
-			if in.TriggerBurnIn != nil {
-				shouldTrigger = *in.TriggerBurnIn
+		if in.Action == DriftActionLinkFixPR && in.TriggerBurnIn != nil && *in.TriggerBurnIn {
+			if rec.RecoveryCycle > 0 {
+				if err := q.CancelStaleActiveBurnInJobs(ctx, sqlcdb.CancelStaleActiveBurnInJobsParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					RecoveryCycle:      rec.RecoveryCycle - 1,
+				}); err != nil {
+					return err
+				}
 			}
-			if shouldTrigger {
-				if rec.RecoveryCycle > 0 {
-					if err := q.CancelStaleActiveBurnInJobs(ctx, sqlcdb.CancelStaleActiveBurnInJobsParams{
+			defaultBranch := strings.TrimSpace(repoRow.DefaultBranch)
+			if defaultBranch == "" {
+				defaultBranch = "main"
+			}
+			jobRow, err := s.createRerunInTx(ctx, q, tx, tc, createRerunTxParams{
+				RepoID:             spec.RepoID,
+				QuarantineRecordID: rec.ID,
+				TestSpecID:         spec.ID,
+				Mode:               RerunModeBurnIn,
+				TriggerReason:      "drift_fix_pr_linked",
+				Ref:                defaultBranch,
+				RecoveryCycle:      rec.RecoveryCycle,
+				TargetIterations:   int32(resolvedPolicy.Effective.BurnInRuns),
+				ResolvedPolicy:     resolvedPolicy,
+			})
+			if err != nil {
+				if errors.Is(err, ErrActiveRerunExists) {
+					existing, gErr := q.GetActiveRerunJobByRecordAndMode(ctx, sqlcdb.GetActiveRerunJobByRecordAndModeParams{
 						OrgID:              tc.OrgID,
 						QuarantineRecordID: rec.ID,
-						RecoveryCycle:      rec.RecoveryCycle - 1,
-					}); err != nil {
-						return err
+						Mode:               string(RerunModeBurnIn),
+					})
+					if gErr != nil {
+						return gErr
 					}
-				}
-				defaultBranch := strings.TrimSpace(repoRow.DefaultBranch)
-				if defaultBranch == "" {
-					defaultBranch = "main"
-				}
-				jobRow, err := s.createRerunInTx(ctx, q, tx, tc, createRerunTxParams{
-					RepoID:             spec.RepoID,
-					QuarantineRecordID: rec.ID,
-					TestSpecID:         spec.ID,
-					Mode:               RerunModeBurnIn,
-					TriggerReason:      "drift_fix_pr_linked",
-					Ref:                defaultBranch,
-					RecoveryCycle:      rec.RecoveryCycle,
-					TargetIterations:   int32(resolvedPolicy.Effective.BurnInRuns),
-					ResolvedPolicy:     resolvedPolicy,
-				})
-				if err != nil {
-					if errors.Is(err, ErrActiveRerunExists) {
-						existing, gErr := q.GetActiveRerunJobByRecordAndMode(ctx, sqlcdb.GetActiveRerunJobByRecordAndModeParams{
-							OrgID:              tc.OrgID,
-							QuarantineRecordID: rec.ID,
-							Mode:               string(RerunModeBurnIn),
-						})
-						if gErr != nil {
-							return gErr
-						}
-						dto := toRerunJobDTO(existing)
-						rerunDTO = &dto
-					} else {
-						return err
-					}
-				} else {
-					dto := toRerunJobDTO(jobRow)
+					dto := toRerunJobDTO(existing)
 					rerunDTO = &dto
+				} else {
+					return err
 				}
+			} else {
+				dto := toRerunJobDTO(jobRow)
+				rerunDTO = &dto
 			}
 		}
 
@@ -923,6 +928,38 @@ func validateHTTPSURL(raw string) error {
 	}
 	if u.User != nil {
 		return errors.New("must not embed user credentials")
+	}
+	return nil
+}
+
+// validateRepoFixPRURL ensures fix_pr_url points to a pull request on this exact repository
+// (https://github.com/{owner}/{repo}/pull/{number}) with no query/fragment/credentials.
+func validateRepoFixPRURL(raw, repoFullName string) error {
+	if err := validateHTTPSURL(raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("must be a valid URL")
+	}
+	if !strings.EqualFold(u.Hostname(), "github.com") || u.Port() != "" {
+		return errors.New("must point to https://github.com")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("must not include query parameters or fragments")
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 4 || !strings.EqualFold(parts[2], "pull") {
+		return errors.New("must match https://github.com/<owner>/<repo>/pull/<number>")
+	}
+	prNum, err := strconv.Atoi(parts[3])
+	if err != nil || prNum <= 0 {
+		return errors.New("must end with a positive pull request number")
+	}
+	expectedRepo := strings.TrimSpace(repoFullName)
+	actualRepo := parts[0] + "/" + parts[1]
+	if expectedRepo != "" && !strings.EqualFold(actualRepo, expectedRepo) {
+		return fmt.Errorf("must reference repository %q (got %q)", expectedRepo, actualRepo)
 	}
 	return nil
 }

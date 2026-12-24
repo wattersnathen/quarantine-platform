@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   Fingerprint,
   Flame,
@@ -17,7 +19,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { ModeBadge, StateBadge } from '@/components/StateBadge';
 import { platformAPI, PlatformAPIError } from '@/lib/api-client';
@@ -27,6 +29,20 @@ import type {
   DriftVerdict,
   FailureSignature,
 } from '@/lib/types';
+
+const PAGE_SIZE = 50;
+
+interface ResolutionDraft {
+  notes: string;
+  fixPrUrl: string;
+  triggerBurnIn: boolean;
+}
+
+const EMPTY_DRAFT: ResolutionDraft = {
+  notes: '',
+  fixPrUrl: '',
+  triggerBurnIn: false,
+};
 
 function safeExternalHttpsUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -86,15 +102,18 @@ export function DriftWorkbenchView({
   const [statusFilter, setStatusFilter] = useState<'ACTIVE' | 'ALL' | DriftDiagnosisStatus>(
     initialIncidentId ? 'ALL' : 'ACTIVE',
   );
+  const [offset, setOffset] = useState<number>(0);
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(
     initialIncidentId ?? null,
   );
   const [selectedBaselineId, setSelectedBaselineId] = useState<string | null>(null);
-  const [notes, setNotes] = useState<string>('');
-  const [fixPrUrl, setFixPrUrl] = useState<string>('');
-  const [triggerBurnIn, setTriggerBurnIn] = useState<boolean>(true);
+  // Scope all resolution form drafts strictly by incident ID so switching incidents or filters
+  // can never submit one incident's PR URL or notes against another incident.
+  const [draftsByIncident, setDraftsByIncident] = useState<Record<string, ResolutionDraft>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  const filterKey = `${selectedRepo}|${initialRecordId ?? ''}|${statusFilter}|${offset}`;
 
   const { data: reposData } = useQuery({
     queryKey: ['repos'],
@@ -108,29 +127,65 @@ export function DriftWorkbenchView({
     error: listError,
     refetch: refetchList,
   } = useQuery({
-    queryKey: ['drift-incidents', selectedRepo, initialRecordId ?? '', statusFilter],
+    queryKey: ['drift-incidents', selectedRepo, initialRecordId ?? '', statusFilter, offset],
     queryFn: () =>
       platformAPI.listDriftIncidents({
         repo_id: selectedRepo || undefined,
         quarantine_record_id: initialRecordId || undefined,
         active_only: statusFilter === 'ACTIVE',
         status: statusFilter !== 'ACTIVE' && statusFilter !== 'ALL' ? statusFilter : undefined,
-        limit: 100,
+        limit: PAGE_SIZE,
+        offset,
       }),
   });
 
   const incidents = listData?.items ?? [];
+  const hasMore = listData?.has_more ?? false;
+  const nextOffset = listData?.next_offset ?? null;
   const activeIncidentId =
     selectedIncidentId ?? (incidents.length > 0 ? incidents[0].id : null);
+
+  // Track latest active selection & filter key in a ref so slow/in-flight mutation callbacks
+  // never clobber a newer user selection, filter change, or draft.
+  const currentViewRef = useRef({ activeIncidentId, filterKey });
+  useEffect(() => {
+    currentViewRef.current = { activeIncidentId, filterKey };
+  }, [activeIncidentId, filterKey]);
+
+  const currentDraft: ResolutionDraft =
+    (activeIncidentId ? draftsByIncident[activeIncidentId] : undefined) ?? EMPTY_DRAFT;
+
+  const updateCurrentDraft = (patch: Partial<ResolutionDraft>) => {
+    if (!activeIncidentId) return;
+    setDraftsByIncident((prev) => ({
+      ...prev,
+      [activeIncidentId]: {
+        ...(prev[activeIncidentId] ?? EMPTY_DRAFT),
+        ...patch,
+      },
+    }));
+  };
 
   const {
     data: detail,
     isLoading: detailLoading,
     error: detailError,
+    refetch: refetchDetail,
   } = useQuery({
     queryKey: ['drift-incident-detail', activeIncidentId],
     queryFn: () => platformAPI.getDriftIncident(activeIncidentId!),
     enabled: Boolean(activeIncidentId),
+  });
+
+  // Record-level fallback when navigated via /drift?record_id=<id> and no Stage 2 incident exists
+  // (e.g., manual "Flag Drift" transition, pre-00006 record, or classification still pending).
+  const {
+    data: fallbackRecord,
+    refetch: refetchFallbackRecord,
+  } = useQuery({
+    queryKey: ['quarantine-record-fallback', initialRecordId],
+    queryFn: () => platformAPI.getQuarantine(initialRecordId!),
+    enabled: Boolean(initialRecordId) && !listLoading && incidents.length === 0,
   });
 
   const activeBaseline = useMemo<FailureSignature | null>(() => {
@@ -147,13 +202,25 @@ export function DriftWorkbenchView({
   }, [detail, selectedBaselineId]);
 
   const claimMutation = useMutation({
-    mutationFn: ({ recordId, incidentId }: { recordId: string; incidentId: string }) =>
-      platformAPI.claimDriftIncident(recordId, incidentId),
-    onSuccess: async (updated) => {
-      setActionError(null);
-      setActionSuccess(`Claimed diagnosis as ${updated.assigned_actor}.`);
-      setSelectedIncidentId(updated.id);
+    mutationFn: ({
+      recordId,
+      incidentId,
+    }: {
+      recordId: string;
+      incidentId: string;
+      originFilterKey: string;
+    }) => platformAPI.claimDriftIncident(recordId, incidentId),
+    onSuccess: async (updated, vars) => {
+      // Always update cache for the completed incident independently of current selection.
       queryClient.setQueryData(['drift-incident-detail', updated.id], updated);
+      const stillViewingSame =
+        currentViewRef.current.activeIncidentId === vars.incidentId &&
+        currentViewRef.current.filterKey === vars.originFilterKey;
+      if (stillViewingSame) {
+        setActionError(null);
+        setActionSuccess(`Claimed diagnosis as ${updated.assigned_actor}.`);
+        setSelectedIncidentId(updated.id);
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['drift-incidents'] }),
         queryClient.invalidateQueries({ queryKey: ['drift-incident-detail', updated.id] }),
@@ -161,9 +228,22 @@ export function DriftWorkbenchView({
         queryClient.invalidateQueries({ queryKey: ['specs'] }),
       ]);
     },
-    onError: (err) => {
-      setActionSuccess(null);
-      setActionError(err instanceof Error ? err.message : 'Failed to claim drift incident');
+    onError: async (err, vars) => {
+      const stillViewingSame =
+        currentViewRef.current.activeIncidentId === vars.incidentId &&
+        currentViewRef.current.filterKey === vars.originFilterKey;
+      if (stillViewingSame) {
+        setActionSuccess(null);
+        setActionError(err instanceof Error ? err.message : 'Failed to claim drift incident');
+      }
+      // On 409 conflict (e.g., resolved concurrently by another user), refresh detail + list
+      // immediately so obsolete resolution controls clear without unpinning the incident.
+      if (err instanceof PlatformAPIError && err.status === 409) {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['drift-incident-detail', vars.incidentId] }),
+          queryClient.invalidateQueries({ queryKey: ['drift-incidents'] }),
+        ]);
+      }
     },
   });
 
@@ -172,34 +252,59 @@ export function DriftWorkbenchView({
       recordId,
       incidentId,
       action,
+      draft,
     }: {
       recordId: string;
       incidentId: string;
       action: DriftResolutionAction;
+      draft: ResolutionDraft;
+      originFilterKey: string;
     }) =>
       platformAPI.resolveDriftIncident(recordId, incidentId, {
         action,
-        notes: notes.trim() || undefined,
-        fix_pr_url: action === 'link_fix_pr' ? fixPrUrl.trim() : undefined,
-        trigger_burn_in: action === 'link_fix_pr' ? triggerBurnIn : undefined,
+        notes: draft.notes.trim() || undefined,
+        fix_pr_url: action === 'link_fix_pr' ? draft.fixPrUrl.trim() : undefined,
+        trigger_burn_in: action === 'link_fix_pr' ? draft.triggerBurnIn : undefined,
       }),
     onSuccess: async (res, vars) => {
-      setActionError(null);
-      setNotes('');
-      setSelectedIncidentId(res.incident.id);
+      // Always update cache for the completed incident independently of current selection.
       queryClient.setQueryData(['drift-incident-detail', res.incident.id], res.incident);
-      if (vars.action === 'link_fix_pr') {
-        setFixPrUrl('');
-        setActionSuccess(
-          res.rerun_job
-            ? `Linked fix PR and queued ${res.rerun_job.target_iterations}x BURN_IN verification.`
-            : 'Linked fix PR and moved spec to CANDIDATE_RECOVERY.',
-        );
-      } else if (vars.action === 'append_signature') {
-        setActionSuccess('Appended alias signature and returned spec to QUARANTINED.');
-      } else {
-        setActionSuccess('Escalated to REGRESSION_ESCALATED — CI blocking re-enabled.');
+      // Clear only the draft belonging to the resolved incident.
+      setDraftsByIncident((prev) => {
+        if (!(vars.incidentId in prev)) return prev;
+        const next = { ...prev };
+        delete next[vars.incidentId];
+        return next;
+      });
+
+      const stillViewingSame =
+        currentViewRef.current.activeIncidentId === vars.incidentId &&
+        currentViewRef.current.filterKey === vars.originFilterKey;
+
+      if (stillViewingSame) {
+        setActionError(null);
+        setSelectedIncidentId(res.incident.id);
+        if (vars.action === 'link_fix_pr') {
+          setActionSuccess(
+            res.rerun_job
+              ? `Linked fix PR and queued ${res.rerun_job.target_iterations}x BURN_IN verification.`
+              : `Linked fix PR and moved spec to ${res.incident.quarantine_status}. Trigger Burn-In once the fix PR is merged on the default branch.`,
+          );
+        } else if (vars.action === 'append_signature') {
+          if (res.incident.quarantine_status === 'QUARANTINED') {
+            setActionSuccess('Appended alias signature and returned spec to QUARANTINED.');
+          } else {
+            setActionSuccess(
+              `Appended alias signature and resolved this incident. Spec remains ${res.incident.quarantine_status} while other active drift incidents await review.`,
+            );
+          }
+        } else {
+          setActionSuccess(
+            `Resolved incident — spec is now ${res.incident.quarantine_status} (CI blocking re-enabled).`,
+          );
+        }
       }
+
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['drift-incidents'] }),
         queryClient.invalidateQueries({ queryKey: ['drift-incident-detail', res.incident.id] }),
@@ -207,16 +312,57 @@ export function DriftWorkbenchView({
         queryClient.invalidateQueries({ queryKey: ['specs'] }),
       ]);
     },
-    onError: (err) => {
-      setActionSuccess(null);
-      setActionError(err instanceof Error ? err.message : 'Failed to resolve drift incident');
+    onError: async (err, vars) => {
+      const stillViewingSame =
+        currentViewRef.current.activeIncidentId === vars.incidentId &&
+        currentViewRef.current.filterKey === vars.originFilterKey;
+      if (stillViewingSame) {
+        setActionSuccess(null);
+        setActionError(err instanceof Error ? err.message : 'Failed to resolve drift incident');
+      }
+      if (err instanceof PlatformAPIError && err.status === 409) {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['drift-incident-detail', vars.incidentId] }),
+          queryClient.invalidateQueries({ queryKey: ['drift-incidents'] }),
+        ]);
+      }
     },
   });
+
+  const fallbackClaimMutation = useMutation({
+    mutationFn: (recordId: string) =>
+      platformAPI.updateQuarantine(recordId, { target_state: 'DIAGNOSING' }),
+    onSuccess: async () => {
+      setActionError(null);
+      setActionSuccess('Claimed record-level diagnosis (DRIFT_DETECTED -> DIAGNOSING).');
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['quarantine-record-fallback', initialRecordId] }),
+        queryClient.invalidateQueries({ queryKey: ['quarantines'] }),
+        queryClient.invalidateQueries({ queryKey: ['specs'] }),
+      ]);
+    },
+    onError: (err) => {
+      setActionSuccess(null);
+      setActionError(err instanceof Error ? err.message : 'Failed to claim record');
+    },
+  });
+
+  const handleRefresh = () => {
+    void refetchList();
+    if (activeIncidentId) {
+      void refetchDetail();
+    }
+    if (initialRecordId && incidents.length === 0) {
+      void refetchFallbackRecord();
+    }
+  };
 
   const canMutateIncident =
     detail != null &&
     (detail.diagnosis_status === 'OPEN' || detail.diagnosis_status === 'DIAGNOSING') &&
     (detail.quarantine_status === 'DRIFT_DETECTED' || detail.quarantine_status === 'DIAGNOSING');
+
+  const pageNumber = Math.floor(offset / PAGE_SIZE) + 1;
 
   return (
     <div className="space-y-6">
@@ -242,7 +388,11 @@ export function DriftWorkbenchView({
             value={selectedRepo}
             onChange={(e) => {
               setSelectedRepo(e.target.value);
+              setOffset(0);
               setSelectedIncidentId(null);
+              setSelectedBaselineId(null);
+              setActionError(null);
+              setActionSuccess(null);
             }}
             className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
           >
@@ -259,7 +409,11 @@ export function DriftWorkbenchView({
             value={statusFilter}
             onChange={(e) => {
               setStatusFilter(e.target.value as 'ACTIVE' | 'ALL' | DriftDiagnosisStatus);
+              setOffset(0);
               setSelectedIncidentId(null);
+              setSelectedBaselineId(null);
+              setActionError(null);
+              setActionSuccess(null);
             }}
             className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
           >
@@ -273,7 +427,7 @@ export function DriftWorkbenchView({
 
           <button
             type="button"
-            onClick={() => void refetchList()}
+            onClick={handleRefresh}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -296,6 +450,7 @@ export function DriftWorkbenchView({
           <div className="flex items-center justify-between text-xs text-slate-400">
             <span>
               {incidents.length} incident{incidents.length === 1 ? '' : 's'}
+              {(offset > 0 || hasMore) && ` (page ${pageNumber})`}
             </span>
             {initialRecordId && (
               <Link href="/drift" className="text-indigo-400 hover:text-indigo-300">
@@ -310,66 +465,185 @@ export function DriftWorkbenchView({
             </div>
           ) : incidents.length === 0 ? (
             <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-8 text-center">
-              <ShieldCheck className="mx-auto h-7 w-7 text-emerald-400/80" />
-              <p className="mt-2 text-sm font-medium text-slate-200">No drift incidents here</p>
-              <p className="mt-1 text-xs text-slate-400">
-                All quarantined failures matched known Stage 1 signatures or were auto-aliased.
-              </p>
+              {fallbackRecord &&
+              (fallbackRecord.status === 'DRIFT_DETECTED' ||
+                fallbackRecord.status === 'DIAGNOSING') ? (
+                <>
+                  <AlertTriangle className="mx-auto h-7 w-7 text-amber-400" />
+                  <p className="mt-2 text-sm font-medium text-slate-200">
+                    No Stage 2 incident recorded yet
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    This record is in <strong className="text-amber-200">{fallbackRecord.status}</strong>{' '}
+                    without an automated Stage 2 incident (manually flagged or classification
+                    pending). Use the record-level controls on the right or open Spec Detail.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="mx-auto h-7 w-7 text-emerald-400/80" />
+                  <p className="mt-2 text-sm font-medium text-slate-200">No drift incidents here</p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    No incidents match the current filter.
+                  </p>
+                </>
+              )}
             </div>
           ) : (
-            <div className="space-y-2">
-              {incidents.map((inc) => {
-                const isSelected = inc.id === activeIncidentId;
-                return (
+            <>
+              <div className="space-y-2">
+                {incidents.map((inc) => {
+                  const isSelected = inc.id === activeIncidentId;
+                  return (
+                    <button
+                      key={inc.id}
+                      type="button"
+                      data-testid={`drift-item-${inc.id}`}
+                      onClick={() => {
+                        setSelectedIncidentId(inc.id);
+                        setSelectedBaselineId(null);
+                        setActionError(null);
+                        setActionSuccess(null);
+                      }}
+                      className={`w-full rounded-xl border p-3.5 text-left transition ${
+                        isSelected
+                          ? 'border-amber-400/70 bg-amber-500/10 ring-1 ring-amber-400/30'
+                          : 'border-slate-800 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <DiagnosisStatusBadge status={inc.diagnosis_status} />
+                        <VerdictBadge verdict={inc.llm_verdict} />
+                      </div>
+                      <div className="mt-2 text-sm font-medium text-white line-clamp-1">
+                        {inc.canonical_name}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-slate-400 line-clamp-1">
+                        {inc.repo_github_full_name} · {inc.file_path}
+                      </div>
+                      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
+                        <span className="font-mono text-rose-300">
+                          {inc.observed_error_type || 'Failure'}
+                        </span>
+                        <span>
+                          {inc.vector_similarity != null
+                            ? `sim ${(inc.vector_similarity * 100).toFixed(0)}%`
+                            : `conf ${(inc.confidence * 100).toFixed(0)}%`}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {(offset > 0 || hasMore) && (
+                <div className="flex items-center justify-between pt-2">
                   <button
-                    key={inc.id}
                     type="button"
-                    data-testid={`drift-item-${inc.id}`}
+                    disabled={offset === 0}
                     onClick={() => {
-                      setSelectedIncidentId(inc.id);
-                      setSelectedBaselineId(null);
-                      setActionError(null);
-                      setActionSuccess(null);
+                      setOffset((prev) => Math.max(0, prev - PAGE_SIZE));
+                      setSelectedIncidentId(null);
                     }}
-                    className={`w-full rounded-xl border p-3.5 text-left transition ${
-                      isSelected
-                        ? 'border-amber-400/70 bg-amber-500/10 ring-1 ring-amber-400/30'
-                        : 'border-slate-800 bg-slate-900/60 hover:border-slate-700 hover:bg-slate-900'
-                    }`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-slate-500 disabled:opacity-40"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <DiagnosisStatusBadge status={inc.diagnosis_status} />
-                      <VerdictBadge verdict={inc.llm_verdict} />
-                    </div>
-                    <div className="mt-2 text-sm font-medium text-white line-clamp-1">
-                      {inc.canonical_name}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-slate-400 line-clamp-1">
-                      {inc.repo_github_full_name} · {inc.file_path}
-                    </div>
-                    <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-                      <span className="font-mono text-rose-300">
-                        {inc.observed_error_type || 'Failure'}
-                      </span>
-                      <span>
-                        {inc.vector_similarity != null
-                          ? `sim ${(inc.vector_similarity * 100).toFixed(0)}%`
-                          : `conf ${(inc.confidence * 100).toFixed(0)}%`}
-                      </span>
-                    </div>
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    Previous
                   </button>
-                );
-              })}
-            </div>
+                  <span className="text-[11px] text-slate-400">Page {pageNumber}</span>
+                  <button
+                    type="button"
+                    disabled={!hasMore || nextOffset == null}
+                    onClick={() => {
+                      if (nextOffset != null) {
+                        setOffset(nextOffset);
+                        setSelectedIncidentId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-slate-500 disabled:opacity-40"
+                  >
+                    Next
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </aside>
 
-        {/* Right Pane: Side-by-Side Diff & Resolution Workbench */}
+        {/* Right Pane: Side-by-Side Diff & Resolution Workbench (or Record-Level Fallback) */}
         <section className="lg:col-span-8">
           {!activeIncidentId ? (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-12 text-center text-sm text-slate-400">
-              Select a drift incident on the left to inspect its signature diff and resolve it.
-            </div>
+            fallbackRecord ? (
+              <div
+                className="rounded-xl border border-amber-500/30 bg-slate-900/70 p-6 space-y-4"
+                data-testid="drift-record-fallback"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-lg font-semibold text-white">
+                        {fallbackRecord.canonical_name}
+                      </h2>
+                      <StateBadge state={fallbackRecord.status} />
+                      <ModeBadge mode={fallbackRecord.enforcement_mode} />
+                    </div>
+                    <div className="mt-1 font-mono text-xs text-slate-400">
+                      {fallbackRecord.file_path} · suite: {fallbackRecord.suite}
+                    </div>
+                  </div>
+                  <Link
+                    href={`/specs/${fallbackRecord.test_spec_id}`}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-400 hover:text-white"
+                  >
+                    Open Spec Detail
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
+
+                <p className="text-xs leading-relaxed text-slate-300">
+                  No Stage 2 drift incident is attached to this record yet. This happens when drift
+                  was flagged manually, predates Stage 2 incident tracking, or classification is
+                  still queued. You can claim diagnosis directly on the record or manage lifecycle
+                  transitions in Spec Detail.
+                </p>
+
+                {actionError && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                    {actionError}
+                  </div>
+                )}
+                {actionSuccess && (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200">
+                    {actionSuccess}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {fallbackRecord.status === 'DRIFT_DETECTED' && (
+                    <button
+                      type="button"
+                      disabled={fallbackClaimMutation.isPending}
+                      onClick={() => fallbackClaimMutation.mutate(fallbackRecord.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+                    >
+                      <UserCheck className="h-3.5 w-3.5" />
+                      Claim Record Diagnosis
+                    </button>
+                  )}
+                  <Link
+                    href={`/specs/${fallbackRecord.test_spec_id}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+                  >
+                    Manage Transitions in Spec Detail
+                  </Link>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-12 text-center text-sm text-slate-400">
+                Select a drift incident on the left to inspect its signature diff and resolve it.
+              </div>
+            )
           ) : detailLoading ? (
             <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-12 text-center text-sm text-slate-400">
               Loading incident evidence...
@@ -692,6 +966,7 @@ export function DriftWorkbenchView({
                           claimMutation.mutate({
                             recordId: detail.quarantine_record_id,
                             incidentId: detail.id,
+                            originFilterKey: filterKey,
                           })
                         }
                         className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
@@ -717,8 +992,8 @@ export function DriftWorkbenchView({
                     <textarea
                       id="drift-resolution-notes"
                       rows={2}
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
+                      value={currentDraft.notes}
+                      onChange={(e) => updateCurrentDraft({ notes: e.target.value })}
                       placeholder="Summarize why this signature was appended, escalated, or fixed..."
                       className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500"
                     />
@@ -734,6 +1009,8 @@ export function DriftWorkbenchView({
                           recordId: detail.quarantine_record_id,
                           incidentId: detail.id,
                           action: 'append_signature',
+                          draft: currentDraft,
+                          originFilterKey: filterKey,
                         })
                       }
                       className="flex flex-col items-start rounded-lg border border-indigo-500/40 bg-indigo-500/15 p-3 text-left transition hover:bg-indigo-500/25 disabled:opacity-50"
@@ -743,7 +1020,8 @@ export function DriftWorkbenchView({
                         Append Known Signature
                       </span>
                       <span className="mt-1 text-[11px] text-slate-300">
-                        Attach this fingerprint as a known alias and return spec to QUARANTINED.
+                        Attach this fingerprint as a known alias (returns to QUARANTINED once all
+                        active drift incidents are resolved).
                       </span>
                     </button>
 
@@ -756,6 +1034,8 @@ export function DriftWorkbenchView({
                           recordId: detail.quarantine_record_id,
                           incidentId: detail.id,
                           action: 'escalate_regression',
+                          draft: currentDraft,
+                          originFilterKey: filterKey,
                         })
                       }
                       className="flex flex-col items-start rounded-lg border border-rose-500/40 bg-rose-500/15 p-3 text-left transition hover:bg-rose-500/25 disabled:opacity-50"
@@ -778,6 +1058,8 @@ export function DriftWorkbenchView({
                         recordId: detail.quarantine_record_id,
                         incidentId: detail.id,
                         action: 'link_fix_pr',
+                        draft: currentDraft,
+                        originFilterKey: filterKey,
                       });
                     }}
                   >
@@ -789,21 +1071,12 @@ export function DriftWorkbenchView({
                       <input
                         type="url"
                         required
-                        value={fixPrUrl}
-                        onChange={(e) => setFixPrUrl(e.target.value)}
-                        placeholder="https://github.com/org/repo/pull/123"
+                        value={currentDraft.fixPrUrl}
+                        onChange={(e) => updateCurrentDraft({ fixPrUrl: e.target.value })}
+                        placeholder={`https://github.com/${detail.repo_github_full_name}/pull/123`}
                         data-testid="fix-pr-url-input"
                         className="min-w-[240px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
                       />
-                      <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={triggerBurnIn}
-                          onChange={(e) => setTriggerBurnIn(e.target.checked)}
-                          className="rounded border-slate-600 bg-slate-950 text-teal-500"
-                        />
-                        Start Burn-In
-                      </label>
                       <button
                         type="submit"
                         disabled={resolveMutation.isPending}
@@ -813,6 +1086,15 @@ export function DriftWorkbenchView({
                         Link Fix PR
                       </button>
                     </div>
+                    <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={currentDraft.triggerBurnIn}
+                        onChange={(e) => updateCurrentDraft({ triggerBurnIn: e.target.checked })}
+                        className="rounded border-slate-600 bg-slate-950 text-teal-500"
+                      />
+                      Fix PR is already merged on the default branch — trigger Burn-In now
+                    </label>
                   </form>
                 </div>
               ) : (

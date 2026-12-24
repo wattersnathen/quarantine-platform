@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -74,8 +76,15 @@ func NewGeminiClient(cfg GeminiConfig) (*GeminiClient, error) {
 		}
 	} else {
 		copied := *httpClient
-		if copied.CheckRedirect == nil {
-			copied.CheckRedirect = noSecretRedirectPolicy
+		callerRedirect := copied.CheckRedirect
+		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := noSecretRedirectPolicy(req, via); err != nil {
+				return err
+			}
+			if callerRedirect != nil {
+				return callerRedirect(req, via)
+			}
+			return nil
 		}
 		httpClient = &copied
 	}
@@ -123,7 +132,7 @@ func (c *GeminiClient) Embed(ctx context.Context, text string) ([]float32, error
 		"taskType": "SEMANTIC_SIMILARITY",
 		"content": map[string]any{
 			"parts": []map[string]string{
-				{"text": truncateUTF8(strings.TrimSpace(text), 4000)},
+				{"text": truncateUTF8(redactSensitiveText(strings.TrimSpace(text)), 4000)},
 			},
 		},
 		"outputDimensionality": EmbeddingDimensions,
@@ -319,37 +328,109 @@ func normalizeGeminiModel(model string) string {
 
 func sanitizeDriftInputForPrompt(in DriftInput) DriftInput {
 	out := DriftInput{
-		SpecCanonicalName: truncateUTF8(in.SpecCanonicalName, 300),
-		FilePath:          truncateUTF8(in.FilePath, 300),
-		VariantKey:        truncateUTF8(in.VariantKey, 100),
-		QuarantineReason:  truncateUTF8(in.QuarantineReason, 500),
+		SpecCanonicalName: truncateUTF8(redactSensitiveText(in.SpecCanonicalName), 300),
+		FilePath:          truncateUTF8(redactSensitiveText(in.FilePath), 300),
+		VariantKey:        truncateUTF8(redactSensitiveText(in.VariantKey), 100),
+		QuarantineReason:  truncateUTF8(redactSensitiveText(in.QuarantineReason), 500),
 		ClosestSimilarity: in.ClosestSimilarity,
 		ObservedFailure: ObservedFailureSnapshot{
 			StructuralHash:    in.ObservedFailure.StructuralHash,
-			ErrorType:         truncateUTF8(in.ObservedFailure.ErrorType, 120),
-			NormalizedMessage: truncateUTF8(in.ObservedFailure.NormalizedMessage, 1500),
-			RawErrorMessage:   truncateUTF8(in.ObservedFailure.RawErrorMessage, 1500),
-			FailedLocator:     truncateUTF8(in.ObservedFailure.FailedLocator, 300),
+			ErrorType:         truncateUTF8(redactSensitiveText(in.ObservedFailure.ErrorType), 120),
+			NormalizedMessage: truncateUTF8(redactSensitiveText(in.ObservedFailure.NormalizedMessage), 1500),
+			FailedLocator:     truncateUTF8(redactSensitiveText(in.ObservedFailure.FailedLocator), 300),
 			StackAnchor:       truncateFrames(in.ObservedFailure.StackAnchor, 5),
 		},
 	}
-	maxSigs := len(in.BaselineSignatures)
-	if maxSigs > 5 {
-		maxSigs = 5
-	}
-	out.BaselineSignatures = make([]SignatureSnapshot, 0, maxSigs)
-	for i := 0; i < maxSigs; i++ {
-		s := in.BaselineSignatures[i]
+
+	selected := selectTopBaselineSignatures(in.BaselineSignatures, 5)
+	out.BaselineSignatures = make([]SignatureSnapshot, 0, len(selected))
+	for _, s := range selected {
 		out.BaselineSignatures = append(out.BaselineSignatures, SignatureSnapshot{
 			ID:                s.ID,
 			StructuralHash:    s.StructuralHash,
-			ErrorType:         truncateUTF8(s.ErrorType, 120),
-			NormalizedMessage: truncateUTF8(s.NormalizedMessage, 1000),
-			FailedLocator:     truncateUTF8(s.FailedLocator, 300),
+			ErrorType:         truncateUTF8(redactSensitiveText(s.ErrorType), 120),
+			NormalizedMessage: truncateUTF8(redactSensitiveText(s.NormalizedMessage), 1000),
+			FailedLocator:     truncateUTF8(redactSensitiveText(s.FailedLocator), 300),
 			StackAnchor:       truncateFrames(s.StackAnchor, 5),
 			IsPrimary:         s.IsPrimary,
 			CosineSimilarity:  s.CosineSimilarity,
 		})
+	}
+	return out
+}
+
+// selectTopBaselineSignatures chooses up to limit baseline signatures while ALWAYS
+// preserving the highest-similarity signature(s) when pgvector similarity evidence is
+// available (plus primary signature when space allows), falling back to input order otherwise.
+func selectTopBaselineSignatures(sigs []SignatureSnapshot, limit int) []SignatureSnapshot {
+	if len(sigs) <= limit {
+		return sigs
+	}
+	hasSimilarity := false
+	for _, s := range sigs {
+		if s.CosineSimilarity != nil {
+			hasSimilarity = true
+			break
+		}
+	}
+	if !hasSimilarity {
+		return sigs[:limit]
+	}
+
+	type indexedSig struct {
+		idx int
+		sig SignatureSnapshot
+	}
+	ranked := make([]indexedSig, len(sigs))
+	for i, s := range sigs {
+		ranked[i] = indexedSig{idx: i, sig: s}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i].sig.CosineSimilarity, ranked[j].sig.CosineSimilarity
+		if a != nil && b != nil && *a != *b {
+			return *a > *b
+		}
+		if (a != nil) != (b != nil) {
+			return a != nil
+		}
+		if ranked[i].sig.IsPrimary != ranked[j].sig.IsPrimary {
+			return ranked[i].sig.IsPrimary
+		}
+		return ranked[i].idx < ranked[j].idx
+	})
+
+	picked := make([]SignatureSnapshot, 0, limit)
+	hasPrimary := false
+	for i := 0; i < limit; i++ {
+		picked = append(picked, ranked[i].sig)
+		if ranked[i].sig.IsPrimary {
+			hasPrimary = true
+		}
+	}
+	// If primary signature wasn't in the top-N by similarity, retain primary in the last slot
+	// while keeping slot 0 (the closest match) intact.
+	if !hasPrimary && limit > 1 {
+		for _, item := range ranked[limit:] {
+			if item.sig.IsPrimary {
+				picked[limit-1] = item.sig
+				break
+			}
+		}
+	}
+	return picked
+}
+
+var sensitivePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*`),
+	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+	regexp.MustCompile(`\b(?:qtk_live|gh[pousr]|github_pat|sk|pk_live|pk_test|AIza)[A-Za-z0-9_-]{10,}\b`),
+	regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|session[_-]?id|set-cookie|cookie)\s*[:=]\s*[^\s,;'"&]+`),
+}
+
+func redactSensitiveText(s string) string {
+	out := s
+	for _, re := range sensitivePatterns {
+		out = re.ReplaceAllString(out, "<REDACTED>")
 	}
 	return out
 }
@@ -363,7 +444,7 @@ func truncateFrames(frames []string, limit int) []string {
 	}
 	out := make([]string, len(frames))
 	for i, f := range frames {
-		out[i] = truncateUTF8(f, 300)
+		out[i] = truncateUTF8(redactSensitiveText(f), 300)
 	}
 	return out
 }

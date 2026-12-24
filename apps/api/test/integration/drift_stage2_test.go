@@ -1151,6 +1151,330 @@ func TestDriftStage2_Hardening_NonRetryableSanitizationDedupeMultiIncidentAndSim
 	})
 }
 
+func TestDriftStage2_CodeRabbitRegressions(t *testing.T) {
+	// 1. Stale delayed classification from cycle 0 MUST NOT cancel cycle 1's Burn-In after link_fix_pr.
+	t.Run("stale_classification_cannot_cancel_newer_recovery_cycle", func(t *testing.T) {
+		var blockSecond atomic.Bool
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+
+		judge := &stubDriftJudge{
+			model: "gemini-2.5-flash",
+			fn: func(_ int32, _ drift.DriftInput) (drift.JudgeVerdict, error) {
+				if blockSecond.Load() {
+					select {
+					case entered <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				return drift.JudgeVerdict{
+					Verdict:     drift.VerdictNewFailureSignature,
+					Confidence:  0.95,
+					DiffSummary: "Distinct failure",
+					Model:       "gemini-2.5-flash",
+				}, nil
+			},
+		}
+		h := newDriftTestHarness(t, true, drift.UnconfiguredEmbedder{}, judge)
+		org := seedOrg(t, "drift-stale-cycle")
+		inst := allocInstallID()
+		seedGitHubInstallation(t, org.ID, inst, "acme", nil)
+		repoID := seedBoundRepoWithPolicy(t, org.ID, inst, "acme/stale-web", `{"burn_in_runs":2}`)
+		_, token := seedAPIKey(t, org.ID, nil, "human", tenant.ActorTypeUser, []string{
+			quarantine.ScopeQuarantineRead, quarantine.ScopeQuarantineApprove, quarantine.ScopeRunsIngest,
+		})
+
+		_, body := h.doJSON(t, http.MethodPost, "/api/v1/quarantines", token, map[string]any{
+			"action": "quarantine", "repo_id": repoID, "reason_summary": "Flake",
+			"identity": map[string]any{"suite": "e2e", "file_path": "tests/cycle.spec.ts", "test_title": "cycle", "variant": "chromium"},
+			"failure":  map[string]any{"error_type": "TimeoutError", "error_message": "Timeout #cycle"},
+		})
+		var rec quarantine.QuarantineDetailDTO
+		_ = json.Unmarshal(body, &rec)
+
+		// First drifted failure in cycle 0 -> creates incident #1.
+		h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", token, map[string]any{
+			"repo_id": repoID,
+			"observations": []map[string]any{{
+				"suite": "e2e", "file_path": "tests/cycle.spec.ts", "test_title": "cycle", "variant": "chromium",
+				"raw_outcome": "failed", "error_type": "AssertionError", "error_message": "Failure A",
+			}},
+		})
+		waitForDriftJobsCompleted(t, rec.ID, 1)
+
+		// Second distinct failure in cycle 0 -> pause mid-LLM inside DriftClassifyWorker.
+		blockSecond.Store(true)
+		h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", token, map[string]any{
+			"repo_id": repoID,
+			"observations": []map[string]any{{
+				"suite": "e2e", "file_path": "tests/cycle.spec.ts", "test_title": "cycle", "variant": "chromium",
+				"raw_outcome": "failed", "error_type": "TypeError", "error_message": "Failure B",
+			}},
+		})
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for second drift job to enter judge")
+		}
+
+		// While Job #2 is blocked mid-flight in cycle 0, human links fix PR -> cycle advances to 1 + BURN_IN starts!
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/quarantines/"+rec.ID.String()+"/drift", token, nil)
+		var list struct {
+			Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+		}
+		_ = json.Unmarshal(body, &list)
+		if len(list.Items) != 1 {
+			t.Fatalf("expected 1 open incident before resolve, got %d", len(list.Items))
+		}
+
+		// Repo-bound PR URL validation: wrong repo and non-PR URL must fail with 400.
+		for _, badURL := range []string{
+			"https://github.com/other/repo/pull/42",
+			"https://github.com/acme/stale-web/issues/42",
+			"https://example.com/acme/stale-web/pull/42",
+		} {
+			resp, _ := h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/drift/%s/resolve", rec.ID, list.Items[0].ID), token, map[string]any{
+				"action":     "link_fix_pr",
+				"fix_pr_url": badURL,
+			})
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("expected 400 for invalid repo PR URL %q, got %d", badURL, resp.StatusCode)
+			}
+		}
+
+		resp, body := h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/drift/%s/resolve", rec.ID, list.Items[0].ID), token, map[string]any{
+			"action":          "link_fix_pr",
+			"fix_pr_url":      "https://github.com/acme/stale-web/pull/99",
+			"trigger_burn_in": true,
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("link_fix_pr failed: %d %s", resp.StatusCode, string(body))
+		}
+		var resResp quarantine.ResolveDriftIncidentResponse
+		_ = json.Unmarshal(body, &resResp)
+		if resResp.RerunJob == nil {
+			t.Fatalf("expected BURN_IN rerun created")
+		}
+		burnInID := resResp.RerunJob.ID
+
+		// Now release stale Job #2 from cycle 0 and wait for it to finish!
+		unblock()
+		waitForDriftJobsCompleted(t, rec.ID, 2)
+
+		// Assert cycle 1's state and BURN_IN job were NOT cancelled or reverted by stale Job #2!
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/quarantines/"+rec.ID.String(), token, nil)
+		var recAfter quarantine.QuarantineDetailDTO
+		_ = json.Unmarshal(body, &recAfter)
+		if recAfter.Status != quarantine.StateCandidateRecovery {
+			t.Fatalf("REGRESSION: stale cycle-0 job reverted cycle-1 CANDIDATE_RECOVERY to %s", recAfter.Status)
+		}
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/reruns/"+burnInID.String(), token, nil)
+		var rerunAfter quarantine.RerunJobDTO
+		_ = json.Unmarshal(body, &rerunAfter)
+		if rerunAfter.Status == quarantine.RerunStatusCancelled {
+			t.Fatalf("REGRESSION: stale cycle-0 job cancelled cycle-1 BURN_IN rerun!")
+		}
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/quarantines/"+rec.ID.String()+"/drift", token, nil)
+		var listAfter struct {
+			Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+		}
+		_ = json.Unmarshal(body, &listAfter)
+		if len(listAfter.Items) != 1 {
+			t.Fatalf("expected stale cycle-0 job to insert 0 extra incidents, got total=%d", len(listAfter.Items))
+		}
+	})
+
+	// 2. Exhausted retryable 503 judge errors persist a sanitized UNCERTAIN incident on the final attempt.
+	t.Run("exhausted_retryable_503_persists_uncertain_incident", func(t *testing.T) {
+		judge := &stubDriftJudge{
+			model: "gemini-2.5-flash",
+			fn: func(_ int32, _ drift.DriftInput) (drift.JudgeVerdict, error) {
+				return drift.JudgeVerdict{}, &drift.ClassifyError{
+					StatusCode: 503,
+					Retryable:  true,
+					Message:    "HTTP 503: SECRET_UPSTREAM_BODY",
+				}
+			},
+		}
+		h := newDriftTestHarness(t, true, drift.UnconfiguredEmbedder{}, judge)
+		org := seedOrg(t, "drift-503-exhaust")
+		repoID := seedRepo(t, org.ID, "acme/503-web")
+		_, token := seedAPIKey(t, org.ID, nil, "human", tenant.ActorTypeUser, []string{
+			quarantine.ScopeQuarantineRead, quarantine.ScopeQuarantineApprove, quarantine.ScopeRunsIngest,
+		})
+
+		_, body := h.doJSON(t, http.MethodPost, "/api/v1/quarantines", token, map[string]any{
+			"action": "quarantine", "repo_id": repoID, "reason_summary": "Flake",
+			"identity": map[string]any{"suite": "e2e", "file_path": "tests/outage.spec.ts", "test_title": "outage", "variant": "chromium"},
+			"failure":  map[string]any{"error_type": "TimeoutError", "error_message": "Timeout #o"},
+		})
+		var rec quarantine.QuarantineDetailDTO
+		_ = json.Unmarshal(body, &rec)
+
+		h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", token, map[string]any{
+			"repo_id": repoID,
+			"observations": []map[string]any{{
+				"suite": "e2e", "file_path": "tests/outage.spec.ts", "test_title": "outage", "variant": "chromium",
+				"raw_outcome": "failed", "error_type": "AssertionError", "error_message": "Outage miss",
+			}},
+		})
+
+		waitForDriftJobsCompleted(t, rec.ID, 1)
+		if judge.calls.Load() != 5 {
+			t.Fatalf("expected 5 attempts before persisting UNCERTAIN fallback, got %d", judge.calls.Load())
+		}
+
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/quarantines/"+rec.ID.String()+"/drift", token, nil)
+		var list struct {
+			Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+		}
+		_ = json.Unmarshal(body, &list)
+		if len(list.Items) != 1 || list.Items[0].LLMVerdict != drift.VerdictUncertain || list.Items[0].QuarantineStatus != quarantine.StateDriftDetected {
+			t.Fatalf("expected 1 UNCERTAIN DRIFT_DETECTED incident after retry exhaustion, got %+v", list.Items)
+		}
+		if containsSubstr(list.Items[0].Explanation, "SECRET_UPSTREAM_BODY") || !containsSubstr(list.Items[0].Explanation, "after 5 attempts") {
+			t.Fatalf("unexpected explanation after retry exhaustion: %q", list.Items[0].Explanation)
+		}
+	})
+
+	// 3. Configured embedder missing vectors fails closed on autoAlias (withholds auto-alias for human review).
+	t.Run("configured_embedder_failure_withholds_auto_alias", func(t *testing.T) {
+		emb := &stubEmbedder{
+			model: "gemini-embedding-001",
+			fn: func(_ string) ([]float32, error) {
+				return nil, &drift.ClassifyError{StatusCode: 400, Retryable: false, Message: "bad embed"}
+			},
+		}
+		judge := &stubDriftJudge{
+			model: "gemini-2.5-flash",
+			fn: func(_ int32, _ drift.DriftInput) (drift.JudgeVerdict, error) {
+				return drift.JudgeVerdict{
+					Verdict:     drift.VerdictSameFailureSignature,
+					Confidence:  0.99,
+					DiffSummary: "Judge claims same signature.",
+					Model:       "gemini-2.5-flash",
+				}, nil
+			},
+		}
+		h := newDriftTestHarness(t, true, emb, judge)
+		org := seedOrg(t, "drift-no-vec")
+		repoID := seedRepo(t, org.ID, "acme/novec-web")
+		_, token := seedAPIKey(t, org.ID, nil, "human", tenant.ActorTypeUser, []string{
+			quarantine.ScopeQuarantineRead, quarantine.ScopeQuarantineApprove, quarantine.ScopeRunsIngest,
+		})
+
+		_, body := h.doJSON(t, http.MethodPost, "/api/v1/quarantines", token, map[string]any{
+			"action": "quarantine", "repo_id": repoID, "reason_summary": "Flake",
+			"identity": map[string]any{"suite": "e2e", "file_path": "tests/nv.spec.ts", "test_title": "nv", "variant": "chromium"},
+			"failure":  map[string]any{"error_type": "TimeoutError", "error_message": "Timeout #nv"},
+		})
+		var rec quarantine.QuarantineDetailDTO
+		_ = json.Unmarshal(body, &rec)
+
+		h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", token, map[string]any{
+			"repo_id": repoID,
+			"observations": []map[string]any{{
+				"suite": "e2e", "file_path": "tests/nv.spec.ts", "test_title": "nv", "variant": "chromium",
+				"raw_outcome": "failed", "error_type": "AssertionError", "error_message": "No vector available",
+			}},
+		})
+		waitForDriftJobsCompleted(t, rec.ID, 1)
+
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/quarantines/"+rec.ID.String()+"/drift", token, nil)
+		var list struct {
+			Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+		}
+		_ = json.Unmarshal(body, &list)
+		if len(list.Items) != 1 || list.Items[0].DiagnosisStatus != quarantine.DriftStatusOpen {
+			t.Fatalf("expected auto-alias withheld into OPEN incident when required similarity evidence missing, got %+v", list.Items)
+		}
+	})
+
+	// 4. Missing JobInserter fails closed (503) on fingerprint-miss ingest and explicit trigger_burn_in=true,
+	// while link_fix_pr without trigger_burn_in defaults cleanly to false (no unverified Burn-In on default_branch).
+	t.Run("missing_queue_fails_closed_and_link_fix_pr_defaults_no_burn_in", func(t *testing.T) {
+		noQueueSrv := httptest.NewServer(httpapi.NewRouter(sharedEnv.appPool))
+		t.Cleanup(noQueueSrv.Close)
+		noQueueH := &riverTestHarness{server: noQueueSrv}
+
+		org := seedOrg(t, "drift-no-queue")
+		repoID := seedRepo(t, org.ID, "acme/noq-web")
+		_, token := seedAPIKey(t, org.ID, nil, "human", tenant.ActorTypeUser, []string{
+			quarantine.ScopeQuarantineRead, quarantine.ScopeQuarantineApprove, quarantine.ScopeRunsIngest,
+		})
+
+		_, body := noQueueH.doJSON(t, http.MethodPost, "/api/v1/quarantines", token, map[string]any{
+			"action": "quarantine", "repo_id": repoID, "reason_summary": "Flake",
+			"identity": map[string]any{"suite": "e2e", "file_path": "tests/nq.spec.ts", "test_title": "nq", "variant": "chromium"},
+			"failure":  map[string]any{"error_type": "TimeoutError", "error_message": "Timeout #nq"},
+		})
+		var rec quarantine.QuarantineDetailDTO
+		_ = json.Unmarshal(body, &rec)
+
+		// Fingerprint miss with nil JobInserter MUST fail closed with 503!
+		resp, _ := noQueueH.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", token, map[string]any{
+			"repo_id": repoID,
+			"observations": []map[string]any{{
+				"suite": "e2e", "file_path": "tests/nq.spec.ts", "test_title": "nq", "variant": "chromium",
+				"raw_outcome": "failed", "error_type": "AssertionError", "error_message": "Unconfigured queue miss",
+			}},
+		})
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 job_queue_unavailable on drift miss without JobInserter, got %d", resp.StatusCode)
+		}
+
+		// Now ingest via queue-enabled harness to create an OPEN incident, then test link_fix_pr defaults & 503.
+		h := newDriftTestHarness(t, true, drift.UnconfiguredEmbedder{}, drift.UnconfiguredDriftJudge{})
+		resp, _ = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", token, map[string]any{
+			"repo_id": repoID,
+			"observations": []map[string]any{{
+				"suite": "e2e", "file_path": "tests/nq.spec.ts", "test_title": "nq", "variant": "chromium",
+				"raw_outcome": "failed", "error_type": "AssertionError", "error_message": "Queued miss",
+			}},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("queued ingest failed: %d", resp.StatusCode)
+		}
+		waitForDriftJobsCompleted(t, rec.ID, 1)
+
+		_, body = h.doJSON(t, http.MethodGet, "/api/v1/quarantines/"+rec.ID.String()+"/drift", token, nil)
+		var list struct {
+			Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+		}
+		_ = json.Unmarshal(body, &list)
+		incID := list.Items[0].ID
+
+		// Explicit trigger_burn_in=true against noQueueSrv MUST fail closed with 503 and leave incident OPEN!
+		resp, _ = noQueueH.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/drift/%s/resolve", rec.ID, incID), token, map[string]any{
+			"action":          "link_fix_pr",
+			"fix_pr_url":      "https://github.com/acme/noq-web/pull/7",
+			"trigger_burn_in": true,
+		})
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 for trigger_burn_in=true without JobInserter, got %d", resp.StatusCode)
+		}
+
+		// Omitting trigger_burn_in defaults cleanly to false (enters CANDIDATE_RECOVERY without dispatching unmerged Burn-In).
+		resp, body = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/drift/%s/resolve", rec.ID, incID), token, map[string]any{
+			"action":     "link_fix_pr",
+			"fix_pr_url": "https://github.com/acme/noq-web/pull/7",
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("link_fix_pr default failed: %d %s", resp.StatusCode, string(body))
+		}
+		var resolved quarantine.ResolveDriftIncidentResponse
+		_ = json.Unmarshal(body, &resolved)
+		if resolved.Incident.QuarantineStatus != quarantine.StateCandidateRecovery || resolved.RerunJob != nil {
+			t.Fatalf("expected CANDIDATE_RECOVERY with nil RerunJob when trigger_burn_in omitted, got status=%s rerun=%+v",
+				resolved.Incident.QuarantineStatus, resolved.RerunJob)
+		}
+	})
+}
+
 func containsSubstr(s, sub string) bool {
 	return len(sub) == 0 || (len(s) >= len(sub) && indexSubstr(s, sub) >= 0)
 }

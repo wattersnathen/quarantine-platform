@@ -526,11 +526,26 @@ export function QuarantineQueue() {
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
                           {(item.status === 'DRIFT_DETECTED' || item.status === 'DIAGNOSING') && (
                             <Link
-                              href={`/drift?record_id=${item.id}`}
+                              href={`/drift?record_id=${encodeURIComponent(item.id)}`}
                               className="rounded-md bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
                             >
                               Diagnose Drift
                             </Link>
+                          )}
+                          {item.status === 'DRIFT_DETECTED' && (
+                            <button
+                              type="button"
+                              disabled={updateMutation.isPending}
+                              onClick={() =>
+                                updateMutation.mutate({
+                                  id: item.id,
+                                  patch: { target_state: 'DIAGNOSING' },
+                                })
+                              }
+                              className="rounded-md border border-amber-500/40 bg-slate-900 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/15 disabled:opacity-50"
+                            >
+                              Claim
+                            </button>
                           )}
                           {item.status === 'PROPOSED_QUARANTINE' && (
                             <button

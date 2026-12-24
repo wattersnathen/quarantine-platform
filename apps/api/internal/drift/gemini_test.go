@@ -184,4 +184,67 @@ func TestGeminiClient_ErrorClassificationAndRedirectBlocking(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "redirect") || IsRetryable(err) {
 		t.Fatalf("expected non-retryable blocked redirect error, got err=%v retryable=%v", err, IsRetryable(err))
 	}
+
+	// Regression (CWE-201): a caller-supplied permissive CheckRedirect MUST NOT bypass noSecretRedirectPolicy.
+	cCustomRedirect, _ := NewGeminiClient(GeminiConfig{
+		APIKey:                "k",
+		BaseURL:               srv.URL,
+		JudgeModel:            "redirect",
+		AllowInsecureLoopback: true,
+		HTTPClient: &http.Client{
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return nil
+			},
+		},
+	})
+	_, err = cCustomRedirect.Classify(context.Background(), DriftInput{})
+	if err == nil || !strings.Contains(err.Error(), "redirect") || IsRetryable(err) {
+		t.Fatalf("expected noSecretRedirectPolicy to override permissive caller CheckRedirect, got err=%v", err)
+	}
+}
+
+func TestSanitizeDriftInput_RetainsClosestSignatureAndRedactsSecrets(t *testing.T) {
+	simLow := 0.20
+	simHigh := 0.96
+	sigs := []SignatureSnapshot{
+		{ID: "sig-primary", IsPrimary: true, CosineSimilarity: &simLow, NormalizedMessage: "primary"},
+		{ID: "sig-2", CosineSimilarity: &simLow, NormalizedMessage: "alias 2"},
+		{ID: "sig-3", CosineSimilarity: &simLow, NormalizedMessage: "alias 3"},
+		{ID: "sig-4", CosineSimilarity: &simLow, NormalizedMessage: "alias 4"},
+		{ID: "sig-5", CosineSimilarity: &simLow, NormalizedMessage: "alias 5"},
+		{ID: "sig-6-closest", CosineSimilarity: &simHigh, NormalizedMessage: "closest match"},
+	}
+
+	out := sanitizeDriftInputForPrompt(DriftInput{
+		SpecCanonicalName:  "Auth > refreshes session",
+		BaselineSignatures: sigs,
+		ObservedFailure: ObservedFailureSnapshot{
+			ErrorType:         "AssertionError",
+			NormalizedMessage: "Authorization: Bearer super_secret_token_12345 qtk_live_abcdef1234567890 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456 password=mySecret99",
+		},
+		ClosestSimilarity: &simHigh,
+	})
+
+	if len(out.BaselineSignatures) != 5 {
+		t.Fatalf("expected 5 baseline signatures, got %d", len(out.BaselineSignatures))
+	}
+	if out.BaselineSignatures[0].ID != "sig-6-closest" {
+		t.Fatalf("expected closest signature sig-6-closest retained at index 0, got %s", out.BaselineSignatures[0].ID)
+	}
+	foundPrimary := false
+	for _, s := range out.BaselineSignatures {
+		if s.ID == "sig-primary" {
+			foundPrimary = true
+		}
+	}
+	if !foundPrimary {
+		t.Fatalf("expected primary signature retained alongside closest match")
+	}
+
+	msg := out.ObservedFailure.NormalizedMessage
+	for _, leaked := range []string{"super_secret_token_12345", "qtk_live_abcdef1234567890", "eyJhbGciOiJIUzI1NiJ9", "mySecret99"} {
+		if strings.Contains(msg, leaked) {
+			t.Fatalf("expected secret %q redacted before LLM submission, got %q", leaked, msg)
+		}
+	}
 }

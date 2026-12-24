@@ -1923,10 +1923,11 @@ components:
           type: string
         fix_pr_url:
           type: string
-          description: Required HTTPS pull request URL when action is link_fix_pr
+          description: Required GitHub pull request URL matching this repository (https://github.com/{owner}/{repo}/pull/{number}) when action is link_fix_pr
         trigger_burn_in:
           type: boolean
-          description: Optional override for link_fix_pr (defaults to true when background job queue is configured)
+          default: false
+          description: Opt-in flag for link_fix_pr to immediately enqueue BURN_IN on default_branch ONLY when the linked fix PR is already merged (fails closed with 503 if job queue is unavailable)
 
     ResolveDriftIncidentResponse:
       type: object
