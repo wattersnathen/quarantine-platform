@@ -35,29 +35,31 @@ type ListSpecsPage struct {
 // TestSpecSummary represents a tracked test specification with active quarantine
 // and latest execution metadata.
 type TestSpecSummary struct {
-	ID                     uuid.UUID  `json:"id"`
-	OrgID                  uuid.UUID  `json:"org_id"`
-	RepoID                 uuid.UUID  `json:"repo_id"`
-	RepoGithubFullName     string     `json:"repo_github_full_name"`
-	TestKey                string     `json:"test_key"`
-	Suite                  string     `json:"suite"`
-	FilePath               string     `json:"file_path"`
-	DescribeHierarchy      []string   `json:"describe_hierarchy"`
-	TestTitle              string     `json:"test_title"`
-	CanonicalName          string     `json:"canonical_name"`
-	VariantKey             string     `json:"variant_key"`
-	OwnerTeam              string     `json:"owner_team"`
-	CurrentState           State      `json:"current_state"`
-	LastSeenAt             time.Time  `json:"last_seen_at"`
-	CreatedAt              time.Time  `json:"created_at"`
-	UpdatedAt              time.Time  `json:"updated_at"`
-	ActiveQuarantineID     *uuid.UUID `json:"active_quarantine_id"`
-	ActiveEnforcementMode  *string    `json:"active_enforcement_mode"`
-	ActiveMaskedCIHits     *int32     `json:"active_masked_ci_hits"`
-	ActiveSLADueAt         *time.Time `json:"active_sla_due_at"`
-	LatestRawOutcome       *string    `json:"latest_raw_outcome"`
-	LatestEffectiveOutcome *string    `json:"latest_effective_outcome"`
-	LatestRunAt            *time.Time `json:"latest_run_at"`
+	ID                        uuid.UUID  `json:"id"`
+	OrgID                     uuid.UUID  `json:"org_id"`
+	RepoID                    uuid.UUID  `json:"repo_id"`
+	RepoGithubFullName        string     `json:"repo_github_full_name"`
+	TestKey                   string     `json:"test_key"`
+	Suite                     string     `json:"suite"`
+	FilePath                  string     `json:"file_path"`
+	DescribeHierarchy         []string   `json:"describe_hierarchy"`
+	TestTitle                 string     `json:"test_title"`
+	CanonicalName             string     `json:"canonical_name"`
+	VariantKey                string     `json:"variant_key"`
+	OwnerTeam                 string     `json:"owner_team"`
+	OwnerSource               string     `json:"owner_source"`
+	CurrentState              State      `json:"current_state"`
+	LastSeenAt                time.Time  `json:"last_seen_at"`
+	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
+	ActiveQuarantineID        *uuid.UUID `json:"active_quarantine_id"`
+	ActiveEnforcementMode     *string    `json:"active_enforcement_mode"`
+	ActiveMaskedCIHits        *int32     `json:"active_masked_ci_hits"`
+	ActiveSLADueAt            *time.Time `json:"active_sla_due_at"`
+	LatestRawOutcome          *string    `json:"latest_raw_outcome"`
+	LatestEffectiveOutcome    *string    `json:"latest_effective_outcome"`
+	LatestRunAt               *time.Time `json:"latest_run_at"`
 }
 
 // SpecRunResult represents a single observed execution of a spec inside a test run.
@@ -155,29 +157,31 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) (ListSp
 		items := make([]TestSpecSummary, 0, len(rows))
 		for _, r := range rows {
 			items = append(items, TestSpecSummary{
-				ID:                     r.ID,
-				OrgID:                  r.OrgID,
-				RepoID:                 r.RepoID,
-				RepoGithubFullName:     r.RepoGithubFullName,
-				TestKey:                r.TestKey,
-				Suite:                  r.Suite,
-				FilePath:               r.FilePath,
-				DescribeHierarchy:      nonNilStringSlice(r.DescribeHierarchy),
-				TestTitle:              r.TestTitle,
-				CanonicalName:          r.CanonicalName,
-				VariantKey:             r.VariantKey,
-				OwnerTeam:              r.OwnerTeam,
-				CurrentState:           State(r.CurrentState),
-				LastSeenAt:             r.LastSeenAt,
-				CreatedAt:              r.CreatedAt,
-				UpdatedAt:              r.UpdatedAt,
-				ActiveQuarantineID:     r.ActiveQuarantineID,
-				ActiveEnforcementMode:  pgTextPtr(r.ActiveEnforcementMode),
-				ActiveMaskedCIHits:     pgInt4Ptr(r.ActiveMaskedCiHits),
-				ActiveSLADueAt:         r.ActiveSlaDueAt,
-				LatestRawOutcome:       pgTextPtr(r.LatestRawOutcome),
-				LatestEffectiveOutcome: pgTextPtr(r.LatestEffectiveOutcome),
-				LatestRunAt:            r.LatestRunAt,
+				ID:                        r.ID,
+				OrgID:                     r.OrgID,
+				RepoID:                    r.RepoID,
+				RepoGithubFullName:        r.RepoGithubFullName,
+				TestKey:                   r.TestKey,
+				Suite:                     r.Suite,
+				FilePath:                  r.FilePath,
+				DescribeHierarchy:         nonNilStringSlice(r.DescribeHierarchy),
+				TestTitle:                 r.TestTitle,
+				CanonicalName:             r.CanonicalName,
+				VariantKey:                r.VariantKey,
+				OwnerTeam:                 r.OwnerTeam,
+				OwnerSource:               r.OwnerSource,
+				CurrentState:              State(r.CurrentState),
+				LastSeenAt:                r.LastSeenAt,
+				LastSeenOnDefaultBranchAt: r.LastSeenOnDefaultBranchAt,
+				CreatedAt:                 r.CreatedAt,
+				UpdatedAt:                 r.UpdatedAt,
+				ActiveQuarantineID:        r.ActiveQuarantineID,
+				ActiveEnforcementMode:     pgTextPtr(r.ActiveEnforcementMode),
+				ActiveMaskedCIHits:        pgInt4Ptr(r.ActiveMaskedCiHits),
+				ActiveSLADueAt:            r.ActiveSlaDueAt,
+				LatestRawOutcome:          pgTextPtr(r.LatestRawOutcome),
+				LatestEffectiveOutcome:    pgTextPtr(r.LatestEffectiveOutcome),
+				LatestRunAt:               r.LatestRunAt,
 			})
 		}
 
@@ -295,22 +299,24 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 		}
 
 		summary := TestSpecSummary{
-			ID:                 specRow.ID,
-			OrgID:              specRow.OrgID,
-			RepoID:             specRow.RepoID,
-			RepoGithubFullName: specRow.RepoGithubFullName,
-			TestKey:            specRow.TestKey,
-			Suite:              specRow.Suite,
-			FilePath:           specRow.FilePath,
-			DescribeHierarchy:  nonNilStringSlice(specRow.DescribeHierarchy),
-			TestTitle:          specRow.TestTitle,
-			CanonicalName:      specRow.CanonicalName,
-			VariantKey:         specRow.VariantKey,
-			OwnerTeam:          specRow.OwnerTeam,
-			CurrentState:       State(specRow.CurrentState),
-			LastSeenAt:         specRow.LastSeenAt,
-			CreatedAt:          specRow.CreatedAt,
-			UpdatedAt:          specRow.UpdatedAt,
+			ID:                        specRow.ID,
+			OrgID:                     specRow.OrgID,
+			RepoID:                    specRow.RepoID,
+			RepoGithubFullName:        specRow.RepoGithubFullName,
+			TestKey:                   specRow.TestKey,
+			Suite:                     specRow.Suite,
+			FilePath:                  specRow.FilePath,
+			DescribeHierarchy:         nonNilStringSlice(specRow.DescribeHierarchy),
+			TestTitle:                 specRow.TestTitle,
+			CanonicalName:             specRow.CanonicalName,
+			VariantKey:                specRow.VariantKey,
+			OwnerTeam:                 specRow.OwnerTeam,
+			OwnerSource:               specRow.OwnerSource,
+			CurrentState:              State(specRow.CurrentState),
+			LastSeenAt:                specRow.LastSeenAt,
+			LastSeenOnDefaultBranchAt: specRow.LastSeenOnDefaultBranchAt,
+			CreatedAt:                 specRow.CreatedAt,
+			UpdatedAt:                 specRow.UpdatedAt,
 		}
 		if active != nil {
 			idCopy := active.ID

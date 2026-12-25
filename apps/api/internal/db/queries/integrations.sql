@@ -179,10 +179,13 @@ SELECT
     qr.enforcement_mode,
     qr.reason_summary,
     qr.owner_handle,
+    qr.owner_source,
     qr.created_by_actor,
     qr.approved_by_user,
     qr.masked_ci_hits,
     qr.sla_due_at,
+    qr.sla_notified_tier,
+    qr.sla_last_notified_at,
     qr.quarantined_at,
     qr.resolved_at,
     qr.recovery_cycle,
@@ -192,6 +195,7 @@ SELECT
     ts.canonical_name,
     ts.test_title,
     ts.variant_key,
+    ts.owner_team,
     r.github_full_name
 FROM quarantine_records qr
 JOIN test_specs ts

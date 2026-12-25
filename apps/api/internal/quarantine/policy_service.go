@@ -1,0 +1,457 @@
+package quarantine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
+)
+
+// BudgetUtilization reports a repository's current active quarantine debt against its effective cap.
+type BudgetUtilization struct {
+	ActiveCount int  `json:"active_count"`
+	Limit       int  `json:"limit"`
+	Remaining   int  `json:"remaining"`
+	Exceeded    bool `json:"exceeded"`
+}
+
+// EffectivePolicyWithBudget enriches ResolvedPolicySnapshot with live repository budget utilization
+// and optional quarantine.yaml sync provenance.
+type EffectivePolicyWithBudget struct {
+	policy.ResolvedPolicySnapshot
+	Budget                 BudgetUtilization `json:"budget"`
+	QuarantineYAMLSHA      string            `json:"quarantine_yaml_sha,omitempty"`
+	QuarantineYAMLSyncedAt *time.Time        `json:"quarantine_yaml_synced_at,omitempty"`
+	QuarantineYAMLError    string            `json:"quarantine_yaml_error,omitempty"`
+}
+
+// SpecPolicyQuery optionally selects a spec for spec_override evaluation in GET /effective-policy.
+type SpecPolicyQuery struct {
+	SpecID   *uuid.UUID
+	FilePath string
+	Suite    string
+	Variant  string
+}
+
+// OrganizationPolicyResult is returned by PUT /api/v1/orgs/current/policy.
+type OrganizationPolicyResult struct {
+	Organization   sqlcdb.Organization           `json:"organization"`
+	ResolvedPolicy policy.ResolvedPolicySnapshot `json:"resolved_policy"`
+}
+
+// GetEffectivePolicyWithBudget returns the resolved policy snapshot (including optional
+// spec_override evaluation), active quarantine budget utilization, and quarantine.yaml sync metadata.
+func (s *Service) GetEffectivePolicyWithBudget(ctx context.Context, repoID uuid.UUID, query *SpecPolicyQuery) (EffectivePolicyWithBudget, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return EffectivePolicyWithBudget{}, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsRepo(repoID) {
+		return EffectivePolicyWithBudget{}, ErrRepoScopeMismatch
+	}
+
+	var out EffectivePolicyWithBudget
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		specCtx, err := resolveSpecMatchContextTx(ctx, q, tc.OrgID, repoID, query)
+		if err != nil {
+			return err
+		}
+		snap, repoRow, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, repoID, specCtx)
+		if err != nil {
+			return err
+		}
+		budget, err := computeRepoBudgetTx(ctx, q, tc.OrgID, repoID, snap.Effective.MaxQuarantinedSpecs)
+		if err != nil {
+			return err
+		}
+		out = EffectivePolicyWithBudget{
+			ResolvedPolicySnapshot: snap,
+			Budget:                 budget,
+			QuarantineYAMLSHA:      repoRow.QuarantineYamlSha,
+			QuarantineYAMLSyncedAt: repoRow.QuarantineYamlSyncedAt,
+			QuarantineYAMLError:    repoRow.QuarantineYamlError,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// UpdateOrganizationPolicy validates and persists org-level policy overrides & org hard ceilings.
+// Requires human approval authority (actor_type = 'user' + quarantine:approve) per Invariants #7 & #15.
+func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) (OrganizationPolicyResult, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return OrganizationPolicyResult{}, tenant.ErrMissingTenantContext
+	}
+	if err := ValidateApprovalAuthority(tc, "update organization policy"); err != nil {
+		return OrganizationPolicyResult{}, err
+	}
+	if tc.RepoID != nil {
+		return OrganizationPolicyResult{}, fmt.Errorf("%w: org-wide credentials are required to update organization policy", ErrRepoScopeMismatch)
+	}
+
+	ov, err := policy.DecodeStrictJSON(rawJSON, true)
+	if err != nil {
+		return OrganizationPolicyResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ov.ConfigRevision)), "quarantine.yaml@") {
+		return OrganizationPolicyResult{}, fmt.Errorf("%w: config_revision cannot spoof quarantine.yaml@ provenance on organization policy updates", ErrValidation)
+	}
+	encoded, err := json.Marshal(ov)
+	if err != nil {
+		return OrganizationPolicyResult{}, err
+	}
+
+	var result OrganizationPolicyResult
+	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		org, err := q.UpdateOrganizationPolicy(ctx, sqlcdb.UpdateOrganizationPolicyParams{
+			ID:         tc.OrgID,
+			PlanLimits: encoded,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		snap := policy.Resolve(org.PlanLimits, "org:"+org.Slug, nil, "", nil)
+		evPayload, err := json.Marshal(map[string]any{
+			"org_id":          org.ID,
+			"resolved_policy": snap,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+			OrgID:       tc.OrgID,
+			EventType:   "policy.org.updated",
+			AggregateID: org.ID,
+			ActorID:     tc.ActorID,
+			ActorType:   tc.ActorType,
+			Payload:     evPayload,
+		}); err != nil {
+			return err
+		}
+
+		result = OrganizationPolicyResult{
+			Organization:   org,
+			ResolvedPolicy: snap,
+		}
+		return nil
+	})
+	return result, err
+}
+
+// UpdateRepositoryPolicy validates and persists API/UI-managed repository policy overrides.
+// Requires human approval authority (actor_type = 'user' + quarantine:approve).
+func (s *Service) UpdateRepositoryPolicy(ctx context.Context, repoID uuid.UUID, rawJSON []byte) (EffectivePolicyWithBudget, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return EffectivePolicyWithBudget{}, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsRepo(repoID) {
+		return EffectivePolicyWithBudget{}, ErrRepoScopeMismatch
+	}
+	if err := ValidateApprovalAuthority(tc, "update repository policy"); err != nil {
+		return EffectivePolicyWithBudget{}, err
+	}
+
+	ov, err := policy.DecodeStrictJSON(rawJSON, false)
+	if err != nil {
+		return EffectivePolicyWithBudget{}, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ov.ConfigRevision)), "quarantine.yaml@") {
+		return EffectivePolicyWithBudget{}, fmt.Errorf("%w: config_revision cannot spoof quarantine.yaml@ provenance on API policy updates", ErrValidation)
+	}
+	encoded, err := json.Marshal(ov)
+	if err != nil {
+		return EffectivePolicyWithBudget{}, err
+	}
+
+	var out EffectivePolicyWithBudget
+	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		org, err := q.GetOrganizationByID(ctx, tc.OrgID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		repoRow, err := q.UpdateRepositoryPolicy(ctx, sqlcdb.UpdateRepositoryPolicyParams{
+			OrgID:                  tc.OrgID,
+			ID:                     repoID,
+			PolicyConfig:           encoded,
+			QuarantineYamlSha:      "",
+			QuarantineYamlSyncedAt: nil,
+			QuarantineYamlError:    "",
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		snap := resolveSnapshotFromRows(org, repoRow, nil)
+		budget, err := computeRepoBudgetTx(ctx, q, tc.OrgID, repoID, snap.Effective.MaxQuarantinedSpecs)
+		if err != nil {
+			return err
+		}
+
+		evPayload, err := json.Marshal(map[string]any{
+			"repo_id":         repoRow.ID,
+			"source":          "api",
+			"resolved_policy": snap,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+			OrgID:       tc.OrgID,
+			EventType:   "policy.repo.updated",
+			AggregateID: repoRow.ID,
+			ActorID:     tc.ActorID,
+			ActorType:   tc.ActorType,
+			Payload:     evPayload,
+		}); err != nil {
+			return err
+		}
+
+		out = EffectivePolicyWithBudget{
+			ResolvedPolicySnapshot: snap,
+			Budget:                 budget,
+			QuarantineYAMLSHA:      repoRow.QuarantineYamlSha,
+			QuarantineYAMLSyncedAt: repoRow.QuarantineYamlSyncedAt,
+			QuarantineYAMLError:    repoRow.QuarantineYamlError,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// SyncRepositoryPolicyYAML validates and syncs an optional checked-in quarantine.yaml file.
+// On validation failure, records quarantine_yaml_error WITHOUT overwriting the previous valid
+// policy_config or SHA so broken YAML pushes never silently reset or weaken active policy.
+func (s *Service) SyncRepositoryPolicyYAML(ctx context.Context, repoID uuid.UUID, rawYAML []byte, commitSHA string) (EffectivePolicyWithBudget, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return EffectivePolicyWithBudget{}, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsRepo(repoID) {
+		return EffectivePolicyWithBudget{}, ErrRepoScopeMismatch
+	}
+	if err := ValidateApprovalAuthority(tc, "sync repository quarantine.yaml policy"); err != nil {
+		return EffectivePolicyWithBudget{}, err
+	}
+
+	ov, parseErr := policy.ParseAndValidateYAML(rawYAML, commitSHA)
+	if parseErr != nil {
+		errMsg := truncateError(parseErr.Error(), 500)
+		recordErr := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+			_, rErr := q.RecordRepositoryYAMLSyncError(ctx, sqlcdb.RecordRepositoryYAMLSyncErrorParams{
+				OrgID:               tc.OrgID,
+				ID:                  repoID,
+				QuarantineYamlError: errMsg,
+			})
+			if errors.Is(rErr, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return rErr
+		})
+		if errors.Is(recordErr, ErrNotFound) {
+			return EffectivePolicyWithBudget{}, ErrNotFound
+		}
+		if recordErr != nil {
+			return EffectivePolicyWithBudget{}, recordErr
+		}
+		return EffectivePolicyWithBudget{}, fmt.Errorf("%w: %v", ErrValidation, parseErr)
+	}
+
+	encoded, err := json.Marshal(ov)
+	if err != nil {
+		return EffectivePolicyWithBudget{}, err
+	}
+	sha := strings.TrimSpace(commitSHA)
+	now := time.Now().UTC()
+
+	var out EffectivePolicyWithBudget
+	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		org, err := q.GetOrganizationByID(ctx, tc.OrgID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		repoRow, err := q.UpdateRepositoryPolicy(ctx, sqlcdb.UpdateRepositoryPolicyParams{
+			OrgID:                  tc.OrgID,
+			ID:                     repoID,
+			PolicyConfig:           encoded,
+			QuarantineYamlSha:      sha,
+			QuarantineYamlSyncedAt: &now,
+			QuarantineYamlError:    "",
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		snap := resolveSnapshotFromRows(org, repoRow, nil)
+		budget, err := computeRepoBudgetTx(ctx, q, tc.OrgID, repoID, snap.Effective.MaxQuarantinedSpecs)
+		if err != nil {
+			return err
+		}
+
+		evPayload, err := json.Marshal(map[string]any{
+			"repo_id":         repoRow.ID,
+			"source":          "quarantine.yaml",
+			"commit_sha":      sha,
+			"resolved_policy": snap,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+			OrgID:       tc.OrgID,
+			EventType:   "policy.repo.yaml_synced",
+			AggregateID: repoRow.ID,
+			ActorID:     tc.ActorID,
+			ActorType:   tc.ActorType,
+			Payload:     evPayload,
+		}); err != nil {
+			return err
+		}
+
+		out = EffectivePolicyWithBudget{
+			ResolvedPolicySnapshot: snap,
+			Budget:                 budget,
+			QuarantineYAMLSHA:      repoRow.QuarantineYamlSha,
+			QuarantineYAMLSyncedAt: repoRow.QuarantineYamlSyncedAt,
+			QuarantineYAMLError:    repoRow.QuarantineYamlError,
+		}
+		return nil
+	})
+	return out, err
+}
+
+func resolveSpecMatchContextTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID, query *SpecPolicyQuery) (*policy.SpecMatchContext, error) {
+	if query == nil {
+		return nil, nil
+	}
+	if query.SpecID != nil && *query.SpecID != uuid.Nil {
+		spec, err := q.GetTestSpecDetailByID(ctx, sqlcdb.GetTestSpecDetailByIDParams{
+			OrgID: orgID,
+			ID:    *query.SpecID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		if spec.RepoID != repoID {
+			return nil, ErrNotFound
+		}
+		return &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		}, nil
+	}
+	if strings.TrimSpace(query.FilePath) == "" && strings.TrimSpace(query.Suite) == "" && strings.TrimSpace(query.Variant) == "" {
+		return nil, nil
+	}
+	normPath := ""
+	if trimmed := strings.TrimSpace(query.FilePath); trimmed != "" {
+		normPath = fingerprint.NormalizeFilePath(trimmed)
+	}
+	return &policy.SpecMatchContext{
+		FilePath: normPath,
+		Suite:    strings.TrimSpace(query.Suite),
+		Variant:  strings.TrimSpace(query.Variant),
+	}, nil
+}
+
+func computeRepoBudgetTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID, limit int) (BudgetUtilization, error) {
+	activeCount, err := q.CountActiveQuarantinesByRepo(ctx, sqlcdb.CountActiveQuarantinesByRepoParams{
+		OrgID:  orgID,
+		RepoID: repoID,
+	})
+	if err != nil {
+		return BudgetUtilization{}, err
+	}
+	active := int(activeCount)
+	rem := limit - active
+	if rem < 0 {
+		rem = 0
+	}
+	return BudgetUtilization{
+		ActiveCount: active,
+		Limit:       limit,
+		Remaining:   rem,
+		Exceeded:    active >= limit,
+	}, nil
+}
+
+func resolveSnapshotFromRows(org sqlcdb.Organization, repo sqlcdb.Repository, specCtx *policy.SpecMatchContext) policy.ResolvedPolicySnapshot {
+	repoRef := "repo:" + repo.GithubFullName
+	if strings.TrimSpace(repo.QuarantineYamlSha) != "" {
+		repoRef = "quarantine.yaml@" + strings.TrimSpace(repo.QuarantineYamlSha)
+	}
+	return policy.ResolveForSpec(
+		org.PlanLimits,
+		"org:"+org.Slug,
+		repo.PolicyConfig,
+		repoRef,
+		specCtx,
+	)
+}
+
+func resolveSpecPolicyWithRepoTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	orgID, repoID uuid.UUID,
+	specCtx *policy.SpecMatchContext,
+) (policy.ResolvedPolicySnapshot, sqlcdb.Repository, error) {
+	snap, _, repo, err := resolveSpecPolicyWithOrgRepoTx(ctx, q, orgID, repoID, specCtx)
+	return snap, repo, err
+}
+
+func resolveSpecPolicyWithOrgRepoTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	orgID, repoID uuid.UUID,
+	specCtx *policy.SpecMatchContext,
+) (policy.ResolvedPolicySnapshot, sqlcdb.Organization, sqlcdb.Repository, error) {
+	org, err := q.GetOrganizationByID(ctx, orgID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return policy.ResolvedPolicySnapshot{}, sqlcdb.Organization{}, sqlcdb.Repository{}, ErrNotFound
+		}
+		return policy.ResolvedPolicySnapshot{}, sqlcdb.Organization{}, sqlcdb.Repository{}, err
+	}
+	repo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+		OrgID: orgID,
+		ID:    repoID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return policy.ResolvedPolicySnapshot{}, sqlcdb.Organization{}, sqlcdb.Repository{}, ErrNotFound
+		}
+		return policy.ResolvedPolicySnapshot{}, sqlcdb.Organization{}, sqlcdb.Repository{}, err
+	}
+	return resolveSnapshotFromRows(org, repo, specCtx), org, repo, nil
+}

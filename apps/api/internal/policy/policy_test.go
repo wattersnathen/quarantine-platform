@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -100,5 +101,114 @@ func TestResolve_RecoveryAndHeartbeatClamping(t *testing.T) {
 	}
 	if len(snap.Clamped) != 2 {
 		t.Fatalf("expected 2 clamped fields, got %+v", snap.Clamped)
+	}
+}
+
+func TestParseAndValidateYAML_AndSpecOverrides(t *testing.T) {
+	rawYAML := []byte(`
+default_enforcement_mode: skip
+sla_days: 30
+stale_spec_retire_days: 45
+sla_escalation_team_hours: 24
+sla_escalation_em_hours: 72
+spec_overrides:
+  - file_pattern: "tests/checkout/**"
+    suite: "web-e2e"
+    default_enforcement_mode: soft_fail
+    sla_days: 5
+    stale_spec_retire_days: 15
+`)
+	ov, err := ParseAndValidateYAML(rawYAML, "abc1234")
+	if err != nil {
+		t.Fatalf("ParseAndValidateYAML failed: %v", err)
+	}
+	if ov.ConfigRevision != "quarantine.yaml@abc1234" {
+		t.Fatalf("expected config_revision=quarantine.yaml@abc1234, got %q", ov.ConfigRevision)
+	}
+
+	orgJSON := []byte(`{"hard_max_sla_days": 10, "hard_max_stale_retire_days": 20}`)
+	repoJSON, err := json.Marshal(ov)
+	if err != nil {
+		t.Fatalf("marshal ov: %v", err)
+	}
+
+	snap := ResolveForSpec(orgJSON, "org:acme", repoJSON, "quarantine.yaml@abc1234", &SpecMatchContext{
+		FilePath: "tests/checkout/nested/pay.spec.ts",
+		Suite:    "web-e2e",
+	})
+	if snap.Effective.DefaultEnforcementMode != ModeSoftFail {
+		t.Fatalf("expected spec_override mode=soft_fail, got %s", snap.Effective.DefaultEnforcementMode)
+	}
+	if snap.Effective.SLADays != 5 || snap.Provenance["sla_days"].Source != SourceSpecOverride {
+		t.Fatalf("expected spec_override sla_days=5, got %d (%+v)", snap.Effective.SLADays, snap.Provenance["sla_days"])
+	}
+	if snap.Effective.StaleSpecRetireDays != 15 {
+		t.Fatalf("expected spec_override stale_spec_retire_days=15, got %d", snap.Effective.StaleSpecRetireDays)
+	}
+
+	// Non-matching spec falls back to repo_config clamped by org hard limits.
+	other := ResolveForSpec(orgJSON, "org:acme", repoJSON, "quarantine.yaml@abc1234", &SpecMatchContext{
+		FilePath: "tests/auth/login.spec.ts",
+		Suite:    "web-e2e",
+	})
+	if other.Effective.SLADays != 10 || other.Effective.StaleSpecRetireDays != 20 {
+		t.Fatalf("expected org hard ceilings 10/20, got %d/%d", other.Effective.SLADays, other.Effective.StaleSpecRetireDays)
+	}
+
+	// Reject unknown / state-override keys in quarantine.yaml.
+	if _, err := ParseAndValidateYAML([]byte("quarantined_specs:\n  - foo.spec.ts\n"), "abc1234"); err == nil {
+		t.Fatalf("expected error for unknown state-override key in quarantine.yaml")
+	}
+	// Reject hard_max_* in repo-level YAML.
+	if _, err := ParseAndValidateYAML([]byte("hard_max_sla_days: 5\n"), "abc1234"); err == nil {
+		t.Fatalf("expected error for hard_max_* in repo quarantine.yaml")
+	}
+	// Reject null/empty/scalar YAML documents, null field values, and YAML anchors/aliases (CWE-776).
+	for _, bad := range []string{
+		"null\n",
+		"~\n",
+		"- item1\n",
+		"a: &anchor\n  sla_days: 5\nb: *anchor\n",
+		"sla_days: 5\nsla_days: 10\n",
+		"burn_in_runs: null\n",
+		"burn_in_runs:\n",
+		"spec_overrides:\n  - file_pattern: \"tests/**\"\n    burn_in_runs: null\n",
+	} {
+		if _, err := ParseAndValidateYAML([]byte(bad), "abc1234"); err == nil {
+			t.Fatalf("expected error for adversarial YAML %q", bad)
+		}
+	}
+	// Reject JSON null, null fields, and duplicate JSON keys in DecodeStrictJSON.
+	for _, badJSON := range []string{
+		"null",
+		`{"burn_in_runs": null}`,
+		`{"burn_in_runs": 20, "burn_in_runs": 1}`,
+		`{"spec_overrides": [{"file_pattern": "tests/**", "burn_in_runs": null}]}`,
+		`{"spec_overrides": [{"file_pattern": "tests/**", "sla_days": 5, "sla_days": 10}]}`,
+	} {
+		if _, err := DecodeStrictJSON([]byte(badJSON), false); err == nil {
+			t.Fatalf("expected error for invalid JSON %s", badJSON)
+		}
+	}
+}
+
+func TestMatchGlob_StarAndDoubleStar(t *testing.T) {
+	cases := []struct {
+		pattern string
+		path    string
+		want    bool
+	}{
+		{"tests/checkout/**", "tests/checkout/pay.spec.ts", true},
+		{"tests/checkout/**", "tests/checkout/a/b/pay.spec.ts", true},
+		{"tests/checkout/**", "tests/auth/login.spec.ts", false},
+		{"**/*.spec.ts", "a/b/c.spec.ts", true},
+		{"**/*.spec.ts", "root.spec.ts", true},
+		{"tests/*.spec.ts", "tests/a.spec.ts", true},
+		{"tests/*.spec.ts", "tests/sub/a.spec.ts", false},
+	}
+	for _, tc := range cases {
+		if got := MatchGlob(tc.pattern, tc.path); got != tc.want {
+			t.Errorf("MatchGlob(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
+		}
 	}
 }

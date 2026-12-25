@@ -201,17 +201,24 @@ type QuarantineRecord struct {
 	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
 	ConsecutivePasses int32       `json:"consecutive_passes"`
 	RecoveryCycle     int32       `json:"recovery_cycle"`
+	OwnerSource       string      `json:"owner_source"`
+	SlaNotifiedTier   int16       `json:"sla_notified_tier"`
+	SlaLastNotifiedAt *time.Time  `json:"sla_last_notified_at"`
+	SlaDeliveryStatus string      `json:"sla_delivery_status"`
 }
 
 type Repository struct {
-	ID                   uuid.UUID   `json:"id"`
-	OrgID                uuid.UUID   `json:"org_id"`
-	GithubFullName       string      `json:"github_full_name"`
-	GithubInstallationID pgtype.Int8 `json:"github_installation_id"`
-	PolicyConfig         []byte      `json:"policy_config"`
-	CreatedAt            time.Time   `json:"created_at"`
-	DefaultBranch        string      `json:"default_branch"`
-	RerunWorkflowFile    string      `json:"rerun_workflow_file"`
+	ID                     uuid.UUID   `json:"id"`
+	OrgID                  uuid.UUID   `json:"org_id"`
+	GithubFullName         string      `json:"github_full_name"`
+	GithubInstallationID   pgtype.Int8 `json:"github_installation_id"`
+	PolicyConfig           []byte      `json:"policy_config"`
+	CreatedAt              time.Time   `json:"created_at"`
+	DefaultBranch          string      `json:"default_branch"`
+	RerunWorkflowFile      string      `json:"rerun_workflow_file"`
+	QuarantineYamlSha      string      `json:"quarantine_yaml_sha"`
+	QuarantineYamlSyncedAt *time.Time  `json:"quarantine_yaml_synced_at"`
+	QuarantineYamlError    string      `json:"quarantine_yaml_error"`
 }
 
 type RerunJob struct {
@@ -274,19 +281,21 @@ type TestRunResult struct {
 }
 
 type TestSpec struct {
-	ID                uuid.UUID `json:"id"`
-	OrgID             uuid.UUID `json:"org_id"`
-	RepoID            uuid.UUID `json:"repo_id"`
-	TestKey           string    `json:"test_key"`
-	Suite             string    `json:"suite"`
-	FilePath          string    `json:"file_path"`
-	CanonicalName     string    `json:"canonical_name"`
-	VariantKey        string    `json:"variant_key"`
-	OwnerTeam         string    `json:"owner_team"`
-	CurrentState      string    `json:"current_state"`
-	LastSeenAt        time.Time `json:"last_seen_at"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-	DescribeHierarchy []string  `json:"describe_hierarchy"`
-	TestTitle         string    `json:"test_title"`
+	ID                        uuid.UUID  `json:"id"`
+	OrgID                     uuid.UUID  `json:"org_id"`
+	RepoID                    uuid.UUID  `json:"repo_id"`
+	TestKey                   string     `json:"test_key"`
+	Suite                     string     `json:"suite"`
+	FilePath                  string     `json:"file_path"`
+	CanonicalName             string     `json:"canonical_name"`
+	VariantKey                string     `json:"variant_key"`
+	OwnerTeam                 string     `json:"owner_team"`
+	CurrentState              string     `json:"current_state"`
+	LastSeenAt                time.Time  `json:"last_seen_at"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
+	DescribeHierarchy         []string   `json:"describe_hierarchy"`
+	TestTitle                 string     `json:"test_title"`
+	OwnerSource               string     `json:"owner_source"`
+	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
 }

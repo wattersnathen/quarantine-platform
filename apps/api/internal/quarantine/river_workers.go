@@ -324,15 +324,14 @@ func (w *HeartbeatSweepWorker) Work(ctx context.Context, job *river.Job[Heartbea
 				return nil
 			}
 
-			policyCache := make(map[uuid.UUID]policy.ResolvedPolicySnapshot)
 			for _, cand := range candidates {
-				snap, ok := policyCache[cand.RepoID]
-				if !ok {
-					snap, err = resolveRepoPolicyTx(tenantCtx, q, orgID, cand.RepoID)
-					if err != nil {
-						return err
-					}
-					policyCache[cand.RepoID] = snap
+				snap, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, orgID, cand.RepoID, &policy.SpecMatchContext{
+					FilePath: cand.FilePath,
+					Suite:    cand.Suite,
+					Variant:  cand.VariantKey,
+				})
+				if err != nil {
+					return err
 				}
 
 				if !isHeartbeatDue(cand, snap.Effective, now, job.Args.ForceAll) {
@@ -343,7 +342,7 @@ func (w *HeartbeatSweepWorker) Work(ctx context.Context, job *river.Job[Heartbea
 				if ref == "" {
 					ref = "main"
 				}
-				_, err := w.svc.createRerunInTx(tenantCtx, q, tx, tc, createRerunTxParams{
+				_, err = w.svc.createRerunInTx(tenantCtx, q, tx, tc, createRerunTxParams{
 					RepoID:             cand.RepoID,
 					QuarantineRecordID: cand.QuarantineRecordID,
 					TestSpecID:         cand.TestSpecID,
@@ -439,6 +438,8 @@ type RiverConfig struct {
 	StartWorkers                     bool
 	MaxWorkers                       int
 	HeartbeatInterval                time.Duration
+	SLASweepInterval                 time.Duration
+	RetireSweepInterval              time.Duration
 	Logger                           *slog.Logger
 	TestOnly                         bool
 	FastRetryForTest                 bool
@@ -449,6 +450,7 @@ type RiverConfig struct {
 	AllowInsecureIntegrationLoopback bool
 	JiraCommentWaitTimeout           time.Duration
 	JiraCommentSnoozeInterval        time.Duration
+	OwnershipClient                  github.OwnershipClient
 }
 
 type fastTestRetryPolicy struct{}
@@ -520,6 +522,25 @@ func NewRiverClient(
 		commentSnooze:  cfg.JiraCommentSnoozeInterval,
 		logger:         cfg.Logger,
 	})
+	ownerClient := cfg.OwnershipClient
+	if ownerClient == nil {
+		ownerClient = github.UnconfiguredOwnershipClient{Logger: cfg.Logger}
+	}
+	river.AddWorker(workers, &OwnershipResolveWorker{
+		pool:   pool,
+		client: ownerClient,
+		logger: cfg.Logger,
+	})
+	river.AddWorker(workers, &SLASweepWorker{
+		pool:   pool,
+		svc:    svc,
+		logger: cfg.Logger,
+	})
+	river.AddWorker(workers, &StaleSpecRetireSweepWorker{
+		pool:   pool,
+		svc:    svc,
+		logger: cfg.Logger,
+	})
 
 	rc := &river.Config{
 		Schema:   schema,
@@ -545,11 +566,33 @@ func NewRiverClient(
 		if hbInterval <= 0 {
 			hbInterval = 1 * time.Hour
 		}
+		slaInterval := cfg.SLASweepInterval
+		if slaInterval <= 0 {
+			slaInterval = 1 * time.Hour
+		}
+		retireInterval := cfg.RetireSweepInterval
+		if retireInterval <= 0 {
+			retireInterval = 6 * time.Hour
+		}
 		rc.PeriodicJobs = []*river.PeriodicJob{
 			river.NewPeriodicJob(
 				river.PeriodicInterval(hbInterval),
 				func() (river.JobArgs, *river.InsertOpts) {
 					return HeartbeatSweepArgs{}, nil
+				},
+				&river.PeriodicJobOpts{RunOnStart: false},
+			),
+			river.NewPeriodicJob(
+				river.PeriodicInterval(slaInterval),
+				func() (river.JobArgs, *river.InsertOpts) {
+					return SLASweepArgs{}, nil
+				},
+				&river.PeriodicJobOpts{RunOnStart: false},
+			),
+			river.NewPeriodicJob(
+				river.PeriodicInterval(retireInterval),
+				func() (river.JobArgs, *river.InsertOpts) {
+					return StaleSpecRetireSweepArgs{}, nil
 				},
 				&river.PeriodicJobOpts{RunOnStart: false},
 			),

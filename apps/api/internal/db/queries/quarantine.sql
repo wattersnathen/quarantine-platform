@@ -22,16 +22,22 @@ SET suite = EXCLUDED.suite,
     variant_key = EXCLUDED.variant_key,
     last_seen_at = now(),
     updated_at = now()
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title;
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at;
+
+-- name: TouchTestSpecDefaultBranchSeen :exec
+UPDATE test_specs
+SET last_seen_on_default_branch_at = now(),
+    updated_at = now()
+WHERE org_id = $1 AND id = $2;
 
 -- name: GetTestSpecByIDForUpdate :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
 FROM test_specs
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
 
 -- name: GetTestSpecByKey :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
 FROM test_specs
 WHERE org_id = $1 AND test_key = $2;
 
@@ -40,7 +46,7 @@ UPDATE test_specs
 SET current_state = $3,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title;
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at;
 
 -- name: CreateQuarantineRecord :one
 INSERT INTO quarantine_records (
@@ -54,13 +60,14 @@ INSERT INTO quarantine_records (
     approved_by_user,
     sla_due_at,
     quarantined_at,
-    resolved_at
+    resolved_at,
+    owner_source
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status;
 
 -- name: GetActiveQuarantineBySpecID :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL;
 
@@ -83,7 +90,7 @@ JOIN test_specs ts
 WHERE qr.org_id = $1 AND qr.id = $2;
 
 -- name: GetQuarantineRecordByIDForUpdate :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status
 FROM quarantine_records
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
@@ -97,10 +104,13 @@ SELECT
     qr.enforcement_mode,
     qr.reason_summary,
     qr.owner_handle,
+    qr.owner_source,
     qr.created_by_actor,
     qr.approved_by_user,
     qr.masked_ci_hits,
     qr.sla_due_at,
+    qr.sla_notified_tier,
+    qr.sla_last_notified_at,
     qr.quarantined_at,
     qr.resolved_at,
     qr.last_confirmed_at,
@@ -114,6 +124,7 @@ SELECT
     ts.file_path,
     ts.canonical_name,
     ts.variant_key,
+    ts.owner_team,
     ts.current_state AS spec_current_state
 FROM quarantine_records qr
 JOIN test_specs ts
@@ -129,10 +140,13 @@ SELECT
     qr.enforcement_mode,
     qr.reason_summary,
     qr.owner_handle,
+    qr.owner_source,
     qr.created_by_actor,
     qr.approved_by_user,
     qr.masked_ci_hits,
     qr.sla_due_at,
+    qr.sla_notified_tier,
+    qr.sla_last_notified_at,
     qr.quarantined_at,
     qr.resolved_at,
     qr.last_confirmed_at,
@@ -146,6 +160,7 @@ SELECT
     ts.file_path,
     ts.canonical_name,
     ts.variant_key,
+    ts.owner_team,
     ts.current_state AS spec_current_state
 FROM quarantine_records qr
 JOIN test_specs ts
@@ -169,9 +184,10 @@ SET status = $3,
     quarantined_at = $9,
     resolved_at = $10,
     recovery_cycle = $11,
+    owner_source = $12,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle;
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status;
 
 -- name: IncrementQuarantineMaskedCIHits :exec
 UPDATE quarantine_records
@@ -370,8 +386,10 @@ SELECT
     ts.canonical_name,
     ts.variant_key,
     ts.owner_team,
+    ts.owner_source,
     ts.current_state,
     ts.last_seen_at,
+    ts.last_seen_on_default_branch_at,
     ts.created_at,
     ts.updated_at,
     qr.id AS active_quarantine_id,
@@ -425,8 +443,10 @@ SELECT
     ts.canonical_name,
     ts.variant_key,
     ts.owner_team,
+    ts.owner_source,
     ts.current_state,
     ts.last_seen_at,
+    ts.last_seen_on_default_branch_at,
     ts.created_at,
     ts.updated_at
 FROM test_specs ts
@@ -443,10 +463,13 @@ SELECT
     qr.enforcement_mode,
     qr.reason_summary,
     qr.owner_handle,
+    qr.owner_source,
     qr.created_by_actor,
     qr.approved_by_user,
     qr.masked_ci_hits,
     qr.sla_due_at,
+    qr.sla_notified_tier,
+    qr.sla_last_notified_at,
     qr.quarantined_at,
     qr.resolved_at,
     qr.last_confirmed_at,
@@ -460,6 +483,7 @@ SELECT
     ts.file_path,
     ts.canonical_name,
     ts.variant_key,
+    ts.owner_team,
     ts.current_state AS spec_current_state
 FROM quarantine_records qr
 JOIN test_specs ts

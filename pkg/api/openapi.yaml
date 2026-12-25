@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.7.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2D — Per-Tenant Slack & Resilient Jira Adapters).
+  version: 0.8.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 3A — Ownership, Budgets & SLA Sweeps).
 servers:
   - url: http://localhost:8080
 security:
@@ -38,6 +38,29 @@ paths:
                 $ref: "#/components/schemas/Organization"
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/orgs/current/policy:
+    put:
+      summary: Update organization-level policy overrides and org hard ceilings (human approver only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PolicyOverridesInput"
+      responses:
+        "200":
+          description: Updated organization details and resolved org policy baseline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationPolicyResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
 
   /api/v1/api-keys:
     get:
@@ -214,7 +237,7 @@ paths:
 
   /api/v1/repos/{id}/effective-policy:
     get:
-      summary: Inspect resolved effective policy and per-field provenance for a repository
+      summary: Inspect resolved effective policy, budget utilization, and per-field provenance for a repository (with optional spec_override evaluation)
       parameters:
         - name: id
           in: path
@@ -222,19 +245,157 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: file_path
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: suite
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: variant
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: spec_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
-          description: Resolved policy snapshot with provenance, non-default keys, and any clamped limits
+          description: Resolved policy snapshot with provenance, non-default keys, any clamped limits, and active budget utilization
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ResolvedPolicySnapshot"
+                $ref: "#/components/schemas/EffectivePolicyWithBudget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/v1/repos/{id}/policy:
+    put:
+      summary: Update repository-level policy overrides via API/UI (human approver only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PolicyOverridesInput"
+      responses:
+        "200":
+          description: Updated repository effective policy and budget snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectivePolicyWithBudget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/repos/{id}/policy/sync-yaml:
+    post:
+      summary: Validate and sync an optional checked-in quarantine.yaml policy document for a repository
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncPolicyYAMLRequest"
+      responses:
+        "200":
+          description: Validated and persisted quarantine.yaml policy with commit SHA provenance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectivePolicyWithBudget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/resolve-owner:
+    post:
+      summary: Resolve or refresh spec/quarantine ownership via CODEOWNERS and git blame fallback
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force:
+                  type: boolean
+                  default: false
+                  description: When true, overwrites an existing manual owner with the resolved CODEOWNERS/git-blame owner
+      responses:
+        "200":
+          description: Ownership resolution outcome and updated quarantine detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveOwnershipResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          description: Upstream GitHub API request failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: GitHub ownership client is not configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/ingest/runs:
     post:
@@ -1288,7 +1449,17 @@ components:
           $ref: "#/components/schemas/EnforcementMode"
         sla_days:
           type: integer
+        sla_escalation_team_hours:
+          type: integer
+        sla_escalation_em_hours:
+          type: integer
+        stale_spec_retire_days:
+          type: integer
         burn_in_runs:
+          type: integer
+        recovery_pass_threshold:
+          type: integer
+        heartbeat_interval_hours:
           type: integer
         auto_unquarantine_after_burnin:
           type: boolean
@@ -1347,6 +1518,11 @@ components:
             $ref: "#/components/schemas/ClampedField"
         config_revision:
           type: string
+        spec_overrides_applied:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ResolvedPolicySnapshot"
+          description: Per-spec policy snapshots recorded when spec_overrides affected a run evaluation
 
     QuarantineManifestItem:
       type: object
@@ -1667,6 +1843,11 @@ components:
           type: string
         owner_handle:
           type: string
+        owner_team:
+          type: string
+        owner_source:
+          type: string
+          enum: ["", manual, codeowners, git_blame]
         created_by_actor:
           type: string
         approved_by_user:
@@ -1674,6 +1855,13 @@ components:
         masked_ci_hits:
           type: integer
         sla_due_at:
+          type: [string, "null"]
+          format: date-time
+        sla_notified_tier:
+          type: integer
+          minimum: 0
+          maximum: 3
+        sla_last_notified_at:
           type: [string, "null"]
           format: date-time
         quarantined_at:
@@ -1774,10 +1962,16 @@ components:
           type: string
         owner_team:
           type: string
+        owner_source:
+          type: string
+          enum: ["", manual, codeowners, git_blame]
         current_state:
           $ref: "#/components/schemas/SpecState"
         last_seen_at:
           type: string
+          format: date-time
+        last_seen_on_default_branch_at:
+          type: [string, "null"]
           format: date-time
         created_at:
           type: string
@@ -2348,7 +2542,7 @@ components:
         settings:
           type: object
           additionalProperties: true
-          description: Non-secret provider settings (slack -> default_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)
+          description: Non-secret provider settings (slack -> default_channel, escalation_team_channel, escalation_em_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)
         field_mappings:
           type: object
           additionalProperties: true
@@ -2461,3 +2655,145 @@ components:
           example: ephemeral
         text:
           type: string
+
+    SpecPolicyOverrideRule:
+      type: object
+      properties:
+        file_pattern:
+          type: string
+        suite:
+          type: string
+        variant:
+          type: string
+        default_enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        sla_days:
+          type: integer
+        sla_escalation_team_hours:
+          type: integer
+        sla_escalation_em_hours:
+          type: integer
+        burn_in_runs:
+          type: integer
+        recovery_pass_threshold:
+          type: integer
+        heartbeat_interval_hours:
+          type: integer
+        auto_unquarantine_after_burnin:
+          type: boolean
+        drift_blocks_ci:
+          type: boolean
+        stale_spec_retire_days:
+          type: integer
+
+    PolicyOverridesInput:
+      type: object
+      properties:
+        config_revision:
+          type: string
+        default_enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        sla_days:
+          type: integer
+        sla_escalation_team_hours:
+          type: integer
+        sla_escalation_em_hours:
+          type: integer
+        stale_spec_retire_days:
+          type: integer
+        burn_in_runs:
+          type: integer
+        recovery_pass_threshold:
+          type: integer
+        heartbeat_interval_hours:
+          type: integer
+        auto_unquarantine_after_burnin:
+          type: boolean
+        drift_blocks_ci:
+          type: boolean
+        max_quarantined_specs:
+          type: integer
+        agents_cannot_self_approve:
+          type: boolean
+          description: Non-overridable Invariant #15 (false attempts are clamped to true with provenance)
+        jira_done_requires_burnin:
+          type: boolean
+          description: Non-overridable Invariant #14 (false attempts are clamped to true with provenance)
+        hard_max_sla_days:
+          type: integer
+          description: Organization-level hard ceiling (rejected with 400 on repo-level endpoints)
+        hard_max_quarantined_specs:
+          type: integer
+          description: Organization-level hard ceiling (rejected with 400 on repo-level endpoints)
+        hard_max_stale_retire_days:
+          type: integer
+          description: Organization-level hard ceiling (rejected with 400 on repo-level endpoints)
+        spec_overrides:
+          type: array
+          items:
+            $ref: "#/components/schemas/SpecPolicyOverrideRule"
+
+    SyncPolicyYAMLRequest:
+      type: object
+      required: [yaml, commit_sha]
+      properties:
+        yaml:
+          type: string
+          description: Raw contents of checked-in quarantine.yaml (policy only; cannot mutate quarantine state)
+        commit_sha:
+          type: string
+          description: Git commit SHA associated with this quarantine.yaml revision
+
+    BudgetUtilization:
+      type: object
+      required: [active_count, limit, remaining, exceeded]
+      properties:
+        active_count:
+          type: integer
+        limit:
+          type: integer
+        remaining:
+          type: integer
+        exceeded:
+          type: boolean
+
+    EffectivePolicyWithBudget:
+      allOf:
+        - $ref: "#/components/schemas/ResolvedPolicySnapshot"
+        - type: object
+          required: [budget]
+          properties:
+            budget:
+              $ref: "#/components/schemas/BudgetUtilization"
+            quarantine_yaml_sha:
+              type: string
+            quarantine_yaml_synced_at:
+              type: [string, "null"]
+              format: date-time
+            quarantine_yaml_error:
+              type: string
+
+    OrganizationPolicyResponse:
+      type: object
+      required: [organization, resolved_policy]
+      properties:
+        organization:
+          $ref: "#/components/schemas/Organization"
+        resolved_policy:
+          $ref: "#/components/schemas/ResolvedPolicySnapshot"
+
+    ResolveOwnershipResponse:
+      type: object
+      required: [resolved, owner_handle, owner_team, owner_source, detail]
+      properties:
+        resolved:
+          type: boolean
+        owner_handle:
+          type: string
+        owner_team:
+          type: string
+        owner_source:
+          type: string
+          enum: ["", manual, codeowners, git_blame]
+        detail:
+          $ref: "#/components/schemas/QuarantineDetail"

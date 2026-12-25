@@ -383,6 +383,9 @@ SELECT
     qr.id AS quarantine_record_id,
     qr.test_spec_id,
     ts.repo_id,
+    ts.file_path,
+    ts.suite,
+    ts.variant_key,
     qr.enforcement_mode,
     qr.last_confirmed_at,
     qr.quarantined_at,
@@ -412,6 +415,9 @@ type ListHeartbeatCandidatesForOrgRow struct {
 	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
 	TestSpecID         uuid.UUID  `json:"test_spec_id"`
 	RepoID             uuid.UUID  `json:"repo_id"`
+	FilePath           string     `json:"file_path"`
+	Suite              string     `json:"suite"`
+	VariantKey         string     `json:"variant_key"`
 	EnforcementMode    string     `json:"enforcement_mode"`
 	LastConfirmedAt    *time.Time `json:"last_confirmed_at"`
 	QuarantinedAt      *time.Time `json:"quarantined_at"`
@@ -433,6 +439,9 @@ func (q *Queries) ListHeartbeatCandidatesForOrg(ctx context.Context, orgID uuid.
 			&i.QuarantineRecordID,
 			&i.TestSpecID,
 			&i.RepoID,
+			&i.FilePath,
+			&i.Suite,
+			&i.VariantKey,
 			&i.EnforcementMode,
 			&i.LastConfirmedAt,
 			&i.QuarantinedAt,

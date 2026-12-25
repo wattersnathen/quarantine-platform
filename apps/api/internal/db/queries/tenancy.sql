@@ -20,6 +20,12 @@ SET name = $2
 WHERE id = $1
 RETURNING id, slug, name, external_auth_org_id, plan_limits, created_at;
 
+-- name: UpdateOrganizationPolicy :one
+UPDATE organizations
+SET plan_limits = $2
+WHERE id = $1
+RETURNING id, slug, name, external_auth_org_id, plan_limits, created_at;
+
 -- name: ListOrgMemberships :many
 SELECT id, org_id, external_user_id, role, created_at
 FROM org_memberships
@@ -29,18 +35,33 @@ ORDER BY created_at ASC;
 -- name: CreateRepository :one
 INSERT INTO repositories (org_id, github_full_name, github_installation_id, policy_config)
 VALUES ($1, $2, $3, $4)
-RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file;
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error;
 
 -- name: GetRepositoryByID :one
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 FROM repositories
 WHERE org_id = $1 AND id = $2;
 
 -- name: ListRepositories :many
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 FROM repositories
 WHERE org_id = $1
 ORDER BY created_at DESC;
+
+-- name: UpdateRepositoryPolicy :one
+UPDATE repositories
+SET policy_config = $3,
+    quarantine_yaml_sha = $4,
+    quarantine_yaml_synced_at = $5,
+    quarantine_yaml_error = $6
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error;
+
+-- name: RecordRepositoryYAMLSyncError :one
+UPDATE repositories
+SET quarantine_yaml_error = $3
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error;
 
 -- name: CreateAPIKey :one
 INSERT INTO api_keys (org_id, repo_id, name, key_prefix, key_hash, actor_type, scopes)

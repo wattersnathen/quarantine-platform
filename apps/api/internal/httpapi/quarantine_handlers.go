@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
@@ -44,7 +45,29 @@ func (h *handler) handleGetEffectivePolicy(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	snap, err := h.qSvc.GetEffectivePolicy(r.Context(), repoID)
+	var specQuery *quarantine.SpecPolicyQuery
+	q := r.URL.Query()
+	specIDStr := strings.TrimSpace(q.Get("spec_id"))
+	filePath := strings.TrimSpace(q.Get("file_path"))
+	suite := strings.TrimSpace(q.Get("suite"))
+	variant := strings.TrimSpace(q.Get("variant"))
+	if specIDStr != "" || filePath != "" || suite != "" || variant != "" {
+		specQuery = &quarantine.SpecPolicyQuery{
+			FilePath: filePath,
+			Suite:    suite,
+			Variant:  variant,
+		}
+		if specIDStr != "" {
+			parsedSpecID, parseErr := uuid.Parse(specIDStr)
+			if parseErr != nil {
+				writeError(w, http.StatusBadRequest, "bad_request", "invalid spec_id query parameter")
+				return
+			}
+			specQuery.SpecID = &parsedSpecID
+		}
+	}
+
+	snap, err := h.qSvc.GetEffectivePolicyWithBudget(r.Context(), repoID, specQuery)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -473,6 +496,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "repo_scope_mismatch", err.Error())
 	case errors.Is(err, quarantine.ErrExternalTenantVerificationFailed):
 		writeError(w, http.StatusForbidden, "external_tenant_verification_failed", err.Error())
+	case errors.Is(err, quarantine.ErrGitHubInstallationUnauthorized):
+		writeError(w, http.StatusForbidden, "github_installation_unauthorized", err.Error())
 	case errors.Is(err, quarantine.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, quarantine.ErrInvalidTransition):
@@ -499,6 +524,16 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "artifact_storage_unconfigured", err.Error())
 	case errors.Is(err, quarantine.ErrEncryptionNotConfigured):
 		writeError(w, http.StatusServiceUnavailable, "integration_encryption_unconfigured", err.Error())
+	case errors.Is(err, github.ErrOwnershipUnconfigured):
+		writeError(w, http.StatusServiceUnavailable, "ownership_unconfigured", err.Error())
+	case isGitHubDispatchError(err):
+		var de *github.DispatchError
+		_ = errors.As(err, &de)
+		if de.StatusCode == http.StatusForbidden {
+			writeError(w, http.StatusForbidden, "github_forbidden", "GitHub credentials are not authorized for this repository")
+		} else {
+			writeError(w, http.StatusBadGateway, "github_upstream_error", "GitHub API request failed")
+		}
 	case errors.Is(err, quarantine.ErrValidation),
 		errors.Is(err, quarantine.ErrInvalidState),
 		errors.Is(err, quarantine.ErrInvalidEnforcementMode),
@@ -510,6 +545,11 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		slog.Error("unhandled domain error", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "request processing failed")
 	}
+}
+
+func isGitHubDispatchError(err error) bool {
+	var de *github.DispatchError
+	return errors.As(err, &de)
 }
 
 func etagMatches(ifNoneMatch, manifestVersion string) bool {

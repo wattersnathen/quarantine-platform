@@ -534,7 +534,11 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			}
 		}
 
-		resolvedPolicy, err := resolveRepoPolicyTx(tenantCtx, q, job.Args.OrgID, spec.RepoID)
+		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		})
 		if err != nil {
 			return err
 		}

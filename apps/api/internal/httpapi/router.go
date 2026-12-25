@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
@@ -24,6 +25,7 @@ type Config struct {
 	IntegrationCipher                secrets.Cipher
 	AllowInsecureIntegrationLoopback bool
 	SlackGlobalSigningSecret         string
+	OwnershipClient                  github.OwnershipClient
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -53,6 +55,9 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	if cfg.AllowInsecureIntegrationLoopback {
 		qSvc.SetAllowInsecureIntegrationLoopback(true)
 	}
+	if cfg.OwnershipClient != nil {
+		qSvc.SetOwnershipClient(cfg.OwnershipClient)
+	}
 	h := &handler{
 		pool:                     pool,
 		qSvc:                     qSvc,
@@ -74,6 +79,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 		r.Use(tenant.AuthMiddlewareWithVerifier(pool, cfg.JWTVerifier))
 
 		r.With(tenant.RequireScope("org:read")).Get("/orgs/current", h.handleGetCurrentOrg)
+		r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove)).Put("/orgs/current/policy", h.handleUpdateOrgPolicy)
 
 		r.Route("/api-keys", func(r chi.Router) {
 			r.Use(tenant.RequireScope("keys:manage"))
@@ -88,6 +94,8 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope("repos:read")).Get("/{id}", h.handleGetRepository)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantineRead, "repos:read")).Get("/{id}/quarantine-manifest", h.handleGetQuarantineManifest)
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/effective-policy", h.handleGetEffectivePolicy)
+			r.With(tenant.RequireScope("repos:write")).Put("/{id}/policy", h.handleUpdateRepoPolicy)
+			r.With(tenant.RequireScope("repos:write")).Post("/{id}/policy/sync-yaml", h.handleSyncRepoPolicyYAML)
 		})
 
 		r.Route("/ingest", func(r chi.Router) {
@@ -110,6 +118,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/claim", h.handleClaimDriftIncident)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/resolve", h.handleResolveDriftIncident)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/tickets", h.handleListExternalTicketsByQuarantine)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/resolve-owner", h.handleResolveQuarantineOwner)
 		})
 
 		r.Route("/drift-incidents", func(r chi.Router) {

@@ -167,6 +167,32 @@ func TestBuildCardsEscapeMrkdwn(t *testing.T) {
 	}
 }
 
+func TestBuildSLABreachCard_EscapesAndRendersTier(t *testing.T) {
+	due := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fallback, blocks := BuildSLABreachCard(CardContext{
+		QuarantineRecordID: uuid.New(),
+		RepoFullName:       "acme/web",
+		CanonicalName:      "Checkout <https://evil.test|click>",
+		OwnerHandle:        "@alice",
+		OwnerTeam:          "@acme/payments",
+		SLATier:            2,
+		SLATargetRole:      "Team",
+		SLADueAt:           &due,
+		ReasonSummary:      "flaky timeout",
+		AppBaseURL:         "https://app.quarantine.dev",
+	})
+	if fallback == "" || len(blocks) != 3 {
+		t.Fatalf("expected 3 blocks and non-empty fallback, got %d (%q)", len(blocks), fallback)
+	}
+	if containsRawLink(fallback) {
+		t.Fatalf("expected mrkdwn characters escaped in SLA breach fallback text, got: %s", fallback)
+	}
+	section := blocks[1]["text"].(map[string]any)["text"].(string)
+	if containsRawLink(section) {
+		t.Fatalf("expected mrkdwn characters escaped in SLA breach card, got: %s", section)
+	}
+}
+
 func containsRawLink(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '<' || s[i] == '>' {

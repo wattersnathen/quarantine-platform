@@ -16,6 +16,7 @@ import (
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
@@ -177,8 +178,29 @@ func (h *handler) handleCreateRepository(w http.ResponseWriter, r *http.Request)
 	}
 
 	policyBytes := []byte("{}")
-	if len(req.PolicyConfig) > 0 && string(req.PolicyConfig) != "null" {
-		policyBytes = req.PolicyConfig
+	trimmedPolicy := strings.TrimSpace(string(req.PolicyConfig))
+	if trimmedPolicy != "" && trimmedPolicy != "null" && trimmedPolicy != "{}" {
+		// Enforce the exact same policy publication boundary as PUT /api/v1/repos/{id}/policy
+		// so repository registration cannot bypass human approval or strict policy validation.
+		if err := quarantine.ValidateApprovalAuthority(tc, "set repository policy_config on creation"); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		ov, err := policy.DecodeStrictJSON(req.PolicyConfig, false)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+			return
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ov.ConfigRevision)), "quarantine.yaml@") {
+			writeError(w, http.StatusBadRequest, "bad_request", "config_revision cannot spoof quarantine.yaml@ provenance on repository creation")
+			return
+		}
+		encodedPolicy, err := json.Marshal(ov)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to encode policy_config")
+			return
+		}
+		policyBytes = encodedPolicy
 	}
 
 	var instID pgtype.Int8
