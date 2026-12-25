@@ -173,6 +173,161 @@ type CreateIssueResult struct {
 	FallbackWarning string
 }
 
+// VerifySiteOwnership proves the supplied credentials authenticate to this Jira site
+// (GET /rest/api/3/myself) and verifies the Jira site's authoritative identity via
+// GET /_edge/tenant_info (Jira Cloud cloudId) or GET /rest/api/3/serverInfo (self-hosted
+// Jira Data Center/Server baseUrl), preventing external_tenant_id squatting (CWE-862).
+func (c *Client) VerifySiteOwnership(ctx context.Context, expectedExternalTenantID string) (string, error) {
+	// 1. Verify credentials authenticate against this Jira site.
+	myselfReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/rest/api/3/myself", nil)
+	if err != nil {
+		return "", fmt.Errorf("build jira myself request: %w", err)
+	}
+	myselfReq.Header.Set("Accept", "application/json")
+	myselfReq.Header.Set("Authorization", c.authHeader)
+
+	myselfResp, err := c.httpClient.Do(myselfReq)
+	if err != nil {
+		return "", classifyTransportError(err)
+	}
+	_, _ = io.ReadAll(io.LimitReader(myselfResp.Body, maxResponseBytes))
+	_ = myselfResp.Body.Close()
+
+	if myselfResp.StatusCode == http.StatusTooManyRequests || myselfResp.StatusCode >= 500 {
+		return "", &APIError{StatusCode: myselfResp.StatusCode, Retryable: true, Message: fmt.Sprintf("jira HTTP %d", myselfResp.StatusCode)}
+	}
+	if myselfResp.StatusCode < 200 || myselfResp.StatusCode >= 300 {
+		return "", &APIError{StatusCode: myselfResp.StatusCode, Retryable: false, Message: "jira credentials failed site authentication"}
+	}
+
+	// 2. Verify authoritative Jira site identity via /_edge/tenant_info (Jira Cloud)
+	//    or fallback to /rest/api/3/serverInfo for Jira Data Center/Server.
+	tenantReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/_edge/tenant_info", nil)
+	if err != nil {
+		return "", fmt.Errorf("build jira tenant_info request: %w", err)
+	}
+	tenantReq.Header.Set("Accept", "application/json")
+	tenantReq.Header.Set("Authorization", c.authHeader)
+
+	tenantResp, err := c.httpClient.Do(tenantReq)
+	if err != nil {
+		return "", classifyTransportError(err)
+	}
+	tenantBody, _ := io.ReadAll(io.LimitReader(tenantResp.Body, maxResponseBytes))
+	_ = tenantResp.Body.Close()
+
+	expected := strings.TrimSpace(expectedExternalTenantID)
+	if tenantResp.StatusCode >= 200 && tenantResp.StatusCode < 300 {
+		var info struct {
+			CloudID string `json:"cloudId"`
+		}
+		if err := json.Unmarshal(tenantBody, &info); err == nil && strings.TrimSpace(info.CloudID) != "" {
+			verifiedID := strings.TrimSpace(info.CloudID)
+			if expected != "" && !strings.EqualFold(expected, verifiedID) {
+				return "", &APIError{
+					StatusCode: http.StatusForbidden,
+					Retryable:  false,
+					Message:    "jira site cloudId does not match declared external_tenant_id",
+				}
+			}
+			return verifiedID, nil
+		}
+	}
+
+	// Fallback for self-hosted Jira Data Center / Server: verify /rest/api/3/serverInfo baseUrl matches.
+	if tenantResp.StatusCode == http.StatusNotFound {
+		infoReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/rest/api/3/serverInfo", nil)
+		if err != nil {
+			return "", fmt.Errorf("build jira serverInfo request: %w", err)
+		}
+		infoReq.Header.Set("Accept", "application/json")
+		infoReq.Header.Set("Authorization", c.authHeader)
+
+		infoResp, err := c.httpClient.Do(infoReq)
+		if err != nil {
+			return "", classifyTransportError(err)
+		}
+		infoBody, _ := io.ReadAll(io.LimitReader(infoResp.Body, maxResponseBytes))
+		_ = infoResp.Body.Close()
+
+		if infoResp.StatusCode >= 200 && infoResp.StatusCode < 300 {
+			var sInfo struct {
+				BaseURL string `json:"baseUrl"`
+			}
+			if err := json.Unmarshal(infoBody, &sInfo); err == nil {
+				reported := strings.TrimRight(strings.TrimSpace(sInfo.BaseURL), "/")
+				if reported != "" && strings.EqualFold(reported, c.baseURL) && expected != "" {
+					return expected, nil
+				}
+			}
+		}
+	}
+
+	return "", &APIError{
+		StatusCode: http.StatusForbidden,
+		Retryable:  false,
+		Message:    "unable to verify authoritative Jira site identity",
+	}
+}
+
+// FindIssueByCorrelationTag searches the tenant's Jira project for an already-created issue
+// containing correlationTag (e.g. "qp-record-<uuid>") so retries after ambiguous create
+// responses reconcile the existing remote issue instead of creating duplicates.
+func (c *Client) FindIssueByCorrelationTag(ctx context.Context, projectKey, correlationTag string) (*CreateIssueResult, error) {
+	proj := strings.TrimSpace(projectKey)
+	tag := strings.TrimSpace(correlationTag)
+	if proj == "" || tag == "" {
+		return nil, nil
+	}
+	jql := fmt.Sprintf(`project = "%s" AND text ~ "\"%s\"" ORDER BY created ASC`, escapeJQLString(proj), escapeJQLString(tag))
+	endpoint := c.baseURL + "/rest/api/3/search/jql?maxResults=1&fields=summary&jql=" + url.QueryEscape(jql)
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build jira search request: %w", err)
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Authorization", c.authHeader)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, classifyTransportError(err)
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return nil, &APIError{StatusCode: resp.StatusCode, Retryable: true, Message: fmt.Sprintf("jira HTTP %d", resp.StatusCode)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &APIError{StatusCode: resp.StatusCode, Retryable: false, Message: summarizeJiraError(resp.StatusCode, respBody)}
+	}
+
+	var parsed struct {
+		Issues []struct {
+			ID  string `json:"id"`
+			Key string `json:"key"`
+		} `json:"issues"`
+	}
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return nil, &APIError{StatusCode: resp.StatusCode, Retryable: true, Message: "unexpected jira search response payload"}
+	}
+	if len(parsed.Issues) == 0 || strings.TrimSpace(parsed.Issues[0].Key) == "" {
+		return nil, nil
+	}
+	key := strings.TrimSpace(parsed.Issues[0].Key)
+	return &CreateIssueResult{
+		ID:        strings.TrimSpace(parsed.Issues[0].ID),
+		Key:       key,
+		BrowseURL: c.baseURL + "/browse/" + url.PathEscape(key),
+	}, nil
+}
+
+func escapeJQLString(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return r.Replace(s)
+}
+
 // CreateIssue creates a Jira issue via REST API v3. If tenant custom field_mappings cause
 // Jira to reject the request with HTTP 400 validation errors, it automatically retries once
 // with minimal core fields so quarantine tracking degrades gracefully instead of breaking.
@@ -463,6 +618,11 @@ func newSafeHTTPClient(base *http.Client, allowLoopback bool) *http.Client {
 	if !allowLoopback && cloned.Transport == nil {
 		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		// Disable implicit environment proxy inheritance so dialPublicOnly always validates the
+		// Jira destination IP directly rather than a private egress proxy (or letting a public proxy
+		// bypass destination checks). Deployments requiring an egress proxy must provide a custom
+		// HTTPClient.Transport with destination policy enforced at the proxy.
+		tr.Proxy = nil
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialPublicOnly(ctx, dialer, network, addr)
 		}

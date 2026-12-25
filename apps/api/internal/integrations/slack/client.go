@@ -199,6 +199,64 @@ type PostMessageResponse struct {
 	Error   string `json:"error,omitempty"`
 }
 
+// AuthTestResponse captures Slack's auth.test workspace ownership verification response.
+type AuthTestResponse struct {
+	OK     bool   `json:"ok"`
+	TeamID string `json:"team_id"`
+	Team   string `json:"team"`
+	UserID string `json:"user_id"`
+	BotID  string `json:"bot_id"`
+	Error  string `json:"error,omitempty"`
+}
+
+// AuthTest verifies that the configured bot token is valid and returns the provider-authoritative
+// Slack workspace team_id (CWE-862: prevents claiming another org's Slack workspace ID).
+func (c *Client) AuthTest(ctx context.Context) (AuthTestResponse, error) {
+	endpoint := c.baseURL + "/api/auth.test"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return AuthTestResponse{}, fmt.Errorf("build slack auth.test request: %w", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.botToken)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		if errors.Is(err, errRedirectBlocked) {
+			return AuthTestResponse{}, &APIError{Retryable: false, Message: "slack outbound redirect blocked"}
+		}
+		if errors.Is(err, errSSRFBlocked) {
+			return AuthTestResponse{}, &APIError{Retryable: false, Message: "slack outbound connection to non-public IP blocked"}
+		}
+		if errors.Is(err, context.Canceled) {
+			return AuthTestResponse{}, &APIError{Retryable: false, Message: "slack request canceled"}
+		}
+		return AuthTestResponse{}, &APIError{Retryable: true, Message: "slack auth.test transport request failed"}
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return AuthTestResponse{}, &APIError{StatusCode: resp.StatusCode, Retryable: true, Message: fmt.Sprintf("slack HTTP %d", resp.StatusCode)}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return AuthTestResponse{}, &APIError{StatusCode: resp.StatusCode, Retryable: false, Message: fmt.Sprintf("slack HTTP %d", resp.StatusCode)}
+	}
+	var parsed AuthTestResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return AuthTestResponse{}, &APIError{StatusCode: resp.StatusCode, Retryable: true, Message: "invalid JSON response from Slack auth.test"}
+	}
+	if !parsed.OK || strings.TrimSpace(parsed.TeamID) == "" {
+		return parsed, &APIError{
+			StatusCode: resp.StatusCode,
+			SlackCode:  parsed.Error,
+			Retryable:  false,
+			Message:    "slack auth.test failed to verify workspace ownership",
+		}
+	}
+	parsed.TeamID = strings.TrimSpace(parsed.TeamID)
+	return parsed, nil
+}
+
 // PostMessage sends a Block Kit card to a Slack channel strictly outside any DB transaction.
 func (c *Client) PostMessage(ctx context.Context, req PostMessageRequest) (PostMessageResponse, error) {
 	if strings.TrimSpace(req.Channel) == "" {
@@ -295,6 +353,10 @@ func newSafeHTTPClient(base *http.Client, allowLoopback bool) *http.Client {
 	if !allowLoopback && cloned.Transport == nil {
 		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		// Disable implicit environment proxy inheritance so dialPublicOnly enforces destination IPs
+		// directly rather than validating a proxy host. Deployments requiring an egress proxy must
+		// supply a custom HTTPClient.Transport with proxy-enforced destination policy.
+		tr.Proxy = nil
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialPublicOnly(ctx, dialer, network, addr)
 		}

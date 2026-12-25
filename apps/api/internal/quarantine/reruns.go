@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
@@ -521,14 +522,15 @@ func transitionRecordSystemTx(
 	}
 
 	evType := eventTypeForTransition(fromState, toState)
-	if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+	ev, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
 		OrgID:       tc.OrgID,
 		EventType:   evType,
 		AggregateID: rec.ID,
 		ActorID:     tc.ActorID,
 		ActorType:   tc.ActorType,
 		Payload:     payloadBytes,
-	}); err != nil {
+	})
+	if err != nil {
 		return rec, spec, err
 	}
 
@@ -537,17 +539,17 @@ func transitionRecordSystemTx(
 		notif := integrationNotificationInput{
 			EventType:      evType,
 			RecordID:       rec.ID,
-			IdempotencyKey: fmt.Sprintf("%s:%s:c%d", evType, rec.ID, nextCycle),
+			IdempotencyKey: fmt.Sprintf("%s:%s", evType, ev.EventID),
 		}
 		if rawIncID, ok := extra["drift_incident_id"].(uuid.UUID); ok && rawIncID != uuid.Nil {
 			incCopy := rawIncID
 			notif.DriftIncidentID = &incCopy
-			notif.IdempotencyKey = fmt.Sprintf("%s:%s", evType, rawIncID)
-		} else if rawRerunID, ok := extra["rerun_job_id"].(uuid.UUID); ok && rawRerunID != uuid.Nil {
-			notif.IdempotencyKey = fmt.Sprintf("%s:%s", evType, rawRerunID)
 		}
-		if v, ok := extra["llm_verdict"].(string); ok {
+		switch v := extra["llm_verdict"].(type) {
+		case string:
 			notif.DriftVerdict = v
+		case drift.Verdict:
+			notif.DriftVerdict = string(v)
 		}
 		if s, ok := extra["diff_summary"].(string); ok {
 			notif.DriftSummary = s

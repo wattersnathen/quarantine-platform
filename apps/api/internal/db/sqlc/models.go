@@ -91,12 +91,17 @@ type ExternalTicket struct {
 	OrgID              uuid.UUID  `json:"org_id"`
 	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
 	Provider           string     `json:"provider"`
+	ExternalTenantID   string     `json:"external_tenant_id"`
+	SiteBaseUrl        string     `json:"site_base_url"`
 	ExternalKey        string     `json:"external_key"`
 	ExternalID         string     `json:"external_id"`
 	ExternalUrl        string     `json:"external_url"`
 	SyncStatus         string     `json:"sync_status"`
 	SyncError          string     `json:"sync_error"`
 	UsedFallback       bool       `json:"used_fallback"`
+	CreateAttemptedAt  *time.Time `json:"create_attempted_at"`
+	CreateLeaseUntil   *time.Time `json:"create_lease_until"`
+	LastDoneEventTs    int64      `json:"last_done_event_ts"`
 	LastSyncedAt       *time.Time `json:"last_synced_at"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
@@ -156,6 +161,16 @@ type Organization struct {
 	ExternalAuthOrgID pgtype.Text `json:"external_auth_org_id"`
 	PlanLimits        []byte      `json:"plan_limits"`
 	CreatedAt         time.Time   `json:"created_at"`
+}
+
+type ProcessedWebhookEvent struct {
+	ID                 uuid.UUID  `json:"id"`
+	OrgID              uuid.UUID  `json:"org_id"`
+	Provider           string     `json:"provider"`
+	ExternalTenantID   string     `json:"external_tenant_id"`
+	DedupeKey          string     `json:"dedupe_key"`
+	QuarantineRecordID *uuid.UUID `json:"quarantine_record_id"`
+	ProcessedAt        time.Time  `json:"processed_at"`
 }
 
 type QuarantineManifestSnapshot struct {

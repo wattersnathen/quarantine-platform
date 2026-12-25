@@ -13,6 +13,62 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimExternalTicketCreateLease = `-- name: ClaimExternalTicketCreateLease :one
+UPDATE external_tickets
+SET create_attempted_at = COALESCE(create_attempted_at, now()),
+    create_lease_until = $4,
+    external_tenant_id = CASE WHEN external_tenant_id = '' THEN $5 ELSE external_tenant_id END,
+    site_base_url = CASE WHEN site_base_url = '' THEN $6 ELSE site_base_url END,
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND provider = $3
+  AND external_key = ''
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
+`
+
+type ClaimExternalTicketCreateLeaseParams struct {
+	OrgID              uuid.UUID  `json:"org_id"`
+	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
+	Provider           string     `json:"provider"`
+	CreateLeaseUntil   *time.Time `json:"create_lease_until"`
+	ExternalTenantID   string     `json:"external_tenant_id"`
+	SiteBaseUrl        string     `json:"site_base_url"`
+}
+
+func (q *Queries) ClaimExternalTicketCreateLease(ctx context.Context, arg ClaimExternalTicketCreateLeaseParams) (ExternalTicket, error) {
+	row := q.db.QueryRow(ctx, claimExternalTicketCreateLease,
+		arg.OrgID,
+		arg.QuarantineRecordID,
+		arg.Provider,
+		arg.CreateLeaseUntil,
+		arg.ExternalTenantID,
+		arg.SiteBaseUrl,
+	)
+	var i ExternalTicket
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.QuarantineRecordID,
+		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
+		&i.ExternalKey,
+		&i.ExternalID,
+		&i.ExternalUrl,
+		&i.SyncStatus,
+		&i.SyncError,
+		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
+		&i.LastSyncedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const deleteIntegrationConfig = `-- name: DeleteIntegrationConfig :execrows
 DELETE FROM integration_configs
 WHERE org_id = $1 AND provider = $2
@@ -31,32 +87,66 @@ func (q *Queries) DeleteIntegrationConfig(ctx context.Context, arg DeleteIntegra
 	return result.RowsAffected(), nil
 }
 
+const getEnabledIntegrationSite = `-- name: GetEnabledIntegrationSite :one
+SELECT external_tenant_id, base_url
+FROM integration_configs
+WHERE org_id = $1 AND provider = $2 AND enabled = true
+`
+
+type GetEnabledIntegrationSiteParams struct {
+	OrgID    uuid.UUID `json:"org_id"`
+	Provider string    `json:"provider"`
+}
+
+type GetEnabledIntegrationSiteRow struct {
+	ExternalTenantID string `json:"external_tenant_id"`
+	BaseUrl          string `json:"base_url"`
+}
+
+func (q *Queries) GetEnabledIntegrationSite(ctx context.Context, arg GetEnabledIntegrationSiteParams) (GetEnabledIntegrationSiteRow, error) {
+	row := q.db.QueryRow(ctx, getEnabledIntegrationSite, arg.OrgID, arg.Provider)
+	var i GetEnabledIntegrationSiteRow
+	err := row.Scan(&i.ExternalTenantID, &i.BaseUrl)
+	return i, err
+}
+
 const getExternalTicketByKey = `-- name: GetExternalTicketByKey :one
-SELECT id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 FROM external_tickets
-WHERE org_id = $1 AND provider = $2 AND external_key = $3
+WHERE org_id = $1 AND provider = $2 AND external_tenant_id = $3 AND external_key = $4
 `
 
 type GetExternalTicketByKeyParams struct {
-	OrgID       uuid.UUID `json:"org_id"`
-	Provider    string    `json:"provider"`
-	ExternalKey string    `json:"external_key"`
+	OrgID            uuid.UUID `json:"org_id"`
+	Provider         string    `json:"provider"`
+	ExternalTenantID string    `json:"external_tenant_id"`
+	ExternalKey      string    `json:"external_key"`
 }
 
 func (q *Queries) GetExternalTicketByKey(ctx context.Context, arg GetExternalTicketByKeyParams) (ExternalTicket, error) {
-	row := q.db.QueryRow(ctx, getExternalTicketByKey, arg.OrgID, arg.Provider, arg.ExternalKey)
+	row := q.db.QueryRow(ctx, getExternalTicketByKey,
+		arg.OrgID,
+		arg.Provider,
+		arg.ExternalTenantID,
+		arg.ExternalKey,
+	)
 	var i ExternalTicket
 	err := row.Scan(
 		&i.ID,
 		&i.OrgID,
 		&i.QuarantineRecordID,
 		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
 		&i.ExternalKey,
 		&i.ExternalID,
 		&i.ExternalUrl,
 		&i.SyncStatus,
 		&i.SyncError,
 		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
 		&i.LastSyncedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -65,7 +155,7 @@ func (q *Queries) GetExternalTicketByKey(ctx context.Context, arg GetExternalTic
 }
 
 const getExternalTicketByRecord = `-- name: GetExternalTicketByRecord :one
-SELECT id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 FROM external_tickets
 WHERE org_id = $1 AND quarantine_record_id = $2 AND provider = $3
 `
@@ -84,12 +174,56 @@ func (q *Queries) GetExternalTicketByRecord(ctx context.Context, arg GetExternal
 		&i.OrgID,
 		&i.QuarantineRecordID,
 		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
 		&i.ExternalKey,
 		&i.ExternalID,
 		&i.ExternalUrl,
 		&i.SyncStatus,
 		&i.SyncError,
 		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
+		&i.LastSyncedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getExternalTicketByRecordForUpdate = `-- name: GetExternalTicketByRecordForUpdate :one
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
+FROM external_tickets
+WHERE org_id = $1 AND quarantine_record_id = $2 AND provider = $3
+FOR UPDATE
+`
+
+type GetExternalTicketByRecordForUpdateParams struct {
+	OrgID              uuid.UUID `json:"org_id"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+	Provider           string    `json:"provider"`
+}
+
+func (q *Queries) GetExternalTicketByRecordForUpdate(ctx context.Context, arg GetExternalTicketByRecordForUpdateParams) (ExternalTicket, error) {
+	row := q.db.QueryRow(ctx, getExternalTicketByRecordForUpdate, arg.OrgID, arg.QuarantineRecordID, arg.Provider)
+	var i ExternalTicket
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.QuarantineRecordID,
+		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
+		&i.ExternalKey,
+		&i.ExternalID,
+		&i.ExternalUrl,
+		&i.SyncStatus,
+		&i.SyncError,
+		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
 		&i.LastSyncedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -271,8 +405,42 @@ func (q *Queries) HasEnabledIntegrationConfig(ctx context.Context, arg HasEnable
 	return enabled, err
 }
 
+const insertProcessedWebhookEvent = `-- name: InsertProcessedWebhookEvent :execrows
+INSERT INTO processed_webhook_events (
+    org_id,
+    provider,
+    external_tenant_id,
+    dedupe_key,
+    quarantine_record_id
+)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (org_id, provider, external_tenant_id, dedupe_key) DO NOTHING
+`
+
+type InsertProcessedWebhookEventParams struct {
+	OrgID              uuid.UUID  `json:"org_id"`
+	Provider           string     `json:"provider"`
+	ExternalTenantID   string     `json:"external_tenant_id"`
+	DedupeKey          string     `json:"dedupe_key"`
+	QuarantineRecordID *uuid.UUID `json:"quarantine_record_id"`
+}
+
+func (q *Queries) InsertProcessedWebhookEvent(ctx context.Context, arg InsertProcessedWebhookEventParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertProcessedWebhookEvent,
+		arg.OrgID,
+		arg.Provider,
+		arg.ExternalTenantID,
+		arg.DedupeKey,
+		arg.QuarantineRecordID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const listExternalTicketsByRecord = `-- name: ListExternalTicketsByRecord :many
-SELECT id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 FROM external_tickets
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY created_at DESC
@@ -297,12 +465,17 @@ func (q *Queries) ListExternalTicketsByRecord(ctx context.Context, arg ListExter
 			&i.OrgID,
 			&i.QuarantineRecordID,
 			&i.Provider,
+			&i.ExternalTenantID,
+			&i.SiteBaseUrl,
 			&i.ExternalKey,
 			&i.ExternalID,
 			&i.ExternalUrl,
 			&i.SyncStatus,
 			&i.SyncError,
 			&i.UsedFallback,
+			&i.CreateAttemptedAt,
+			&i.CreateLeaseUntil,
+			&i.LastDoneEventTs,
 			&i.LastSyncedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
@@ -351,12 +524,13 @@ const markExternalTicketSyncError = `-- name: MarkExternalTicketSyncError :one
 UPDATE external_tickets
 SET sync_status = CASE WHEN $5::boolean THEN 'FAILED' ELSE sync_status END,
     sync_error = $4,
+    create_lease_until = NULL,
     updated_at = now()
 WHERE org_id = $1
   AND quarantine_record_id = $2
   AND provider = $3
   AND external_key = ''
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 `
 
 type MarkExternalTicketSyncErrorParams struct {
@@ -381,12 +555,17 @@ func (q *Queries) MarkExternalTicketSyncError(ctx context.Context, arg MarkExter
 		&i.OrgID,
 		&i.QuarantineRecordID,
 		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
 		&i.ExternalKey,
 		&i.ExternalID,
 		&i.ExternalUrl,
 		&i.SyncStatus,
 		&i.SyncError,
 		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
 		&i.LastSyncedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -402,13 +581,15 @@ SET external_key = $4,
     sync_status = $7,
     sync_error = $8,
     used_fallback = $9,
+    create_lease_until = NULL,
     last_synced_at = now(),
     updated_at = now()
 WHERE org_id = $1
   AND quarantine_record_id = $2
   AND provider = $3
   AND external_key = ''
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+  AND (external_tenant_id = $10 OR external_tenant_id = '')
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 `
 
 type MarkExternalTicketSyncedParams struct {
@@ -421,6 +602,7 @@ type MarkExternalTicketSyncedParams struct {
 	SyncStatus         string    `json:"sync_status"`
 	SyncError          string    `json:"sync_error"`
 	UsedFallback       bool      `json:"used_fallback"`
+	ExternalTenantID   string    `json:"external_tenant_id"`
 }
 
 func (q *Queries) MarkExternalTicketSynced(ctx context.Context, arg MarkExternalTicketSyncedParams) (ExternalTicket, error) {
@@ -434,6 +616,7 @@ func (q *Queries) MarkExternalTicketSynced(ctx context.Context, arg MarkExternal
 		arg.SyncStatus,
 		arg.SyncError,
 		arg.UsedFallback,
+		arg.ExternalTenantID,
 	)
 	var i ExternalTicket
 	err := row.Scan(
@@ -441,12 +624,17 @@ func (q *Queries) MarkExternalTicketSynced(ctx context.Context, arg MarkExternal
 		&i.OrgID,
 		&i.QuarantineRecordID,
 		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
 		&i.ExternalKey,
 		&i.ExternalID,
 		&i.ExternalUrl,
 		&i.SyncStatus,
 		&i.SyncError,
 		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
 		&i.LastSyncedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -461,35 +649,73 @@ SET last_synced_at = now(),
 WHERE org_id = $1
   AND quarantine_record_id = $2
   AND provider = $3
+  AND external_tenant_id = $4
   AND external_key <> ''
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 `
 
 type TouchExternalTicketSyncedParams struct {
 	OrgID              uuid.UUID `json:"org_id"`
 	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
 	Provider           string    `json:"provider"`
+	ExternalTenantID   string    `json:"external_tenant_id"`
 }
 
 func (q *Queries) TouchExternalTicketSynced(ctx context.Context, arg TouchExternalTicketSyncedParams) (ExternalTicket, error) {
-	row := q.db.QueryRow(ctx, touchExternalTicketSynced, arg.OrgID, arg.QuarantineRecordID, arg.Provider)
+	row := q.db.QueryRow(ctx, touchExternalTicketSynced,
+		arg.OrgID,
+		arg.QuarantineRecordID,
+		arg.Provider,
+		arg.ExternalTenantID,
+	)
 	var i ExternalTicket
 	err := row.Scan(
 		&i.ID,
 		&i.OrgID,
 		&i.QuarantineRecordID,
 		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
 		&i.ExternalKey,
 		&i.ExternalID,
 		&i.ExternalUrl,
 		&i.SyncStatus,
 		&i.SyncError,
 		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
 		&i.LastSyncedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const updateExternalTicketLastDoneTS = `-- name: UpdateExternalTicketLastDoneTS :exec
+UPDATE external_tickets
+SET last_done_event_ts = GREATEST(last_done_event_ts, $4),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND provider = $3
+`
+
+type UpdateExternalTicketLastDoneTSParams struct {
+	OrgID              uuid.UUID `json:"org_id"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+	Provider           string    `json:"provider"`
+	LastDoneEventTs    int64     `json:"last_done_event_ts"`
+}
+
+func (q *Queries) UpdateExternalTicketLastDoneTS(ctx context.Context, arg UpdateExternalTicketLastDoneTSParams) error {
+	_, err := q.db.Exec(ctx, updateExternalTicketLastDoneTS,
+		arg.OrgID,
+		arg.QuarantineRecordID,
+		arg.Provider,
+		arg.LastDoneEventTs,
+	)
+	return err
 }
 
 const upsertIntegrationConfig = `-- name: UpsertIntegrationConfig :one
@@ -564,34 +790,57 @@ INSERT INTO external_tickets (
     org_id,
     quarantine_record_id,
     provider,
+    external_tenant_id,
+    site_base_url,
     sync_status
 )
-VALUES ($1, $2, $3, 'PENDING')
+VALUES ($1, $2, $3, $4, $5, 'PENDING')
 ON CONFLICT (org_id, quarantine_record_id, provider) DO UPDATE
-SET updated_at = now()
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SET external_tenant_id = CASE
+        WHEN external_tickets.external_tenant_id = '' THEN EXCLUDED.external_tenant_id
+        ELSE external_tickets.external_tenant_id
+    END,
+    site_base_url = CASE
+        WHEN external_tickets.site_base_url = '' THEN EXCLUDED.site_base_url
+        ELSE external_tickets.site_base_url
+    END,
+    updated_at = now()
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 `
 
 type UpsertPendingExternalTicketParams struct {
 	OrgID              uuid.UUID `json:"org_id"`
 	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
 	Provider           string    `json:"provider"`
+	ExternalTenantID   string    `json:"external_tenant_id"`
+	SiteBaseUrl        string    `json:"site_base_url"`
 }
 
 func (q *Queries) UpsertPendingExternalTicket(ctx context.Context, arg UpsertPendingExternalTicketParams) (ExternalTicket, error) {
-	row := q.db.QueryRow(ctx, upsertPendingExternalTicket, arg.OrgID, arg.QuarantineRecordID, arg.Provider)
+	row := q.db.QueryRow(ctx, upsertPendingExternalTicket,
+		arg.OrgID,
+		arg.QuarantineRecordID,
+		arg.Provider,
+		arg.ExternalTenantID,
+		arg.SiteBaseUrl,
+	)
 	var i ExternalTicket
 	err := row.Scan(
 		&i.ID,
 		&i.OrgID,
 		&i.QuarantineRecordID,
 		&i.Provider,
+		&i.ExternalTenantID,
+		&i.SiteBaseUrl,
 		&i.ExternalKey,
 		&i.ExternalID,
 		&i.ExternalUrl,
 		&i.SyncStatus,
 		&i.SyncError,
 		&i.UsedFallback,
+		&i.CreateAttemptedAt,
+		&i.CreateLeaseUntil,
+		&i.LastDoneEventTs,
 		&i.LastSyncedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,

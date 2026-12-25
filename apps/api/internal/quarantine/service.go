@@ -584,21 +584,22 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			return err
 		}
 		evType := eventTypeForTransition(fromState, targetState)
-		if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+		ev, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
 			OrgID:       tc.OrgID,
 			EventType:   evType,
 			AggregateID: rec.ID,
 			ActorID:     tc.ActorID,
 			ActorType:   tc.ActorType,
 			Payload:     eventPayload,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 
 		if err := enqueueIntegrationNotificationsTx(ctx, q, tx, s.jobInserter(), tc.OrgID, integrationNotificationInput{
 			EventType:      evType,
 			RecordID:       rec.ID,
-			IdempotencyKey: fmt.Sprintf("%s:%s", evType, rec.ID),
+			IdempotencyKey: fmt.Sprintf("%s:%s", evType, ev.EventID),
 		}); err != nil {
 			return err
 		}
@@ -876,14 +877,15 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 		if err != nil {
 			return err
 		}
-		if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+		ev, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
 			OrgID:       tc.OrgID,
 			EventType:   eventType,
 			AggregateID: rec.ID,
 			ActorID:     tc.ActorID,
 			ActorType:   tc.ActorType,
 			Payload:     payload,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 
@@ -891,7 +893,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			if err := enqueueIntegrationNotificationsTx(ctx, q, tx, s.jobInserter(), tc.OrgID, integrationNotificationInput{
 				EventType:      eventType,
 				RecordID:       rec.ID,
-				IdempotencyKey: fmt.Sprintf("%s:%s:%s->%s:c%d", eventType, rec.ID, fromState, toState, rec.RecoveryCycle),
+				IdempotencyKey: fmt.Sprintf("%s:%s", eventType, ev.EventID),
 			}); err != nil {
 				return err
 			}

@@ -2348,7 +2348,7 @@ components:
         settings:
           type: object
           additionalProperties: true
-          description: Non-secret provider settings (slack -> default_channel, app_base_url, allowed_approver_user_ids; jira -> project_key, issue_type, done_statuses, done_status_categories)
+          description: Non-secret provider settings (slack -> default_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)
         field_mappings:
           type: object
           additionalProperties: true
@@ -2396,7 +2396,7 @@ components:
 
     ExternalTicket:
       type: object
-      required: [id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, created_at, updated_at]
+      required: [id, org_id, quarantine_record_id, provider, external_tenant_id, external_key, external_id, external_url, sync_status, sync_error, used_fallback, created_at, updated_at]
       properties:
         id:
           type: string
@@ -2410,6 +2410,9 @@ components:
         provider:
           type: string
           enum: [jira]
+        external_tenant_id:
+          type: string
+          description: Originating Jira site external_tenant_id bound when the ticket was created
         external_key:
           type: string
         external_id:

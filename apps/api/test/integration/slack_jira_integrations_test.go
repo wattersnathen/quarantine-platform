@@ -41,19 +41,29 @@ type recordedJiraComment struct {
 	Body     map[string]any
 }
 
+type stubJiraIssue struct {
+	ID          string
+	Key         string
+	Description string
+	Fields      map[string]any
+}
+
 type stubJiraServer struct {
 	server *httptest.Server
 
-	mu                 sync.Mutex
-	failFirstCreate    int32
-	createAttempts     atomic.Int32
-	rejectCustomField  string
-	nextIssueNum       atomic.Int32
-	createdIssues      []recordedJiraCreate
-	createdKeys        []string
-	comments           []recordedJiraComment
-	lastAuthorization  string
-	failCommentsAlways bool
+	mu                     sync.Mutex
+	failFirstCreate        int32
+	createAttempts         atomic.Int32
+	truncateFirstCreateRsp atomic.Bool
+	rejectCustomField      string
+	nextIssueNum           atomic.Int32
+	createdIssues          []recordedJiraCreate
+	issues                 []stubJiraIssue
+	createdKeys            []string
+	comments               []recordedJiraComment
+	lastAuthorization      string
+	// authToken -> authoritative cloudId (used to verify /rest/api/3/myself and /_edge/tenant_info)
+	validTokenCloudID map[string]string
 }
 
 func newStubJiraServer(t *testing.T, failFirstCreate int32, rejectCustomField string) *stubJiraServer {
@@ -61,11 +71,63 @@ func newStubJiraServer(t *testing.T, failFirstCreate int32, rejectCustomField st
 	stub := &stubJiraServer{
 		failFirstCreate:   failFirstCreate,
 		rejectCustomField: rejectCustomField,
+		validTokenCloudID: make(map[string]string),
 	}
 	stub.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
 		stub.mu.Lock()
-		stub.lastAuthorization = r.Header.Get("Authorization")
+		stub.lastAuthorization = auth
 		stub.mu.Unlock()
+
+		// GET /rest/api/3/myself -> authenticate credentials
+		if r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/myself" {
+			if _, ok := stub.lookupCloudIDForAuth(auth); !ok {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"unauthorized"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"accountId":"bot-acct-1"}`))
+			return
+		}
+
+		// GET /_edge/tenant_info -> authoritative Jira Cloud site identity
+		if r.Method == http.MethodGet && r.URL.Path == "/_edge/tenant_info" {
+			cloudID, ok := stub.lookupCloudIDForAuth(auth)
+			if !ok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, `{"cloudId":%q}`, cloudID)
+			return
+		}
+
+		// GET /rest/api/3/search/jql -> remote correlation reconciliation
+		if r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/search/jql" {
+			jql := r.URL.Query().Get("jql")
+			var matched []map[string]any
+			stub.mu.Lock()
+			for _, iss := range stub.issues {
+				if idx := strings.Index(iss.Description, "qp-record-"); idx >= 0 {
+					end := idx + len("qp-record-") + 36
+					if end <= len(iss.Description) {
+						tag := iss.Description[idx:end]
+						if strings.Contains(jql, tag) {
+							matched = append(matched, map[string]any{"id": iss.ID, "key": iss.Key})
+							break
+						}
+					}
+				}
+			}
+			stub.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"issues": matched})
+			return
+		}
 
 		// POST /rest/api/3/issue -> create ticket
 		if r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue" {
@@ -90,10 +152,25 @@ func newStubJiraServer(t *testing.T, failFirstCreate int32, rejectCustomField st
 			}
 			issueNum := stub.nextIssueNum.Add(1)
 			key := fmt.Sprintf("QA-%d", issueNum)
+			descRaw, _ := json.Marshal(payload.Fields["description"])
 			stub.mu.Lock()
 			stub.createdIssues = append(stub.createdIssues, payload)
 			stub.createdKeys = append(stub.createdKeys, key)
+			stub.issues = append(stub.issues, stubJiraIssue{
+				ID:          fmt.Sprintf("%d", 10000+issueNum),
+				Key:         key,
+				Description: string(descRaw),
+				Fields:      payload.Fields,
+			})
 			stub.mu.Unlock()
+
+			// Simulate remote commit succeeded but response was truncated/corrupted on first attempt.
+			if stub.truncateFirstCreateRsp.CompareAndSwap(true, false) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"id":"truncated`))
+				return
+			}
 
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
@@ -125,6 +202,42 @@ func newStubJiraServer(t *testing.T, failFirstCreate int32, rejectCustomField st
 	return stub
 }
 
+func (s *stubJiraServer) registerSiteToken(apiToken, cloudID string) {
+	s.mu.Lock()
+	s.validTokenCloudID[apiToken] = cloudID
+	s.mu.Unlock()
+}
+
+func (s *stubJiraServer) lookupCloudIDForAuth(authHeader string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		tok := strings.TrimPrefix(authHeader, "Bearer ")
+		id, ok := s.validTokenCloudID[tok]
+		return id, ok
+	}
+	if strings.HasPrefix(authHeader, "Basic ") {
+		raw, err := decodeBasicToken(strings.TrimPrefix(authHeader, "Basic "))
+		if err != nil {
+			return "", false
+		}
+		id, ok := s.validTokenCloudID[raw]
+		return id, ok
+	}
+	return "", false
+}
+
+func decodeBasicToken(b64 string) (string, error) {
+	// Basic base64(email:api_token) -> return api_token portion
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost", nil)
+	req.Header.Set("Authorization", "Basic "+b64)
+	_, pass, ok := req.BasicAuth()
+	if !ok {
+		return "", fmt.Errorf("invalid basic auth")
+	}
+	return pass, nil
+}
+
 func (s *stubJiraServer) createCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -147,14 +260,31 @@ type recordedSlackMessage struct {
 type stubSlackServer struct {
 	server *httptest.Server
 
-	mu       sync.Mutex
-	messages []recordedSlackMessage
+	mu              sync.Mutex
+	messages        []recordedSlackMessage
+	validTokenTeams map[string]string // bot_token -> team_id
 }
 
 func newStubSlackServer(t *testing.T) *stubSlackServer {
 	t.Helper()
-	stub := &stubSlackServer{}
+	stub := &stubSlackServer{
+		validTokenTeams: make(map[string]string),
+	}
 	stub.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/auth.test" {
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			stub.mu.Lock()
+			teamID, ok := stub.validTokenTeams[tok]
+			stub.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if !ok {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_auth"}`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"ok":true,"team_id":%q,"bot_id":"B1"}`, teamID)
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/chat.postMessage" {
 			var msg recordedSlackMessage
 			if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
@@ -174,6 +304,12 @@ func newStubSlackServer(t *testing.T) *stubSlackServer {
 	}))
 	t.Cleanup(stub.server.Close)
 	return stub
+}
+
+func (s *stubSlackServer) registerBotToken(botToken, teamID string) {
+	s.mu.Lock()
+	s.validTokenTeams[botToken] = teamID
+	s.mu.Unlock()
 }
 
 func (s *stubSlackServer) listMessages() []recordedSlackMessage {
@@ -232,6 +368,7 @@ func newIntegrationHarness(t *testing.T, startWorkers bool, jiraFailFirst int32,
 		DriftJudge:                       driftJudge,
 		IntegrationCipher:                cipher,
 		AllowInsecureIntegrationLoopback: true,
+		JiraCommentSnoozeInterval:        75 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("new river client: %v", err)
@@ -250,6 +387,7 @@ func newIntegrationHarness(t *testing.T, startWorkers bool, jiraFailFirst int32,
 	}
 
 	srv := httptest.NewServer(httpapi.NewRouterWithConfig(sharedEnv.appPool, httpapi.Config{
+		CORSAllowedOrigins:               []string{"https://app.quarantine.example"},
 		JobInserter:                      rc,
 		IntegrationCipher:                cipher,
 		AllowInsecureIntegrationLoopback: true,
@@ -337,11 +475,28 @@ func TestIntegrations_ConfigEncryptionAndCrossTenantRLSIsolation(t *testing.T) {
 	slackTeamB := "T_ORGB_" + uuid.NewString()[:8]
 	jiraCloudA := "jira-cloud-a-" + uuid.NewString()[:8]
 
+	rawSlackToken := "xoxb-super-secret-orga-token"
+	rawSlackSecret := "slack-signing-secret-orga"
+	h.slackStub.registerBotToken(rawSlackToken, slackTeamA)
+	h.slackStub.registerBotToken("xoxb-orgb-token", slackTeamB)
+
+	// 0. CORS preflight MUST include PUT so browser clients can call PUT /api/v1/integrations/{provider}.
+	corsReq, _ := http.NewRequest(http.MethodOptions, h.server.URL+"/api/v1/integrations/slack", nil)
+	corsReq.Header.Set("Origin", "https://app.quarantine.example")
+	corsResp, err := h.server.Client().Do(corsReq)
+	if err != nil {
+		t.Fatalf("CORS preflight: %v", err)
+	}
+	_ = corsResp.Body.Close()
+	if !strings.Contains(corsResp.Header.Get("Access-Control-Allow-Methods"), "PUT") {
+		t.Fatalf("CORS Access-Control-Allow-Methods missing PUT: %q", corsResp.Header.Get("Access-Control-Allow-Methods"))
+	}
+
 	// 1. Agents and repo-scoped keys cannot mutate org-wide integration credentials (Invariant #15).
 	resp, _ := h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", agentTokenA, map[string]any{
 		"external_tenant_id": slackTeamA,
 		"base_url":           h.slackStub.server.URL,
-		"credentials":        map[string]string{"bot_token": "xoxb-agent-nope", "signing_secret": "sec"},
+		"credentials":        map[string]string{"bot_token": rawSlackToken, "signing_secret": "sec"},
 		"settings":           map[string]any{"default_channel": "C_QA"},
 	})
 	if resp.StatusCode != http.StatusForbidden {
@@ -351,14 +506,26 @@ func TestIntegrations_ConfigEncryptionAndCrossTenantRLSIsolation(t *testing.T) {
 	resp, _ = h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", repoScopedUserA, map[string]any{
 		"external_tenant_id": slackTeamA,
 		"base_url":           h.slackStub.server.URL,
-		"credentials":        map[string]string{"bot_token": "xoxb-repo-nope", "signing_secret": "sec"},
+		"credentials":        map[string]string{"bot_token": rawSlackToken, "signing_secret": "sec"},
 		"settings":           map[string]any{"default_channel": "C_QA"},
 	})
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for repo-scoped user configuring org integration, got %d", resp.StatusCode)
 	}
 
-	// 2. Non-HTTPS non-loopback Jira base_url MUST be rejected (Invariant #23 / CWE-319).
+	// 2. External tenant squatting prevention (CWE-862): Org B cannot claim Org A's unclaimed team_id
+	//    with arbitrary credentials OR with Org B's token!
+	resp, _ = h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", adminTokenB, map[string]any{
+		"external_tenant_id": slackTeamA,
+		"base_url":           h.slackStub.server.URL,
+		"credentials":        map[string]string{"bot_token": "xoxb-orgb-token", "signing_secret": "hijack"},
+		"settings":           map[string]any{"default_channel": "C_EVIL"},
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when Org B tries to squat Org A slack_team_id without owning token, got %d", resp.StatusCode)
+	}
+
+	// 3. Non-HTTPS non-loopback Jira base_url MUST be rejected (Invariant #23 / CWE-319).
 	resp, _ = h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminTokenA, map[string]any{
 		"external_tenant_id": jiraCloudA,
 		"base_url":           "http://acme.atlassian.net",
@@ -369,9 +536,7 @@ func TestIntegrations_ConfigEncryptionAndCrossTenantRLSIsolation(t *testing.T) {
 		t.Fatalf("expected 400 for cleartext non-loopback Jira URL, got %d", resp.StatusCode)
 	}
 
-	// 3. Valid Slack + Jira config save for Org A & Slack config save for Org B.
-	rawSlackToken := "xoxb-super-secret-orga-token"
-	rawSlackSecret := "slack-signing-secret-orga"
+	// 4. Valid Slack config save for Org A & Org B.
 	resp, body := h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", adminTokenA, map[string]any{
 		"external_tenant_id": slackTeamA,
 		"base_url":           h.slackStub.server.URL,
@@ -409,15 +574,15 @@ func TestIntegrations_ConfigEncryptionAndCrossTenantRLSIsolation(t *testing.T) {
 		t.Fatalf("encrypted_credentials stored plaintext secret!")
 	}
 
-	// 4. Org B MUST NOT hijack Org A's external_tenant_id (CWE-862).
+	// Even with a valid token for Org A's team, Org B MUST still hit 409 Conflict (globally unique external_tenant_id).
 	resp, _ = h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", adminTokenB, map[string]any{
 		"external_tenant_id": slackTeamA,
 		"base_url":           h.slackStub.server.URL,
-		"credentials":        map[string]string{"bot_token": "xoxb-hijack", "signing_secret": "hijack"},
+		"credentials":        map[string]string{"bot_token": rawSlackToken, "signing_secret": "hijack"},
 		"settings":           map[string]any{"default_channel": "C_EVIL"},
 	})
 	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 conflict when Org B attempts to claim Org A slack_team_id, got %d", resp.StatusCode)
+		t.Fatalf("expected 409 conflict when Org B attempts to claim already-bound Org A slack_team_id, got %d", resp.StatusCode)
 	}
 
 	// Org B saves its own distinct Slack workspace.
@@ -433,7 +598,7 @@ func TestIntegrations_ConfigEncryptionAndCrossTenantRLSIsolation(t *testing.T) {
 
 	// 5. Negative cross-tenant RLS test (app_user WITHOUT WHERE org_id clause sees ONLY its tenant's rows).
 	ctxA := tenant.WithContext(context.Background(), tenant.Context{OrgID: orgA.ID, ActorID: "rls-test", ActorType: tenant.ActorTypeUser})
-	err := tenant.WithTenantTx(ctxA, sharedEnv.appPool, func(tx pgx.Tx) error {
+	err = tenant.WithTenantTx(ctxA, sharedEnv.appPool, func(tx pgx.Tx) error {
 		rows, qErr := tx.Query(ctxA, `SELECT org_id FROM integration_configs`)
 		if qErr != nil {
 			return qErr
@@ -499,6 +664,8 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 	})
 
 	jiraCloudA := "jira-ritual-" + uuid.NewString()[:8]
+	h.jiraStub.registerSiteToken("jira-api-token-123", jiraCloudA)
+
 	resp, body := h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminTokenA, map[string]any{
 		"external_tenant_id": jiraCloudA,
 		"base_url":           h.jiraStub.server.URL,
@@ -529,10 +696,10 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 			"suite":              "web-e2e",
 			"file_path":          "tests/checkout.spec.ts",
 			"describe_hierarchy": []string{"Checkout"},
-			"test_title":         "submits payment",
+			"test_title":         "submits payment password=leak-in-title",
 			"variant":            "chromium",
 		},
-		"reason_summary": "flaky gateway timeout",
+		"reason_summary": `flaky gateway timeout {"password":"leak-in-json"}`,
 		"owner_handle":   "@checkout-team",
 		"action":         "quarantine",
 	})
@@ -548,12 +715,18 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 		t.Fatalf("unmarshal q1: %v", err)
 	}
 
-	// 2. River retries after the two HTTP 500s and creates EXACTLY 1 Jira ticket.
+	// 2. River retries after the two HTTP 500s and creates EXACTLY 1 Jira ticket, redacting secrets in both title & reason!
 	waitForCondition(t, 10*time.Second, "Jira ticket synced after 500 retries", func() bool {
 		return h.jiraStub.createCount() == 1
 	})
 	if got := h.jiraStub.createAttempts.Load(); got < 3 {
 		t.Fatalf("expected at least 3 Jira HTTP attempts (2x 500 + 1x 201), got %d", got)
+	}
+	h.jiraStub.mu.Lock()
+	createdPayloadBytes, _ := json.Marshal(h.jiraStub.createdIssues[0])
+	h.jiraStub.mu.Unlock()
+	if strings.Contains(string(createdPayloadBytes), "leak-in-title") || strings.Contains(string(createdPayloadBytes), "leak-in-json") {
+		t.Fatalf("Jira payload leaked unredacted secret metadata: %s", string(createdPayloadBytes))
 	}
 
 	waitForCondition(t, 5*time.Second, "external_tickets row marked SYNCED", func() bool {
@@ -567,7 +740,10 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 		if err := json.Unmarshal(b, &list); err != nil || len(list.Items) != 1 {
 			return false
 		}
-		return list.Items[0].SyncStatus == "SYNCED" && list.Items[0].ExternalKey == "QA-1" && !list.Items[0].UsedFallback
+		return list.Items[0].SyncStatus == "SYNCED" &&
+			list.Items[0].ExternalKey == "QA-1" &&
+			list.Items[0].ExternalTenantID == jiraCloudA &&
+			!list.Items[0].UsedFallback
 	})
 
 	// 3. Idempotency: re-enqueuing JiraSyncArgs{Action: "create_ticket"} MUST NOT create a 2nd ticket (Invariant #13).
@@ -593,7 +769,39 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 		t.Fatalf("expected exactly 1 Jira ticket after replay, got %d", h.jiraStub.createCount())
 	}
 
-	// 4. Custom-field 400 graceful fallback: configure invalid customfield_99999 and activate a second quarantine.
+	// 4. Remote reconciliation on ambiguous create response:
+	//    Stub Jira commits QA-2 remotely on attempt 1 but returns truncated JSON;
+	//    River retries, reconciles via GET /rest/api/3/search/jql, and links QA-2 WITHOUT creating QA-3!
+	h.jiraStub.truncateFirstCreateRsp.Store(true)
+	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/quarantines", adminTokenA, map[string]any{
+		"repo_id": repoA,
+		"identity": map[string]any{
+			"suite": "web-e2e", "file_path": "tests/reconcile.spec.ts", "test_title": "reconciles truncated create", "variant": "chromium",
+		},
+		"reason_summary": "ambiguous retry test",
+		"action":         "quarantine",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create qReconcile: %d %s", resp.StatusCode, string(body))
+	}
+	var qReconcile quarantine.QuarantineDetailDTO
+	_ = json.Unmarshal(body, &qReconcile)
+
+	waitForCondition(t, 10*time.Second, "reconciled ticket QA-2 synced without remote duplicate", func() bool {
+		r, b := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/tickets", qReconcile.ID), adminTokenA, nil)
+		if r.StatusCode != http.StatusOK {
+			return false
+		}
+		var list struct {
+			Items []quarantine.ExternalTicketDTO `json:"items"`
+		}
+		return json.Unmarshal(b, &list) == nil && len(list.Items) == 1 && list.Items[0].SyncStatus == "SYNCED" && list.Items[0].ExternalKey == "QA-2"
+	})
+	if h.jiraStub.createCount() != 2 {
+		t.Fatalf("remote reconciliation failed: expected exactly 2 total created Jira issues (QA-1 + QA-2), got %d", h.jiraStub.createCount())
+	}
+
+	// 5. Custom-field 400 graceful fallback: configure invalid customfield_99999 and activate a third quarantine.
 	resp, body = h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminTokenA, map[string]any{
 		"external_tenant_id": jiraCloudA,
 		"base_url":           h.jiraStub.server.URL,
@@ -629,15 +837,15 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 		"action":         "quarantine",
 	})
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("create q2: %d %s", resp.StatusCode, string(body))
+		t.Fatalf("create q3: %d %s", resp.StatusCode, string(body))
 	}
-	var q2 quarantine.QuarantineDetailDTO
-	if err := json.Unmarshal(body, &q2); err != nil {
-		t.Fatalf("unmarshal q2: %v", err)
+	var q3 quarantine.QuarantineDetailDTO
+	if err := json.Unmarshal(body, &q3); err != nil {
+		t.Fatalf("unmarshal q3: %v", err)
 	}
 
 	waitForCondition(t, 10*time.Second, "Jira fallback ticket synced", func() bool {
-		r, b := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/tickets", q2.ID), adminTokenA, nil)
+		r, b := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/tickets", q3.ID), adminTokenA, nil)
 		if r.StatusCode != http.StatusOK {
 			return false
 		}
@@ -649,11 +857,11 @@ func TestJiraAdapter_NonBlockingOutageRetryIdempotencyAndFallback(t *testing.T) 
 		}
 		return list.Items[0].SyncStatus == "SYNCED_FALLBACK" &&
 			list.Items[0].UsedFallback &&
-			list.Items[0].ExternalKey == "QA-2"
+			list.Items[0].ExternalKey == "QA-3"
 	})
 }
 
-func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testing.T) {
+func TestJiraWebhook_HMACVerificationSiteIsolationDedupeAndDoneTriggersBurnInNeverHealthy(t *testing.T) {
 	h := newIntegrationHarness(t, true, 0, "", nil)
 
 	orgA := seedOrg(t, "jira-wh-a")
@@ -665,6 +873,7 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 	_, adminTokenA := seedAPIKey(t, orgA.ID, nil, "admin-a", tenant.ActorTypeUser, []string{
 		"repos:read", "repos:write",
 		quarantine.ScopeQuarantineRead, quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove,
+		quarantine.ScopeRunsIngest,
 	})
 	_, adminTokenB := seedAPIKey(t, orgB.ID, nil, "admin-b", tenant.ActorTypeUser, []string{
 		"repos:read", "repos:write",
@@ -672,9 +881,15 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 	})
 
 	jiraCloudA := "jira-wh-cloud-a-" + uuid.NewString()[:8]
+	jiraCloudA2 := "jira-wh-cloud-a2-" + uuid.NewString()[:8]
 	jiraCloudB := "jira-wh-cloud-b-" + uuid.NewString()[:8]
 	secretA := "jira-secret-org-a"
+	secretA2 := "jira-secret-org-a2"
 	secretB := "jira-secret-org-b"
+
+	h.jiraStub.registerSiteToken("tok-a", jiraCloudA)
+	h.jiraStub.registerSiteToken("tok-a2", jiraCloudA2)
+	h.jiraStub.registerSiteToken("tok-b", jiraCloudB)
 
 	resp, body := h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminTokenA, map[string]any{
 		"external_tenant_id": jiraCloudA,
@@ -697,7 +912,7 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 		t.Fatalf("configure Org B jira: %d %s", resp.StatusCode, string(body))
 	}
 
-	// Activate quarantine and wait for Jira ticket QA-1 to sync.
+	// Activate quarantine and wait for Jira ticket QA-1 (bound to jiraCloudA) to sync.
 	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/quarantines", adminTokenA, map[string]any{
 		"repo_id": repoA,
 		"identity": map[string]any{
@@ -709,6 +924,10 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 		},
 		"reason_summary": "flaky session cookie",
 		"action":         "quarantine",
+		"failure": map[string]any{
+			"error_type":    "TimeoutError",
+			"error_message": "cookie missing",
+		},
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create quarantine: %d %s", resp.StatusCode, string(body))
@@ -754,6 +973,8 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 
 	donePayload := []byte(fmt.Sprintf(`{
 		"webhookEvent": "jira:issue_updated",
+		"timestamp": 1735000001000,
+		"changelog": {"id": "chg-100"},
 		"issue": {
 			"key": %q,
 			"fields": {
@@ -815,11 +1036,8 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 	if err := json.Unmarshal(body, &updatedQ); err != nil {
 		t.Fatalf("unmarshal updated quarantine: %v", err)
 	}
-	if updatedQ.Status != quarantine.StateCandidateRecovery {
-		t.Fatalf("Invariant #14 violation: expected CANDIDATE_RECOVERY after Jira Done, got %s", updatedQ.Status)
-	}
-	if updatedQ.ResolvedAt != nil {
-		t.Fatalf("Invariant #14 violation: record MUST NOT be resolved directly by Jira Done webhook")
+	if updatedQ.Status != quarantine.StateCandidateRecovery || updatedQ.ResolvedAt != nil {
+		t.Fatalf("Invariant #14 violation: expected unresolved CANDIDATE_RECOVERY after Jira Done, got status=%s resolved=%v", updatedQ.Status, updatedQ.ResolvedAt)
 	}
 
 	waitForCondition(t, 10*time.Second, "GitHub BURN_IN workflow_dispatch triggered by Jira Done webhook", func() bool {
@@ -830,20 +1048,57 @@ func TestJiraWebhook_HMACVerificationAndDoneTriggersBurnInNeverHealthy(t *testin
 		t.Fatalf("unexpected GitHub dispatch inputs from Jira Done: %+v", dispatches[0].Inputs)
 	}
 
-	// 4. Replay of Jira Done webhook while Burn-In is active is idempotent (no duplicate rerun_jobs).
+	// 4. Fail the Burn-In with known signature so record returns to QUARANTINED,
+	//    then redeliver the exact same Done event -> MUST be deduplicated (no second Burn-In!).
+	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", adminTokenA, map[string]any{
+		"repo_id": repoA, "run_type": "burn_in", "branch": "main",
+		"rerun_job_id": whResp.RerunJobID, "rerun_execution_key": "fail-1",
+		"observations": []map[string]any{{
+			"suite": "web-e2e", "file_path": "tests/login.spec.ts",
+			"describe_hierarchy": []string{"Auth"}, "test_title": "signs in user", "variant": "chromium",
+			"raw_outcome": "failed", "error_type": "TimeoutError", "error_message": "cookie missing",
+		}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("ingest burn-in failure: %d %s", resp.StatusCode, string(body))
+	}
+
 	r, b = sendJiraWebhook(jiraCloudA, signJiraHMAC(secretA, donePayload), donePayload)
-	if r.StatusCode != http.StatusOK || !strings.Contains(string(b), `"burn_in_already_active"`) {
-		t.Fatalf("expected 200 burn_in_already_active on replay, got %d: %s", r.StatusCode, string(b))
+	if r.StatusCode != http.StatusOK || !strings.Contains(string(b), `"superseded_done_event"`) && !strings.Contains(string(b), `"duplicate_done_event"`) {
+		t.Fatalf("expected redelivered Done webhook after failed Burn-In to be ignored, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// 5. Jira Site Replacement Isolation: replace Org A's Jira site from jiraCloudA to jiraCloudA2.
+	//    A Done webhook from jiraCloudA2 with the SAME key QA-1 MUST NOT match jiraCloudA's ticket!
+	resp, body = h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminTokenA, map[string]any{
+		"external_tenant_id": jiraCloudA2,
+		"base_url":           h.jiraStub.server.URL,
+		"credentials":        map[string]string{"email": "bot2@a.io", "api_token": "tok-a2", "webhook_secret": secretA2},
+		"settings":           map[string]any{"project_key": "QA", "issue_type": "Bug"},
+		"enabled":            true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("replace Org A Jira site to jiraCloudA2: %d %s", resp.StatusCode, string(body))
+	}
+	newSiteDone := []byte(fmt.Sprintf(`{
+		"webhookEvent": "jira:issue_updated",
+		"timestamp": 1735000099000,
+		"changelog": {"id": "chg-site2"},
+		"issue": {"key": %q, "fields": {"status": {"name": "Done", "statusCategory": {"key": "done"}}}}
+	}`, ticketKey))
+	r, b = sendJiraWebhook(jiraCloudA2, signJiraHMAC(secretA2, newSiteDone), newSiteDone)
+	if r.StatusCode != http.StatusOK || !strings.Contains(string(b), `"ticket_not_linked"`) {
+		t.Fatalf("expected new Jira site QA-1 to be ignored as ticket_not_linked, got %d: %s", r.StatusCode, string(b))
 	}
 }
 
 func TestSlackAdapter_AsyncBlockKitCardsAndInteractiveHMACTransitions(t *testing.T) {
-	// Drift judge that reports NEW_FAILURE_SIGNATURE so we also test async Drift Slack cards.
+	// Drift judge that reports UNCERTAIN so we also verify drift.Verdict is preserved (not overwritten).
 	stubJudge := &fixedDriftJudge{
 		verdict: drift.JudgeVerdict{
-			Verdict:     drift.VerdictNewFailureSignature,
-			Confidence:  0.95,
-			DiffSummary: "Completely new assertion error on checkout total",
+			Verdict:     drift.VerdictUncertain,
+			Confidence:  0.42,
+			DiffSummary: "Ambiguous error shift on checkout total",
 			Model:       "stub-judge",
 		},
 	}
@@ -870,22 +1125,31 @@ func TestSlackAdapter_AsyncBlockKitCardsAndInteractiveHMACTransitions(t *testing
 
 	teamA := "T_SLACKA_" + uuid.NewString()[:8]
 	teamB := "T_SLACKB_" + uuid.NewString()[:8]
+	jiraCloudA := "jira-slack-a-" + uuid.NewString()[:8]
 	slackSecretA := "slack-signing-secret-a"
 	slackSecretB := "slack-signing-secret-b"
 
-	// Configure Slack + Jira for Org A and Slack for Org B.
+	h.slackStub.registerBotToken("xoxb-orga", teamA)
+	h.slackStub.registerBotToken("xoxb-orgb", teamB)
+	h.jiraStub.registerSiteToken("tok-a", jiraCloudA)
+
+	// Configure Slack (explicitly authorizing U_ALICE for approvals — fail-closed!) + Jira for Org A and Slack for Org B.
 	resp, body := h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", adminTokenA, map[string]any{
 		"external_tenant_id": teamA,
 		"base_url":           h.slackStub.server.URL,
 		"credentials":        map[string]string{"bot_token": "xoxb-orga", "signing_secret": slackSecretA},
-		"settings":           map[string]any{"default_channel": "C_QA_ALERTS", "app_base_url": "https://app.quarantine.example"},
-		"enabled":            true,
+		"settings": map[string]any{
+			"default_channel":           "C_QA_ALERTS",
+			"app_base_url":              "https://app.quarantine.example",
+			"allowed_approver_user_ids": []string{"U_ALICE"},
+		},
+		"enabled": true,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("configure Org A slack: %d %s", resp.StatusCode, string(body))
 	}
 	resp, body = h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminTokenA, map[string]any{
-		"external_tenant_id": "jira-slack-a-" + uuid.NewString()[:8],
+		"external_tenant_id": jiraCloudA,
 		"base_url":           h.jiraStub.server.URL,
 		"credentials":        map[string]string{"email": "bot@a.io", "api_token": "tok-a", "webhook_secret": "wh-a"},
 		"settings":           map[string]any{"project_key": "QA", "issue_type": "Bug"},
@@ -898,8 +1162,11 @@ func TestSlackAdapter_AsyncBlockKitCardsAndInteractiveHMACTransitions(t *testing
 		"external_tenant_id": teamB,
 		"base_url":           h.slackStub.server.URL,
 		"credentials":        map[string]string{"bot_token": "xoxb-orgb", "signing_secret": slackSecretB},
-		"settings":           map[string]any{"default_channel": "C_ORGB"},
-		"enabled":            true,
+		"settings": map[string]any{
+			"default_channel":           "C_ORGB",
+			"allowed_approver_user_ids": []string{"U_BOB"},
+		},
+		"enabled": true,
 	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("configure Org B slack: %d %s", resp.StatusCode, string(body))
@@ -993,7 +1260,7 @@ func TestSlackAdapter_AsyncBlockKitCardsAndInteractiveHMACTransitions(t *testing
 		t.Fatalf("expected 403 when Slack bot attempts approval (Invariant #15), got %d", r.StatusCode)
 	}
 
-	// Cross-tenant Slack attack: Org B workspace clicks Approve with Org A's quarantine_record_id.
+	// Cross-tenant Slack attack: Org B authorized approver clicks Approve with Org A's quarantine_record_id.
 	// Must fail closed with 404 under RLS; Org A's record MUST stay PROPOSED_QUARANTINE!
 	r, _ := sendSlackInteraction(teamB, slackSecretB, nowTS, makeInteractionPayload(teamB, "U_BOB", false, "quarantine_approve_soft_fail", string(approveValue)))
 	if r.StatusCode != http.StatusNotFound {
@@ -1025,7 +1292,8 @@ func TestSlackAdapter_AsyncBlockKitCardsAndInteractiveHMACTransitions(t *testing
 		return h.jiraStub.createCount() == 1
 	})
 
-	// 4. Trigger Stage 2 Drift -> async Drift Slack card + Jira drift comment, then Slack [Claim] -> DIAGNOSING -> [Append Known Flake] -> QUARANTINED.
+	// 4. Trigger Stage 2 Drift -> async Drift Slack card (preserving UNCERTAIN verdict!) + Jira drift comment,
+	//    then Slack [Claim] -> DIAGNOSING -> [Append Known Flake] -> QUARANTINED.
 	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", adminTokenA, map[string]any{
 		"repo_id":  repoA,
 		"run_type": "ci",
@@ -1059,6 +1327,13 @@ func TestSlackAdapter_AsyncBlockKitCardsAndInteractiveHMACTransitions(t *testing
 		}
 		return len(h.slackStub.listMessages()) >= 2 && h.jiraStub.commentCount() >= 1
 	})
+
+	// Verify UNCERTAIN verdict was preserved (not replaced by NEW_FAILURE_SIGNATURE fallback!).
+	msgs := h.slackStub.listMessages()
+	driftCardJSON, _ := json.Marshal(msgs[1])
+	if !strings.Contains(string(driftCardJSON), "UNCERTAIN") {
+		t.Fatalf("expected Slack drift card to preserve UNCERTAIN verdict, got: %s", string(driftCardJSON))
+	}
 
 	// Fetch drift incident ID to construct Slack [Claim] and [Append Known Flake] clicks.
 	resp, body = h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/drift", proposed.ID), adminTokenA, nil)
@@ -1188,7 +1463,7 @@ func TestIntegrations_HardeningEdgeCases(t *testing.T) {
 		t.Fatalf("expected 503 when IntegrationCipher is unconfigured, got %d", resp.StatusCode)
 	}
 
-	// 2. Full harness with global Slack signing secret + failing Jira stub (exhausts all 5 retries).
+	// 2. Full harness with global Slack signing secret.
 	if _, err := sharedEnv.adminPool.Exec(context.Background(), `TRUNCATE TABLE river.river_job`); err != nil {
 		t.Fatalf("truncate river.river_job: %v", err)
 	}
@@ -1234,6 +1509,7 @@ func TestIntegrations_HardeningEdgeCases(t *testing.T) {
 		DriftJudge:                       stubJudge,
 		IntegrationCipher:                cipher,
 		AllowInsecureIntegrationLoopback: true,
+		JiraCommentSnoozeInterval:        75 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("new river client: %v", err)
@@ -1288,16 +1564,20 @@ func TestIntegrations_HardeningEdgeCases(t *testing.T) {
 	jiraCloudA := "jira-hard-a-" + uuid.NewString()[:8]
 	jiraSecretA := "jira-hard-wh-secret"
 
-	// Org A uses globalSlackSecret AND restricts approvers to ["U_ALLOW"].
+	slackStub.registerBotToken("xoxb-a", teamA)
+	slackStub.registerBotToken("xoxb-b", teamB)
+	jiraStub.registerSiteToken("tok-1", jiraCloudA)
+
+	// Org A initially omits allowed_approver_user_ids -> Slack approvals MUST fail closed (403)!
 	r, b := h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", adminA, map[string]any{
 		"external_tenant_id": teamA,
 		"base_url":           slackStub.server.URL,
 		"credentials":        map[string]string{"bot_token": "xoxb-a", "signing_secret": globalSlackSecret},
-		"settings":           map[string]any{"default_channel": "C_A", "allowed_approver_user_ids": []string{"U_ALLOW"}},
+		"settings":           map[string]any{"default_channel": "C_A"},
 		"enabled":            true,
 	})
 	if r.StatusCode != http.StatusOK {
-		t.Fatalf("save Org A slack: %d %s", r.StatusCode, string(b))
+		t.Fatalf("save Org A slack (empty approvers): %d %s", r.StatusCode, string(b))
 	}
 
 	// Org B uses a DISTINCT per-tenant signing_secret (must NOT be bypassable via globalSlackSecret!).
@@ -1305,7 +1585,7 @@ func TestIntegrations_HardeningEdgeCases(t *testing.T) {
 		"external_tenant_id": teamB,
 		"base_url":           slackStub.server.URL,
 		"credentials":        map[string]string{"bot_token": "xoxb-b", "signing_secret": "orgb-private-secret"},
-		"settings":           map[string]any{"default_channel": "C_B"},
+		"settings":           map[string]any{"default_channel": "C_B", "allowed_approver_user_ids": []string{"U_B"}},
 		"enabled":            true,
 	})
 	if r.StatusCode != http.StatusOK {
@@ -1322,6 +1602,16 @@ func TestIntegrations_HardeningEdgeCases(t *testing.T) {
 	})
 	if r.StatusCode != http.StatusOK {
 		t.Fatalf("save Org A jira: %d %s", r.StatusCode, string(b))
+	}
+	// Changing Jira base_url without re-supplying api_token MUST be rejected (400) so retained tokens cannot be exfiltrated!
+	r, _ = h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminA, map[string]any{
+		"external_tenant_id": jiraCloudA,
+		"base_url":           "https://attacker.example",
+		"credentials":        map[string]string{},
+		"settings":           map[string]any{"project_key": "QA", "issue_type": "Bug"},
+	})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when changing Jira base_url without re-supplying api_token, got %d", r.StatusCode)
 	}
 	r, b = h.doJSON(t, http.MethodPut, "/api/v1/integrations/jira", adminA, map[string]any{
 		"external_tenant_id": jiraCloudA,
@@ -1373,6 +1663,28 @@ func TestIntegrations_HardeningEdgeCases(t *testing.T) {
 	}
 
 	valBytes, _ := json.Marshal(map[string]any{"quarantine_record_id": propQ.ID.String()})
+
+	// Fail-closed Slack approval: with empty allowed_approver_user_ids, ANY Slack user gets 403!
+	if res := postGlobalSlack(globalSlackSecret, map[string]any{
+		"type":    "block_actions",
+		"team":    map[string]any{"id": teamA},
+		"user":    map[string]any{"id": "U_ALLOW"},
+		"actions": []map[string]any{{"action_id": "quarantine_approve_soft_fail", "value": string(valBytes)}},
+	}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when allowed_approver_user_ids is empty (fail closed), got %d", res.StatusCode)
+	}
+
+	// Now explicitly authorize U_ALLOW in Org A's Slack settings.
+	r, b = h.doJSON(t, http.MethodPut, "/api/v1/integrations/slack", adminA, map[string]any{
+		"external_tenant_id": teamA,
+		"base_url":           slackStub.server.URL,
+		"credentials":        map[string]string{},
+		"settings":           map[string]any{"default_channel": "C_A", "allowed_approver_user_ids": []string{"U_ALLOW"}},
+		"enabled":            true,
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("update Org A slack approvers: %d %s", r.StatusCode, string(b))
+	}
 
 	// H1 regression: globalSlackSecret MUST NOT bypass Org B's distinct per-tenant signing_secret (401)!
 	if res := postGlobalSlack(globalSlackSecret, map[string]any{

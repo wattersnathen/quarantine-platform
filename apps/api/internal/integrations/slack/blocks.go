@@ -153,6 +153,11 @@ func BuildBurnInPassedCard(c CardContext) (string, []map[string]any) {
 	return fallback, blocks
 }
 
+const (
+	maxSlackSectionRunes = 2950 // Slack hard limit is 3000 characters for section mrkdwn text.
+	maxSlackLabelRunes   = 250
+)
+
 func formatSpecLabel(c CardContext) string {
 	label := strings.TrimSpace(c.CanonicalName)
 	if label == "" {
@@ -161,7 +166,7 @@ func formatSpecLabel(c CardContext) string {
 	if v := strings.TrimSpace(c.VariantKey); v != "" && v != "*" {
 		label += " [" + v + "]"
 	}
-	return label
+	return truncateText(label, maxSlackLabelRunes)
 }
 
 func headerBlock(text string) map[string]any {
@@ -180,7 +185,7 @@ func sectionBlock(mrkdwn string) map[string]any {
 		"type": "section",
 		"text": map[string]any{
 			"type": "mrkdwn",
-			"text": mrkdwn,
+			"text": truncateText(mrkdwn, maxSlackSectionRunes),
 		},
 	}
 }

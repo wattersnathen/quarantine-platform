@@ -128,6 +128,24 @@ func TestBuildDriftCard_OmitsBrokenActionButtonsWithoutIncidentID(t *testing.T) 
 	}
 }
 
+func TestBuildCards_BoundSectionTextBelowSlack3000CharLimit(t *testing.T) {
+	huge := ""
+	for i := 0; i < 4000; i++ {
+		huge += "<&>"
+	}
+	_, blocks := BuildProposalCard(CardContext{
+		QuarantineRecordID: uuid.New(),
+		RepoFullName:       huge,
+		Suite:              huge,
+		CanonicalName:      huge,
+		ReasonSummary:      huge,
+	})
+	section := blocks[1]["text"].(map[string]any)["text"].(string)
+	if len([]rune(section)) > 3000 {
+		t.Fatalf("section mrkdwn exceeded Slack 3000-char limit: got %d runes", len([]rune(section)))
+	}
+}
+
 func TestBuildCardsEscapeMrkdwn(t *testing.T) {
 	recID := uuid.New()
 	incID := uuid.New()

@@ -447,6 +447,8 @@ type RiverConfig struct {
 	DriftAutoAliasThreshold          float64
 	IntegrationCipher                secrets.Cipher
 	AllowInsecureIntegrationLoopback bool
+	JiraCommentWaitTimeout           time.Duration
+	JiraCommentSnoozeInterval        time.Duration
 }
 
 type fastTestRetryPolicy struct{}
@@ -511,10 +513,12 @@ func NewRiverClient(
 		logger:        cfg.Logger,
 	})
 	river.AddWorker(workers, &JiraSyncWorker{
-		pool:          pool,
-		cipher:        intCipher,
-		allowLoopback: cfg.AllowInsecureIntegrationLoopback,
-		logger:        cfg.Logger,
+		pool:           pool,
+		cipher:         intCipher,
+		allowLoopback:  cfg.AllowInsecureIntegrationLoopback,
+		commentWaitMax: cfg.JiraCommentWaitTimeout,
+		commentSnooze:  cfg.JiraCommentSnoozeInterval,
+		logger:         cfg.Logger,
 	})
 
 	rc := &river.Config{

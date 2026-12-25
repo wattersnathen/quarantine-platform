@@ -40,6 +40,11 @@ SELECT EXISTS (
     WHERE org_id = $1 AND provider = $2 AND enabled = true
 )::boolean AS enabled;
 
+-- name: GetEnabledIntegrationSite :one
+SELECT external_tenant_id, base_url
+FROM integration_configs
+WHERE org_id = $1 AND provider = $2 AND enabled = true;
+
 -- name: DeleteIntegrationConfig :execrows
 DELETE FROM integration_configs
 WHERE org_id = $1 AND provider = $2;
@@ -53,28 +58,57 @@ INSERT INTO external_tickets (
     org_id,
     quarantine_record_id,
     provider,
+    external_tenant_id,
+    site_base_url,
     sync_status
 )
-VALUES ($1, $2, $3, 'PENDING')
+VALUES ($1, $2, $3, $4, $5, 'PENDING')
 ON CONFLICT (org_id, quarantine_record_id, provider) DO UPDATE
-SET updated_at = now()
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at;
+SET external_tenant_id = CASE
+        WHEN external_tickets.external_tenant_id = '' THEN EXCLUDED.external_tenant_id
+        ELSE external_tickets.external_tenant_id
+    END,
+    site_base_url = CASE
+        WHEN external_tickets.site_base_url = '' THEN EXCLUDED.site_base_url
+        ELSE external_tickets.site_base_url
+    END,
+    updated_at = now()
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at;
 
 -- name: GetExternalTicketByRecord :one
-SELECT id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 FROM external_tickets
 WHERE org_id = $1 AND quarantine_record_id = $2 AND provider = $3;
 
+-- name: GetExternalTicketByRecordForUpdate :one
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
+FROM external_tickets
+WHERE org_id = $1 AND quarantine_record_id = $2 AND provider = $3
+FOR UPDATE;
+
+-- name: ClaimExternalTicketCreateLease :one
+UPDATE external_tickets
+SET create_attempted_at = COALESCE(create_attempted_at, now()),
+    create_lease_until = $4,
+    external_tenant_id = CASE WHEN external_tenant_id = '' THEN $5 ELSE external_tenant_id END,
+    site_base_url = CASE WHEN site_base_url = '' THEN $6 ELSE site_base_url END,
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND provider = $3
+  AND external_key = ''
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at;
+
 -- name: ListExternalTicketsByRecord :many
-SELECT id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 FROM external_tickets
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY created_at DESC;
 
 -- name: GetExternalTicketByKey :one
-SELECT id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at
+SELECT id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at
 FROM external_tickets
-WHERE org_id = $1 AND provider = $2 AND external_key = $3;
+WHERE org_id = $1 AND provider = $2 AND external_tenant_id = $3 AND external_key = $4;
 
 -- name: MarkExternalTicketSynced :one
 UPDATE external_tickets
@@ -84,13 +118,15 @@ SET external_key = $4,
     sync_status = $7,
     sync_error = $8,
     used_fallback = $9,
+    create_lease_until = NULL,
     last_synced_at = now(),
     updated_at = now()
 WHERE org_id = $1
   AND quarantine_record_id = $2
   AND provider = $3
   AND external_key = ''
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at;
+  AND (external_tenant_id = $10 OR external_tenant_id = '')
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at;
 
 -- name: TouchExternalTicketSynced :one
 UPDATE external_tickets
@@ -99,19 +135,40 @@ SET last_synced_at = now(),
 WHERE org_id = $1
   AND quarantine_record_id = $2
   AND provider = $3
+  AND external_tenant_id = $4
   AND external_key <> ''
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at;
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at;
 
 -- name: MarkExternalTicketSyncError :one
 UPDATE external_tickets
 SET sync_status = CASE WHEN $5::boolean THEN 'FAILED' ELSE sync_status END,
     sync_error = $4,
+    create_lease_until = NULL,
     updated_at = now()
 WHERE org_id = $1
   AND quarantine_record_id = $2
   AND provider = $3
   AND external_key = ''
-RETURNING id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, last_synced_at, created_at, updated_at;
+RETURNING id, org_id, quarantine_record_id, provider, external_tenant_id, site_base_url, external_key, external_id, external_url, sync_status, sync_error, used_fallback, create_attempted_at, create_lease_until, last_done_event_ts, last_synced_at, created_at, updated_at;
+
+-- name: UpdateExternalTicketLastDoneTS :exec
+UPDATE external_tickets
+SET last_done_event_ts = GREATEST(last_done_event_ts, $4),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND provider = $3;
+
+-- name: InsertProcessedWebhookEvent :execrows
+INSERT INTO processed_webhook_events (
+    org_id,
+    provider,
+    external_tenant_id,
+    dedupe_key,
+    quarantine_record_id
+)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (org_id, provider, external_tenant_id, dedupe_key) DO NOTHING;
 
 -- name: GetQuarantineNotificationContext :one
 SELECT

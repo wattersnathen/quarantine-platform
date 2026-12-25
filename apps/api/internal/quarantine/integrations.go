@@ -2,7 +2,9 @@ package quarantine
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,9 +30,10 @@ const (
 )
 
 var (
-	ErrExternalTenantAlreadyBound = errors.New("external_tenant_id is already bound to another organization")
-	ErrWebhookUnauthorized        = errors.New("webhook authentication failed")
-	ErrEncryptionNotConfigured    = secrets.ErrEncryptionNotConfigured
+	ErrExternalTenantAlreadyBound       = errors.New("external_tenant_id is already bound to another organization")
+	ErrExternalTenantVerificationFailed = errors.New("external tenant ownership verification failed")
+	ErrWebhookUnauthorized              = errors.New("webhook authentication failed")
+	ErrEncryptionNotConfigured          = secrets.ErrEncryptionNotConfigured
 )
 
 // SlackCredentials is the JSON structure encrypted at rest in integration_configs.encrypted_credentials
@@ -41,6 +44,7 @@ type SlackCredentials struct {
 }
 
 // SlackSettings holds non-secret per-org Slack routing and authorization preferences.
+// AllowedApproverUserIDs is fail-closed: only listed Slack user IDs receive quarantine:approve scope.
 type SlackSettings struct {
 	DefaultChannel         string   `json:"default_channel"`
 	AppBaseURL             string   `json:"app_base_url,omitempty"`
@@ -96,6 +100,7 @@ type ExternalTicketDTO struct {
 	OrgID              uuid.UUID  `json:"org_id"`
 	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
 	Provider           string     `json:"provider"`
+	ExternalTenantID   string     `json:"external_tenant_id"`
 	ExternalKey        string     `json:"external_key"`
 	ExternalID         string     `json:"external_id"`
 	ExternalURL        string     `json:"external_url"`
@@ -193,8 +198,9 @@ func (s *Service) GetIntegrationConfig(ctx context.Context, rawProvider string) 
 	return s.toIntegrationConfigDTO(row), nil
 }
 
-// UpsertIntegrationConfig validates, encrypts (AES-256-GCM with org_id:provider AAD),
-// and persists per-tenant Slack or Jira configuration.
+// UpsertIntegrationConfig validates settings, verifies external tenant ownership against the
+// target provider strictly OUTSIDE any database transaction (CWE-862 / Invariant #12 & #23),
+// encrypts credentials with AES-256-GCM (<org_id>:<provider> AAD), and persists the verified config.
 func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrationConfigInput) (IntegrationConfigDTO, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
@@ -259,98 +265,199 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		enabled = *in.Enabled
 	}
 
+	// Validate provider-specific settings before hitting DB or external providers.
+	switch provider {
+	case IntegrationProviderSlack:
+		var sCfg SlackSettings
+		if err := json.Unmarshal(settingsBytes, &sCfg); err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: invalid slack settings JSON", ErrValidation)
+		}
+		if strings.TrimSpace(sCfg.DefaultChannel) == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: slack settings.default_channel is required", ErrValidation)
+		}
+		if strings.TrimSpace(sCfg.AppBaseURL) != "" {
+			parsedAppURL, uErr := url.Parse(strings.TrimSpace(sCfg.AppBaseURL))
+			if uErr != nil || !strings.EqualFold(parsedAppURL.Scheme, "https") || parsedAppURL.Host == "" || parsedAppURL.User != nil || parsedAppURL.RawQuery != "" || parsedAppURL.Fragment != "" {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: slack settings.app_base_url must be a clean https:// URL without userinfo, query, or fragment", ErrValidation)
+			}
+		}
+	case IntegrationProviderJira:
+		var jCfg JiraSettings
+		if err := json.Unmarshal(settingsBytes, &jCfg); err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: invalid jira settings JSON", ErrValidation)
+		}
+		if strings.TrimSpace(jCfg.ProjectKey) == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: jira settings.project_key is required", ErrValidation)
+		}
+	}
+
+	aad := secrets.CredentialAAD(tc.OrgID.String(), provider)
+
+	// Step 1: Short read transaction to load existing config for safe partial credential merge.
+	var existing *sqlcdb.IntegrationConfig
+	if err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		row, gErr := q.GetIntegrationConfig(ctx, sqlcdb.GetIntegrationConfigParams{
+			OrgID:    tc.OrgID,
+			Provider: provider,
+		})
+		if gErr != nil {
+			if errors.Is(gErr, pgx.ErrNoRows) {
+				return nil
+			}
+			return gErr
+		}
+		existing = &row
+		return nil
+	}); err != nil {
+		return IntegrationConfigDTO{}, err
+	}
+
+	// Security guard (CWE-862 / credential exfiltration prevention): never forward a retained
+	// credential to a different base_url or external_tenant_id without explicit re-submission.
+	destinationChanged := existing != nil && (existing.BaseUrl != baseURL || existing.ExternalTenantID != extTenantID)
+
+	var (
+		slackCreds       SlackCredentials
+		jiraCreds        JiraCredentials
+		verifiedTenantID string
+	)
+
+	switch provider {
+	case IntegrationProviderSlack:
+		incomingBot := strings.TrimSpace(in.Credentials["bot_token"])
+		incomingSecret := strings.TrimSpace(in.Credentials["signing_secret"])
+		if destinationChanged && incomingBot == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: bot_token must be explicitly re-supplied when changing base_url or external_tenant_id", ErrValidation)
+		}
+		var prev SlackCredentials
+		if existing != nil && (incomingBot == "" || incomingSecret == "") {
+			dec, dErr := cipher.Decrypt(aad, existing.EncryptedCredentials, existing.KeyVersion)
+			if dErr != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: unable to decrypt existing slack credentials for partial update; re-supply full credentials", ErrValidation)
+			}
+			if err := json.Unmarshal(dec, &prev); err != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: unable to parse existing slack credentials for partial update", ErrValidation)
+			}
+		}
+		slackCreds = SlackCredentials{
+			BotToken:      pickSecret(incomingBot, prev.BotToken),
+			SigningSecret: pickSecret(incomingSecret, prev.SigningSecret),
+		}
+		if slackCreds.BotToken == "" || slackCreds.SigningSecret == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: slack credentials require bot_token and signing_secret", ErrValidation)
+		}
+
+		// Step 2: Verify Slack bot_token owns the declared workspace OUTSIDE any DB tx (CWE-862).
+		client, err := slack.NewClient(slack.ClientConfig{
+			BaseURL:               baseURL,
+			BotToken:              slackCreds.BotToken,
+			AllowInsecureLoopback: allowLoopback,
+		})
+		if err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		}
+		authRes, err := client.AuthTest(ctx)
+		if err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: slack workspace ownership verification failed", ErrExternalTenantVerificationFailed)
+		}
+		if !strings.EqualFold(authRes.TeamID, extTenantID) {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: slack bot token belongs to a different workspace than declared external_tenant_id", ErrExternalTenantVerificationFailed)
+		}
+		verifiedTenantID = authRes.TeamID
+
+	case IntegrationProviderJira:
+		incomingEmail, hasEmailKey := in.Credentials["email"]
+		incomingToken := strings.TrimSpace(in.Credentials["api_token"])
+		incomingWebhookSecret := strings.TrimSpace(in.Credentials["webhook_secret"])
+		if destinationChanged && incomingToken == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: api_token must be explicitly re-supplied when changing base_url or external_tenant_id", ErrValidation)
+		}
+		var prev JiraCredentials
+		if existing != nil && (!hasEmailKey || incomingToken == "" || incomingWebhookSecret == "") {
+			dec, dErr := cipher.Decrypt(aad, existing.EncryptedCredentials, existing.KeyVersion)
+			if dErr != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: unable to decrypt existing jira credentials for partial update; re-supply full credentials", ErrValidation)
+			}
+			if err := json.Unmarshal(dec, &prev); err != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: unable to parse existing jira credentials for partial update", ErrValidation)
+			}
+		}
+		emailVal := strings.TrimSpace(prev.Email)
+		if hasEmailKey {
+			// Explicit key presence (including "") allows switching between Basic Auth and Bearer Auth.
+			emailVal = strings.TrimSpace(incomingEmail)
+		}
+		jiraCreds = JiraCredentials{
+			Email:         emailVal,
+			APIToken:      pickSecret(incomingToken, prev.APIToken),
+			WebhookSecret: pickSecret(incomingWebhookSecret, prev.WebhookSecret),
+		}
+		if jiraCreds.APIToken == "" || jiraCreds.WebhookSecret == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: jira credentials require api_token and webhook_secret", ErrValidation)
+		}
+
+		// Step 2: Verify Jira credentials authenticate to base_url & match site cloudId OUTSIDE DB tx (CWE-862).
+		client, err := jira.NewClient(jira.ClientConfig{
+			BaseURL:               baseURL,
+			Email:                 jiraCreds.Email,
+			APIToken:              jiraCreds.APIToken,
+			AllowInsecureLoopback: allowLoopback,
+		})
+		if err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+		}
+		vID, err := client.VerifySiteOwnership(ctx, extTenantID)
+		if err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: jira site ownership verification failed", ErrExternalTenantVerificationFailed)
+		}
+		verifiedTenantID = vID
+	}
+
+	// Step 3: Short locked write transaction re-verifying concurrent partial updates before persisting.
 	var saved sqlcdb.IntegrationConfig
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		// Lock existing row FOR UPDATE so concurrent partial credential updates never suffer lost updates.
-		var existing *sqlcdb.IntegrationConfig
+		var lockedExisting *sqlcdb.IntegrationConfig
 		if row, gErr := q.GetIntegrationConfigForUpdate(ctx, sqlcdb.GetIntegrationConfigForUpdateParams{
 			OrgID:    tc.OrgID,
 			Provider: provider,
 		}); gErr == nil {
-			existing = &row
+			lockedExisting = &row
 		} else if !errors.Is(gErr, pgx.ErrNoRows) {
 			return gErr
 		}
 
-		aad := secrets.CredentialAAD(tc.OrgID.String(), provider)
+		// Re-merge unchanged secret fields under lock in case a concurrent update rotated another field.
 		var plaintextCreds []byte
-
 		switch provider {
 		case IntegrationProviderSlack:
-			incomingBot := strings.TrimSpace(in.Credentials["bot_token"])
-			incomingSecret := strings.TrimSpace(in.Credentials["signing_secret"])
-			var prev SlackCredentials
-			if existing != nil && (incomingBot == "" || incomingSecret == "") {
-				dec, dErr := cipher.Decrypt(aad, existing.EncryptedCredentials, existing.KeyVersion)
-				if dErr != nil {
-					return fmt.Errorf("%w: unable to decrypt existing slack credentials for partial update; re-supply full credentials", ErrValidation)
-				}
-				if err := json.Unmarshal(dec, &prev); err != nil {
-					return fmt.Errorf("%w: unable to parse existing slack credentials for partial update", ErrValidation)
-				}
-			}
-			creds := SlackCredentials{
-				BotToken:      pickSecret(incomingBot, prev.BotToken),
-				SigningSecret: pickSecret(incomingSecret, prev.SigningSecret),
-			}
-			if creds.BotToken == "" || creds.SigningSecret == "" {
-				return fmt.Errorf("%w: slack credentials require bot_token and signing_secret", ErrValidation)
-			}
-			var sCfg SlackSettings
-			if err := json.Unmarshal(settingsBytes, &sCfg); err != nil {
-				return fmt.Errorf("%w: invalid slack settings JSON", ErrValidation)
-			}
-			if strings.TrimSpace(sCfg.DefaultChannel) == "" {
-				return fmt.Errorf("%w: slack settings.default_channel is required", ErrValidation)
-			}
-			if strings.TrimSpace(sCfg.AppBaseURL) != "" {
-				parsedAppURL, uErr := url.Parse(strings.TrimSpace(sCfg.AppBaseURL))
-				if uErr != nil || !strings.EqualFold(parsedAppURL.Scheme, "https") || parsedAppURL.Host == "" || parsedAppURL.User != nil || parsedAppURL.RawQuery != "" || parsedAppURL.Fragment != "" {
-					return fmt.Errorf("%w: slack settings.app_base_url must be a clean https:// URL without userinfo, query, or fragment", ErrValidation)
+			if lockedExisting != nil && existing != nil && !lockedExisting.UpdatedAt.Equal(existing.UpdatedAt) {
+				if strings.TrimSpace(in.Credentials["signing_secret"]) == "" {
+					if dec, dErr := cipher.Decrypt(aad, lockedExisting.EncryptedCredentials, lockedExisting.KeyVersion); dErr == nil {
+						var latest SlackCredentials
+						if json.Unmarshal(dec, &latest) == nil && latest.SigningSecret != "" {
+							slackCreds.SigningSecret = latest.SigningSecret
+						}
+					}
 				}
 			}
 			var mErr error
-			plaintextCreds, mErr = json.Marshal(creds)
+			plaintextCreds, mErr = json.Marshal(slackCreds)
 			if mErr != nil {
 				return mErr
 			}
-
 		case IntegrationProviderJira:
-			incomingEmail, hasEmailKey := in.Credentials["email"]
-			incomingToken := strings.TrimSpace(in.Credentials["api_token"])
-			incomingWebhookSecret := strings.TrimSpace(in.Credentials["webhook_secret"])
-			var prev JiraCredentials
-			if existing != nil && (!hasEmailKey || incomingToken == "" || incomingWebhookSecret == "") {
-				dec, dErr := cipher.Decrypt(aad, existing.EncryptedCredentials, existing.KeyVersion)
-				if dErr != nil {
-					return fmt.Errorf("%w: unable to decrypt existing jira credentials for partial update; re-supply full credentials", ErrValidation)
+			if lockedExisting != nil && existing != nil && !lockedExisting.UpdatedAt.Equal(existing.UpdatedAt) {
+				if strings.TrimSpace(in.Credentials["webhook_secret"]) == "" {
+					if dec, dErr := cipher.Decrypt(aad, lockedExisting.EncryptedCredentials, lockedExisting.KeyVersion); dErr == nil {
+						var latest JiraCredentials
+						if json.Unmarshal(dec, &latest) == nil && latest.WebhookSecret != "" {
+							jiraCreds.WebhookSecret = latest.WebhookSecret
+						}
+					}
 				}
-				if err := json.Unmarshal(dec, &prev); err != nil {
-					return fmt.Errorf("%w: unable to parse existing jira credentials for partial update", ErrValidation)
-				}
-			}
-			emailVal := strings.TrimSpace(prev.Email)
-			if hasEmailKey {
-				// Explicit key presence (including "") allows switching between Basic Auth and Bearer Auth.
-				emailVal = strings.TrimSpace(incomingEmail)
-			}
-			creds := JiraCredentials{
-				Email:         emailVal,
-				APIToken:      pickSecret(incomingToken, prev.APIToken),
-				WebhookSecret: pickSecret(incomingWebhookSecret, prev.WebhookSecret),
-			}
-			if creds.APIToken == "" || creds.WebhookSecret == "" {
-				return fmt.Errorf("%w: jira credentials require api_token and webhook_secret", ErrValidation)
-			}
-			var jCfg JiraSettings
-			if err := json.Unmarshal(settingsBytes, &jCfg); err != nil {
-				return fmt.Errorf("%w: invalid jira settings JSON", ErrValidation)
-			}
-			if strings.TrimSpace(jCfg.ProjectKey) == "" {
-				return fmt.Errorf("%w: jira settings.project_key is required", ErrValidation)
 			}
 			var mErr error
-			plaintextCreds, mErr = json.Marshal(creds)
+			plaintextCreds, mErr = json.Marshal(jiraCreds)
 			if mErr != nil {
 				return mErr
 			}
@@ -365,7 +472,7 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		saved, qErr = q.UpsertIntegrationConfig(ctx, sqlcdb.UpsertIntegrationConfigParams{
 			OrgID:                tc.OrgID,
 			Provider:             provider,
-			ExternalTenantID:     extTenantID,
+			ExternalTenantID:     verifiedTenantID,
 			BaseUrl:              baseURL,
 			EncryptedCredentials: encrypted,
 			KeyVersion:           keyVer,
@@ -462,9 +569,10 @@ func (s *Service) ListExternalTicketsByQuarantine(ctx context.Context, recordID 
 }
 
 // HandleJiraDoneWebhook verifies raw-body HMAC-SHA256 BEFORE parsing JSON (Invariant #19),
-// resolves org_id exclusively from the verified Jira integration config, and converts
-// Jira "Done" transitions into CANDIDATE_RECOVERY + transactional BURN_IN verification—
-// NEVER transitioning directly to HEALTHY (Invariant #14).
+// resolves org_id exclusively from the verified Jira integration config, enforces originating
+// Jira site identity on external_tickets, deduplicates Done events transactionally beyond
+// active Burn-In runs, and converts Jira "Done" transitions into CANDIDATE_RECOVERY +
+// transactional BURN_IN verification — NEVER transitioning directly to HEALTHY (Invariant #14).
 func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID string, signatureHeader string, rawBody []byte) (JiraWebhookResult, error) {
 	extID := strings.TrimSpace(externalTenantID)
 	if extID == "" {
@@ -505,7 +613,11 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 	// Step 3: Now safe to parse verified Jira payload.
 	var payload struct {
 		WebhookEvent string `json:"webhookEvent"`
-		Issue        struct {
+		Timestamp    int64  `json:"timestamp"`
+		Changelog    struct {
+			ID string `json:"id"`
+		} `json:"changelog"`
+		Issue struct {
 			Key    string `json:"key"`
 			Fields struct {
 				Status struct {
@@ -532,6 +644,8 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 		return JiraWebhookResult{Action: "ignored", Reason: "status_not_done"}, nil
 	}
 
+	dedupeKey := buildJiraDoneDedupeKey(issueKey, payload.Changelog.ID, payload.Timestamp, rawBody)
+
 	// Step 4: Enter WithTenantTx using DB-verified cfgRow.OrgID (FORCE ROW LEVEL SECURITY).
 	tc := tenant.Context{
 		OrgID:     cfgRow.OrgID,
@@ -542,10 +656,13 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 
 	var result JiraWebhookResult
 	err = tenant.WithTenantQueries(tenantCtx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+		// Enforce originating Jira site identity (external_tenant_id) so a same-key issue
+		// on a different Jira site can never match an existing ticket link.
 		ticket, tErr := q.GetExternalTicketByKey(tenantCtx, sqlcdb.GetExternalTicketByKeyParams{
-			OrgID:       tc.OrgID,
-			Provider:    IntegrationProviderJira,
-			ExternalKey: issueKey,
+			OrgID:            tc.OrgID,
+			Provider:         IntegrationProviderJira,
+			ExternalTenantID: cfgRow.ExternalTenantID,
+			ExternalKey:      issueKey,
 		})
 		if tErr != nil {
 			if errors.Is(tErr, pgx.ErrNoRows) {
@@ -567,7 +684,7 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 			return mErr
 		}
 
-		// Canonical lock order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
+		// Canonical lock order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE -> external_tickets FOR UPDATE.
 		spec, err := q.GetTestSpecByIDForUpdate(tenantCtx, sqlcdb.GetTestSpecByIDForUpdateParams{
 			OrgID: tc.OrgID,
 			ID:    meta.TestSpecID,
@@ -582,6 +699,18 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 		if err != nil {
 			return err
 		}
+		lockedTicket, err := q.GetExternalTicketByRecordForUpdate(tenantCtx, sqlcdb.GetExternalTicketByRecordForUpdateParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: rec.ID,
+			Provider:           IntegrationProviderJira,
+		})
+		if err != nil {
+			return err
+		}
+		if lockedTicket.ExternalTenantID != cfgRow.ExternalTenantID || lockedTicket.ExternalKey != issueKey {
+			result = JiraWebhookResult{Action: "ignored", Reason: "ticket_not_linked"}
+			return nil
+		}
 
 		recID := rec.ID
 		recState := State(rec.Status)
@@ -592,6 +721,50 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 				QuarantineRecordID: &recID,
 			}
 			return nil
+		}
+
+		// Reject out-of-order delayed Done deliveries with a timestamp older than or equal to
+		// an already-accepted Done event for this ticket.
+		if payload.Timestamp > 0 && lockedTicket.LastDoneEventTs > 0 && payload.Timestamp <= lockedTicket.LastDoneEventTs {
+			result = JiraWebhookResult{
+				Action:             "ignored",
+				Reason:             "superseded_done_event",
+				QuarantineRecordID: &recID,
+			}
+			return nil
+		}
+
+		// Transactional event deduplication beyond active Burn-In: if this exact signed Done
+		// event was already processed, reject redelivery even if Burn-In later failed and
+		// returned the record to QUARANTINED. If the tx rolls back, the event remains retryable.
+		inserted, err := q.InsertProcessedWebhookEvent(tenantCtx, sqlcdb.InsertProcessedWebhookEventParams{
+			OrgID:              tc.OrgID,
+			Provider:           IntegrationProviderJira,
+			ExternalTenantID:   cfgRow.ExternalTenantID,
+			DedupeKey:          dedupeKey,
+			QuarantineRecordID: &recID,
+		})
+		if err != nil {
+			return err
+		}
+		if inserted == 0 {
+			result = JiraWebhookResult{
+				Action:             "ignored",
+				Reason:             "duplicate_done_event",
+				QuarantineRecordID: &recID,
+			}
+			return nil
+		}
+
+		if payload.Timestamp > 0 {
+			if err := q.UpdateExternalTicketLastDoneTS(tenantCtx, sqlcdb.UpdateExternalTicketLastDoneTSParams{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: rec.ID,
+				Provider:           IntegrationProviderJira,
+				LastDoneEventTs:    payload.Timestamp,
+			}); err != nil {
+				return err
+			}
 		}
 
 		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(tenantCtx, q, tc.OrgID, spec.RepoID)
@@ -706,10 +879,22 @@ func (s *Service) HandleJiraDoneWebhook(ctx context.Context, externalTenantID st
 	return result, nil
 }
 
+func buildJiraDoneDedupeKey(issueKey, changelogID string, ts int64, rawBody []byte) string {
+	if cl := strings.TrimSpace(changelogID); cl != "" {
+		return fmt.Sprintf("jira:done:%s:changelog:%s", issueKey, cl)
+	}
+	if ts > 0 {
+		return fmt.Sprintf("jira:done:%s:ts:%d", issueKey, ts)
+	}
+	sum := sha256.Sum256(rawBody)
+	return fmt.Sprintf("jira:done:%s:sha256:%s", issueKey, hex.EncodeToString(sum[:]))
+}
+
 // HandleSlackInteractionWebhook verifies Slack's v0 HMAC-SHA256 signature and ±5m timestamp
 // replay window against exact raw request bytes BEFORE parsing form/JSON (Invariant #19),
-// enforces human-only approval authority (Invariant #15), and routes interactive button clicks
-// strictly through the centralized Go domain service & state machine (Invariant #8).
+// enforces fail-closed human approval authority (Invariant #15: Slack users only hold
+// quarantine:approve when explicitly listed in settings.allowed_approver_user_ids), and
+// routes interactive button clicks strictly through the centralized state machine (Invariant #8).
 func (s *Service) HandleSlackInteractionWebhook(
 	ctx context.Context,
 	routeTeamID string,
@@ -841,7 +1026,7 @@ func (s *Service) HandleSlackInteractionWebhook(
 		cfgRow = row
 	}
 
-	// Step 3: Enforce human-only approval authority (Invariant #15).
+	// Step 3: Enforce human-only, fail-closed approval authority (Invariant #15).
 	slackUserID := strings.TrimSpace(payload.User.ID)
 	if payload.User.IsBot || slackUserID == "" {
 		return SlackInteractionResult{}, fmt.Errorf("%w: slack bot users cannot execute approval actions", ErrAgentApprovalForbidden)
@@ -849,8 +1034,16 @@ func (s *Service) HandleSlackInteractionWebhook(
 
 	var sSettings SlackSettings
 	_ = json.Unmarshal(cfgRow.Settings, &sSettings)
-	if len(sSettings.AllowedApproverUserIDs) > 0 && !containsExactString(sSettings.AllowedApproverUserIDs, slackUserID) {
-		return SlackInteractionResult{}, fmt.Errorf("%w: slack user %s is not in allowed_approver_user_ids", ErrMissingApprovalScope, slackUserID)
+
+	// Fail-closed: grant quarantine:approve ONLY when the org explicitly authorizes this
+	// Slack user ID in settings.allowed_approver_user_ids. Omitting or clearing the list
+	// closes approval actions instead of granting org-wide approval to all workspace members.
+	scopes := []string{
+		ScopeQuarantineRead,
+		ScopeQuarantinePropose,
+	}
+	if len(sSettings.AllowedApproverUserIDs) > 0 && containsExactString(sSettings.AllowedApproverUserIDs, slackUserID) {
+		scopes = append(scopes, ScopeQuarantineApprove)
 	}
 
 	// Step 4: Construct human tenant.Context pinned strictly to DB-resolved cfgRow.OrgID.
@@ -859,11 +1052,7 @@ func (s *Service) HandleSlackInteractionWebhook(
 		ActorID:   "slack:" + slackUserID,
 		ActorType: tenant.ActorTypeUser,
 		Role:      "member",
-		Scopes: []string{
-			ScopeQuarantineRead,
-			ScopeQuarantinePropose,
-			ScopeQuarantineApprove,
-		},
+		Scopes:    scopes,
 	}
 	tenantCtx := tenant.WithContext(ctx, tc)
 
@@ -1036,6 +1225,7 @@ func toExternalTicketDTO(r sqlcdb.ExternalTicket) ExternalTicketDTO {
 		OrgID:              r.OrgID,
 		QuarantineRecordID: r.QuarantineRecordID,
 		Provider:           r.Provider,
+		ExternalTenantID:   r.ExternalTenantID,
 		ExternalKey:        r.ExternalKey,
 		ExternalID:         r.ExternalID,
 		ExternalURL:        r.ExternalUrl,

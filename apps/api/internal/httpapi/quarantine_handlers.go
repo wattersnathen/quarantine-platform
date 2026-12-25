@@ -471,6 +471,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "missing_approval_scope", err.Error())
 	case errors.Is(err, quarantine.ErrRepoScopeMismatch):
 		writeError(w, http.StatusForbidden, "repo_scope_mismatch", err.Error())
+	case errors.Is(err, quarantine.ErrExternalTenantVerificationFailed):
+		writeError(w, http.StatusForbidden, "external_tenant_verification_failed", err.Error())
 	case errors.Is(err, quarantine.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, quarantine.ErrInvalidTransition):

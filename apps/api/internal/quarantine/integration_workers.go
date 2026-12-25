@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,10 @@ const (
 
 	JiraActionCreateTicket = "create_ticket"
 	JiraActionAddComment   = "add_comment"
+
+	defaultJiraCreateLease       = 30 * time.Second
+	defaultJiraCommentWaitMax    = 10 * time.Minute
+	defaultJiraCommentSnoozeStep = 2 * time.Second
 )
 
 // SlackNotifyArgs carries tenant-scoped identity for asynchronous Slack Block Kit delivery.
@@ -155,34 +160,37 @@ func enqueueIntegrationNotificationsTx(
 	}
 
 	if jiraAction != "" {
-		enabled, err := q.HasEnabledIntegrationConfig(ctx, sqlcdb.HasEnabledIntegrationConfigParams{
+		siteRow, err := q.GetEnabledIntegrationSite(ctx, sqlcdb.GetEnabledIntegrationSiteParams{
 			OrgID:    orgID,
 			Provider: IntegrationProviderJira,
 		})
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
 			return err
 		}
-		if enabled {
-			// Reserve PENDING external_tickets row atomically with create_ticket enqueue so
-			// concurrent add_comment jobs always observe PENDING and wait instead of dropping comments.
-			if jiraAction == JiraActionCreateTicket {
-				if _, err := q.UpsertPendingExternalTicket(ctx, sqlcdb.UpsertPendingExternalTicketParams{
-					OrgID:              orgID,
-					QuarantineRecordID: in.RecordID,
-					Provider:           IntegrationProviderJira,
-				}); err != nil {
-					return fmt.Errorf("reserve pending external_ticket: %w", err)
-				}
-			}
-			if _, err := jobs.InsertTx(ctx, tx, JiraSyncArgs{
+		// Reserve PENDING external_tickets row bound to the active Jira site atomically with
+		// create_ticket enqueue so concurrent add_comment jobs observe PENDING and snooze cleanly.
+		if jiraAction == JiraActionCreateTicket {
+			if _, err := q.UpsertPendingExternalTicket(ctx, sqlcdb.UpsertPendingExternalTicketParams{
 				OrgID:              orgID,
 				QuarantineRecordID: in.RecordID,
-				Action:             jiraAction,
-				Comment:            jiraComment,
-				IdempotencyKey:     jiraIdem,
-			}, nil); err != nil {
-				return fmt.Errorf("enqueue jira.sync job: %w", err)
+				Provider:           IntegrationProviderJira,
+				ExternalTenantID:   siteRow.ExternalTenantID,
+				SiteBaseUrl:        siteRow.BaseUrl,
+			}); err != nil {
+				return fmt.Errorf("reserve pending external_ticket: %w", err)
 			}
+		}
+		if _, err := jobs.InsertTx(ctx, tx, JiraSyncArgs{
+			OrgID:              orgID,
+			QuarantineRecordID: in.RecordID,
+			Action:             jiraAction,
+			Comment:            jiraComment,
+			IdempotencyKey:     jiraIdem,
+		}, nil); err != nil {
+			return fmt.Errorf("enqueue jira.sync job: %w", err)
 		}
 	}
 
@@ -302,19 +310,20 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 		return river.JobCancel(err)
 	}
 
+	// Redact ALL outward test-derived metadata before sending to Slack (CWE-201).
 	recCycle := cardCtx.RecoveryCycle
 	c := slack.CardContext{
 		QuarantineRecordID: cardCtx.QuarantineRecordID,
 		DriftIncidentID:    job.Args.DriftIncidentID,
 		RecoveryCycle:      &recCycle,
-		RepoFullName:       cardCtx.GithubFullName,
-		Suite:              cardCtx.Suite,
-		CanonicalName:      cardCtx.CanonicalName,
-		FilePath:           cardCtx.FilePath,
-		VariantKey:         cardCtx.VariantKey,
+		RepoFullName:       redactSensitiveText(cardCtx.GithubFullName),
+		Suite:              redactSensitiveText(cardCtx.Suite),
+		CanonicalName:      redactSensitiveText(cardCtx.CanonicalName),
+		FilePath:           redactSensitiveText(cardCtx.FilePath),
+		VariantKey:         redactSensitiveText(cardCtx.VariantKey),
 		EnforcementMode:    cardCtx.EnforcementMode,
 		ReasonSummary:      redactSensitiveText(cardCtx.ReasonSummary),
-		OwnerHandle:        cardCtx.OwnerHandle,
+		OwnerHandle:        redactSensitiveText(cardCtx.OwnerHandle),
 		DriftVerdict:       job.Args.DriftVerdict,
 		DriftSummary:       redactSensitiveText(job.Args.DriftSummary),
 		AppBaseURL:         settings.AppBaseURL,
@@ -401,15 +410,32 @@ func (w *SlackNotifyWorker) recordNotificationFailure(
 	})
 }
 
-// JiraSyncWorker asynchronously creates/comments Jira issues with idempotent max-1-ticket
-// deduplication, automatic minimal-field 400 fallback, and River retries on 5xx/429 outages
-// (Invariants #12, #13, #23, #24).
+// JiraSyncWorker asynchronously creates/comments Jira issues with durable per-record lease +
+// remote JQL reconciliation (preventing duplicate remote issues on ambiguous retries),
+// originating site binding, automatic minimal-field 400 fallback, and River retries on 5xx/429
+// outages (Invariants #12, #13, #23, #24).
 type JiraSyncWorker struct {
 	river.WorkerDefaults[JiraSyncArgs]
-	pool          *pgxpool.Pool
-	cipher        secrets.Cipher
-	allowLoopback bool
-	logger        *slog.Logger
+	pool           *pgxpool.Pool
+	cipher         secrets.Cipher
+	allowLoopback  bool
+	commentWaitMax time.Duration
+	commentSnooze  time.Duration
+	logger         *slog.Logger
+}
+
+func (w *JiraSyncWorker) commentWaitLimit() time.Duration {
+	if w.commentWaitMax > 0 {
+		return w.commentWaitMax
+	}
+	return defaultJiraCommentWaitMax
+}
+
+func (w *JiraSyncWorker) commentSnoozeDuration() time.Duration {
+	if w.commentSnooze > 0 {
+		return w.commentSnooze
+	}
+	return defaultJiraCommentSnoozeStep
 }
 
 func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs]) error {
@@ -426,28 +452,40 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 		ActorType: "system",
 	}
 	tenantCtx := tenant.WithContext(ctx, tc)
+	now := time.Now().UTC()
 
-	// Step 1: Short WithTenantTx read & idempotency slot reservation (FORCE ROW LEVEL SECURITY).
+	// Step 1: Short WithTenantTx read, site check & lease/idempotency reservation (FORCE RLS).
 	var (
-		cfgRow         sqlcdb.IntegrationConfig
-		recCtx         sqlcdb.GetQuarantineNotificationContextRow
-		existingTicket *sqlcdb.ExternalTicket
-		skip           bool
-		waitForTicket  bool
+		cfgRow              sqlcdb.IntegrationConfig
+		recCtx              sqlcdb.GetQuarantineNotificationContextRow
+		existingTicket      *sqlcdb.ExternalTicket
+		previouslyAttempted bool
+		skip                bool
+		snoozeFor           time.Duration
+		commentWaitTimedOut bool
 	)
 	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		cRow, cErr := q.GetIntegrationConfig(tenantCtx, sqlcdb.GetIntegrationConfigParams{
 			OrgID:    job.Args.OrgID,
 			Provider: IntegrationProviderJira,
 		})
-		if cErr != nil {
-			if errors.Is(cErr, pgx.ErrNoRows) {
-				skip = true
-				return nil
+		if cErr != nil || !cRow.Enabled {
+			if cErr != nil && !errors.Is(cErr, pgx.ErrNoRows) {
+				return cErr
 			}
-			return cErr
-		}
-		if !cRow.Enabled {
+			// Resolve any durable PENDING reservation when Jira was disabled or removed before
+			// ticket creation so dependent comments never wait indefinitely.
+			if job.Args.Action == JiraActionCreateTicket {
+				if _, err := q.MarkExternalTicketSyncError(tenantCtx, sqlcdb.MarkExternalTicketSyncErrorParams{
+					OrgID:              job.Args.OrgID,
+					QuarantineRecordID: job.Args.QuarantineRecordID,
+					Provider:           IntegrationProviderJira,
+					SyncError:          "jira integration disabled or removed before ticket creation",
+					Column5:            true,
+				}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+			}
 			skip = true
 			return nil
 		}
@@ -468,7 +506,17 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 
 		switch job.Args.Action {
 		case JiraActionCreateTicket:
-			tRow, tErr := q.UpsertPendingExternalTicket(tenantCtx, sqlcdb.UpsertPendingExternalTicketParams{
+			// Ensure reservation exists, then lock FOR UPDATE to serialize concurrent creates.
+			if _, err := q.UpsertPendingExternalTicket(tenantCtx, sqlcdb.UpsertPendingExternalTicketParams{
+				OrgID:              job.Args.OrgID,
+				QuarantineRecordID: job.Args.QuarantineRecordID,
+				Provider:           IntegrationProviderJira,
+				ExternalTenantID:   cfgRow.ExternalTenantID,
+				SiteBaseUrl:        cfgRow.BaseUrl,
+			}); err != nil {
+				return err
+			}
+			tRow, tErr := q.GetExternalTicketByRecordForUpdate(tenantCtx, sqlcdb.GetExternalTicketByRecordForUpdateParams{
 				OrgID:              job.Args.OrgID,
 				QuarantineRecordID: job.Args.QuarantineRecordID,
 				Provider:           IntegrationProviderJira,
@@ -480,7 +528,46 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 			// Invariant #13 idempotency: if a Jira key is already bound, NEVER create a duplicate ticket.
 			if strings.TrimSpace(tRow.ExternalKey) != "" {
 				skip = true
+				return nil
 			}
+			// Guard against Jira site replacement while create was pending.
+			if tRow.ExternalTenantID != "" && tRow.ExternalTenantID != cfgRow.ExternalTenantID {
+				if _, err := q.MarkExternalTicketSyncError(tenantCtx, sqlcdb.MarkExternalTicketSyncErrorParams{
+					OrgID:              job.Args.OrgID,
+					QuarantineRecordID: job.Args.QuarantineRecordID,
+					Provider:           IntegrationProviderJira,
+					SyncError:          "jira site changed before ticket creation completed",
+					Column5:            true,
+				}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
+				skip = true
+				return nil
+			}
+			// If another worker currently holds an active create lease, snooze without burning retries.
+			if tRow.CreateLeaseUntil != nil && tRow.CreateLeaseUntil.After(now) {
+				snoozeFor = 300 * time.Millisecond
+				return nil
+			}
+			previouslyAttempted = tRow.CreateAttemptedAt != nil
+			leaseUntil := now.Add(defaultJiraCreateLease)
+			claimed, claimErr := q.ClaimExternalTicketCreateLease(tenantCtx, sqlcdb.ClaimExternalTicketCreateLeaseParams{
+				OrgID:              job.Args.OrgID,
+				QuarantineRecordID: job.Args.QuarantineRecordID,
+				Provider:           IntegrationProviderJira,
+				CreateLeaseUntil:   &leaseUntil,
+				ExternalTenantID:   cfgRow.ExternalTenantID,
+				SiteBaseUrl:        cfgRow.BaseUrl,
+			})
+			if claimErr != nil {
+				if errors.Is(claimErr, pgx.ErrNoRows) {
+					skip = true
+					return nil
+				}
+				return claimErr
+			}
+			existingTicket = &claimed
+
 		case JiraActionAddComment:
 			tRow, tErr := q.GetExternalTicketByRecord(tenantCtx, sqlcdb.GetExternalTicketByRecordParams{
 				OrgID:              job.Args.OrgID,
@@ -496,11 +583,41 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 			}
 			existingTicket = &tRow
 			if strings.TrimSpace(tRow.ExternalKey) == "" {
-				if tRow.SyncStatus == "PENDING" && job.Attempt < job.MaxAttempts {
-					waitForTicket = true
+				if tRow.SyncStatus == "PENDING" {
+					// Defer dependency wait via River JobSnooze (does NOT burn retry budget).
+					if time.Since(job.CreatedAt) < w.commentWaitLimit() {
+						snoozeFor = w.commentSnoozeDuration()
+						return nil
+					}
+					commentWaitTimedOut = true
 					return nil
 				}
+				// Ticket creation permanently FAILED; no remote ticket exists to comment on.
 				skip = true
+				return nil
+			}
+			// Preserve originating Jira site identity: never comment on an issue key against a
+			// different Jira site after site replacement!
+			if tRow.ExternalTenantID != "" && tRow.ExternalTenantID != cfgRow.ExternalTenantID {
+				payload, _ := json.Marshal(map[string]any{
+					"quarantine_record_id":    job.Args.QuarantineRecordID,
+					"external_key":            tRow.ExternalKey,
+					"ticket_external_tenant":  tRow.ExternalTenantID,
+					"current_external_tenant": cfgRow.ExternalTenantID,
+					"reason":                  "jira_site_changed_since_ticket_creation",
+				})
+				if _, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+					OrgID:       job.Args.OrgID,
+					EventType:   "jira.ticket.site_mismatch",
+					AggregateID: job.Args.QuarantineRecordID,
+					ActorID:     tc.ActorID,
+					ActorType:   tc.ActorType,
+					Payload:     payload,
+				}); err != nil {
+					return err
+				}
+				skip = true
+				return nil
 			}
 		default:
 			skip = true
@@ -510,8 +627,15 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 	if err != nil {
 		return err
 	}
-	if waitForTicket {
-		return errors.New("waiting for initial Jira ticket creation to finish before adding comment")
+	if snoozeFor > 0 {
+		return river.JobSnooze(snoozeFor)
+	}
+	if commentWaitTimedOut {
+		timeoutErr := errors.New("timed out waiting for pending Jira ticket creation before posting comment")
+		if dbErr := w.recordCommentError(tenantCtx, tc, job.Args.QuarantineRecordID, "", timeoutErr); dbErr != nil {
+			return dbErr
+		}
+		return river.JobCancel(timeoutErr)
 	}
 	if skip {
 		return nil
@@ -558,38 +682,76 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 
 	switch job.Args.Action {
 	case JiraActionCreateTicket:
-		redactedReason := redactSensitiveText(recCtx.ReasonSummary)
-		summary := fmt.Sprintf("[Quarantined] %s (%s)", recCtx.CanonicalName, recCtx.GithubFullName)
-		desc := fmt.Sprintf(
-			"Quarantine Record: %s\nRepository: %s\nSuite: %s\nSpec File: %s\nVariant: %s\nEnforcement Mode: %s\nOwner: %s\nReason: %s",
-			recCtx.QuarantineRecordID,
-			recCtx.GithubFullName,
-			recCtx.Suite,
-			recCtx.FilePath,
-			recCtx.VariantKey,
-			recCtx.EnforcementMode,
-			recCtx.OwnerHandle,
-			redactedReason,
-		)
+		correlationTag := "qp-record-" + recCtx.QuarantineRecordID.String()
 
-		created, createErr := client.CreateIssue(ctx, jira.CreateIssueRequest{
-			ProjectKey:    settings.ProjectKey,
-			IssueType:     settings.IssueType,
-			Summary:       summary,
-			Description:   desc,
-			FieldMappings: fieldMappings,
-			TemplateVars: map[string]string{
-				"quarantine_record_id": recCtx.QuarantineRecordID.String(),
-				"repo_name":            recCtx.GithubFullName,
-				"suite":                recCtx.Suite,
-				"spec_name":            recCtx.CanonicalName,
-				"file_path":            recCtx.FilePath,
-				"variant":              recCtx.VariantKey,
-				"enforcement_mode":     recCtx.EnforcementMode,
-				"owner_handle":         recCtx.OwnerHandle,
-				"reason_summary":       redactedReason,
-			},
-		})
+		// Remote reconciliation before retrying an ambiguous create: if a prior attempt already
+		// contacted Jira and crashed or lost the response, search by deterministic correlation tag
+		// first so retries NEVER create a duplicate remote Jira issue.
+		var (
+			created   jira.CreateIssueResult
+			createErr error
+		)
+		if previouslyAttempted {
+			existingRemote, findErr := client.FindIssueByCorrelationTag(ctx, settings.ProjectKey, correlationTag)
+			if findErr != nil {
+				retryable := jira.IsRetryable(findErr)
+				isFinal := !retryable || job.Attempt >= job.MaxAttempts
+				if dbErr := w.recordSyncError(tenantCtx, tc, job.Args.QuarantineRecordID, findErr, isFinal); dbErr != nil {
+					return dbErr
+				}
+				if !retryable {
+					return river.JobCancel(findErr)
+				}
+				return findErr
+			}
+			if existingRemote != nil {
+				created = *existingRemote
+			}
+		}
+
+		if created.Key == "" {
+			// Redact ALL outward test-derived metadata before sending to Jira (CWE-201).
+			redactedRepo := redactSensitiveText(recCtx.GithubFullName)
+			redactedSuite := redactSensitiveText(recCtx.Suite)
+			redactedSpec := redactSensitiveText(recCtx.CanonicalName)
+			redactedFile := redactSensitiveText(recCtx.FilePath)
+			redactedVariant := redactSensitiveText(recCtx.VariantKey)
+			redactedOwner := redactSensitiveText(recCtx.OwnerHandle)
+			redactedReason := redactSensitiveText(recCtx.ReasonSummary)
+
+			summary := fmt.Sprintf("[Quarantined] %s (%s)", redactedSpec, redactedRepo)
+			desc := fmt.Sprintf(
+				"Quarantine Record: %s\nCorrelation: %s\nRepository: %s\nSuite: %s\nSpec File: %s\nVariant: %s\nEnforcement Mode: %s\nOwner: %s\nReason: %s",
+				recCtx.QuarantineRecordID,
+				correlationTag,
+				redactedRepo,
+				redactedSuite,
+				redactedFile,
+				redactedVariant,
+				recCtx.EnforcementMode,
+				redactedOwner,
+				redactedReason,
+			)
+
+			created, createErr = client.CreateIssue(ctx, jira.CreateIssueRequest{
+				ProjectKey:    settings.ProjectKey,
+				IssueType:     settings.IssueType,
+				Summary:       summary,
+				Description:   desc,
+				FieldMappings: fieldMappings,
+				TemplateVars: map[string]string{
+					"quarantine_record_id": recCtx.QuarantineRecordID.String(),
+					"repo_name":            redactedRepo,
+					"suite":                redactedSuite,
+					"spec_name":            redactedSpec,
+					"file_path":            redactedFile,
+					"variant":              redactedVariant,
+					"enforcement_mode":     recCtx.EnforcementMode,
+					"owner_handle":         redactedOwner,
+					"reason_summary":       redactedReason,
+				},
+			})
+		}
 
 		// Step 3: Short WithTenantTx persistence (propagate DB errors BEFORE JobCancel — Invariant #24).
 		if createErr != nil {
@@ -609,6 +771,14 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 			syncStatus = "SYNCED_FALLBACK"
 		}
 		return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+			// Verify the organization's active Jira site did not change while create was in flight.
+			liveCfg, cfgErr := q.GetIntegrationConfig(tenantCtx, sqlcdb.GetIntegrationConfigParams{
+				OrgID:    job.Args.OrgID,
+				Provider: IntegrationProviderJira,
+			})
+			if cfgErr != nil || !liveCfg.Enabled || liveCfg.ExternalTenantID != cfgRow.ExternalTenantID {
+				return nil
+			}
 			if _, err := q.MarkExternalTicketSynced(tenantCtx, sqlcdb.MarkExternalTicketSyncedParams{
 				OrgID:              job.Args.OrgID,
 				QuarantineRecordID: job.Args.QuarantineRecordID,
@@ -619,6 +789,7 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 				SyncStatus:         syncStatus,
 				SyncError:          created.FallbackWarning,
 				UsedFallback:       created.UsedFallback,
+				ExternalTenantID:   cfgRow.ExternalTenantID,
 			}); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return nil
@@ -627,6 +798,7 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 			}
 			payload, _ := json.Marshal(map[string]any{
 				"quarantine_record_id": job.Args.QuarantineRecordID,
+				"external_tenant_id":   cfgRow.ExternalTenantID,
 				"external_key":         created.Key,
 				"external_url":         created.BrowseURL,
 				"sync_status":          syncStatus,
@@ -668,6 +840,7 @@ func (w *JiraSyncWorker) Work(ctx context.Context, job *river.Job[JiraSyncArgs])
 				OrgID:              job.Args.OrgID,
 				QuarantineRecordID: job.Args.QuarantineRecordID,
 				Provider:           IntegrationProviderJira,
+				ExternalTenantID:   cfgRow.ExternalTenantID,
 			}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
@@ -774,11 +947,14 @@ var (
 	reAuthSchemeToken = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	reJWTToken        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 	rePrefixedSecret  = regexp.MustCompile(`\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|qtk_live_[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b`)
-	reKVSecret        = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|set-cookie)\s*[:=]\s*[^\s,;]+`)
+	// Matches both unquoted (password=secret, cookie: abc) and quoted JSON/YAML keys and values
+	// ({"password":"secret"}, {'api_key': 'xyz'}).
+	reQuotedKVSecret = regexp.MustCompile(`(?i)(["'])(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|set-cookie)(["'])\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)
+	reKVSecret       = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|set-cookie)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)
 )
 
-// redactSensitiveText strips common credentials/tokens before sending tenant text to
-// third-party Slack/Jira APIs or storing error summaries (CWE-201).
+// redactSensitiveText strips common credentials/tokens (including quoted JSON key-value pairs)
+// before sending tenant text to third-party Slack/Jira APIs or storing error summaries (CWE-201).
 func redactSensitiveText(input string) string {
 	if strings.TrimSpace(input) == "" {
 		return ""
@@ -786,6 +962,7 @@ func redactSensitiveText(input string) string {
 	out := reAuthSchemeToken.ReplaceAllString(input, "$1 [REDACTED]")
 	out = reJWTToken.ReplaceAllString(out, "[REDACTED_JWT]")
 	out = rePrefixedSecret.ReplaceAllString(out, "[REDACTED_TOKEN]")
+	out = reQuotedKVSecret.ReplaceAllString(out, `$1$2$3:"[REDACTED]"`)
 	out = reKVSecret.ReplaceAllString(out, "$1=[REDACTED]")
 	return out
 }
