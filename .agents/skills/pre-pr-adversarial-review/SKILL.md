@@ -29,12 +29,15 @@ Audit every changed/added file against all 8 domains. Record PASS, N/A, or a con
   - Verify target resource ownership is bound to a tenant-owned installation/credential at **both** registration AND dispatch time.
   - Verify no fallback to an unscoped shared env token (e.g., `GITHUB_TOKEN`) exists; static tokens MUST be pinned to a single org UUID.
   - Verify any new authorization/binding table (e.g., `org_github_installations`) has a real production API/CLI provisioning path AND does not break other documented auth modes (e.g., single-org pinned token).
+- **Org-Wide Mutation Scope Check (`tc.RepoID != nil`)**: Every org-wide write endpoint (org policy, integrations, org-level settings) MUST explicitly reject repo-scoped credentials (`if tc.RepoID != nil { return ErrRepoScopeMismatch }`) in addition to RBAC/approval checks so a single-repo key cannot alter org-wide settings or ceilings.
 
 ### 2. Transport Security, Data Redaction, UTF-8 Encoding & Injection Hardening (CWE-201 / CWE-319 / SQLSTATE 22021)
 - External base URLs (`*_API_URL`, webhooks, Jira/Slack/LLM URLs) reject non-`https://` at startup/construction; loopback `http://` is permitted ONLY behind an explicit test flag (`AllowInsecureLoopback`).
+- Base URL validation rejects embedded `userinfo` (`parsed.User != nil`), queries, and fragments; SSRF public-IP dial guards (`tr.Proxy = nil` + `DialContext`) MUST clone/wrap any caller-supplied `*http.Transport` rather than skipping when `client.Transport != nil`.
 - HTTP clients block `https://` → `http://` and cross-host redirects AND **chain the redirect guard ahead of any caller-supplied `HTTPClient.CheckRedirect`** (never skipping the guard when a caller sets `CheckRedirect`); mark blocked redirects non-retryable.
 - **Pre-egress redaction & error-log hygiene**: Before sending tenant failure evidence (logs, errors, stack frames) to external LLM/third-party providers, transmit normalized/redacted text (stripping `Bearer`/`Basic`, JWTs, API keys, passwords, cookies) rather than raw error text. Never persist raw upstream HTTP error bodies into tenant-visible fields OR log raw upstream error text that could echo tenant payloads into operational logs (log structured status code / attempt / retryability metadata only).
-- Any string truncated before writing to PostgreSQL `TEXT` columns cuts at a UTF-8 rune boundary (`utf8.RuneStart`), never mid-rune by raw byte slice.
+- Untrusted YAML/JSON config endpoints inspect YAML via `yaml.Node` AST first to reject `null`/`~` wipeouts, anchors/aliases (CWE-776), duplicate keys, unknown/state-override keys, spoofed provenance prefixes (e.g., `quarantine.yaml@`), and unbounded glob lengths (CWE-400/CWE-1333); match `**` globs with iterative DP (never exponential recursive backtracking).
+- Any string truncated before writing to PostgreSQL `TEXT` columns cuts at a UTF-8 rune boundary (`utf8.RuneStart`), never mid-rune by raw byte slice; when truncating line-oriented inputs (e.g., `CODEOWNERS`), also drop any partial trailing line so half-sliced handles are never persisted.
 - SQL `LIKE`/`ILIKE` filters escape `\`, `%`, `_` with `ESCAPE '\'`.
 - Shell/workflow scripts use `--` option terminators before untrusted inputs (e.g., `node -e '...' -- "$INPUT"`), bind GitHub `${{ inputs.* }}` via `env:`, and never leave `${EXIT:-1}` able to exit `0` when `EXIT=0` on a failure branch.
 
@@ -51,10 +54,12 @@ Audit every changed/added file against all 8 domains. Record PASS, N/A, or a con
 - Verification evidence (e.g., Burn-In, Heartbeat) is scoped to the current lifecycle cycle (`recovery_cycle`), and abandoning or restarting a cycle transactionally cancels stale active jobs (and closes stranded child incidents when leaving diagnosis) so partial unique indexes or open child rows never wedge future cycles.
 - Recovery verification (`BURN_IN`, `HEARTBEAT`) pins to `default_branch` (arbitrary `ref` overrides permitted only for `DIAGNOSE`). External remediation links (e.g., `fix_pr_url`) MUST bind to the exact repository (`https://github.com/<repo>/pull/<n>`), and workflows MUST NOT auto-trigger Burn-In against unmerged `default_branch` unless explicitly confirmed.
 - Mid-flight policy changes (e.g., raising `burn_in_runs` while a job is in flight) release the job slot cleanly instead of wedging `RUNNING` forever.
+- **Layered Policy (`spec_overrides`) Runtime Parity**: Every policy field permitted in `spec_overrides` MUST be resolved via the spec-scoped resolver across *all* runtime consumers (ingestion, reruns, periodic sweeps, drift workers) — never silently falling back to repo-only resolution.
 - Every new HTTP status/error code (e.g., `409`, `503`) and endpoint added in handlers is documented in `pkg/api/openapi.yaml`.
 
 ### 5. Fail-Closed Defaults & Graceful Degradation Boundaries
 - Unconfigured outbound adapters (`Unconfigured*`) and absent queues on required async enqueue paths or explicit opt-ins (`CreateRerun`, Stage 2 drift classification enqueue, explicit `trigger_burn_in=true`) MUST fail closed with explicit errors (`ErrJobQueueUnavailable` / `503`) — never silently skip with `if s.hasJobInserter()` and commit partial state.
+- **Unconfigured Sentinel vs. Background Enqueue Spam**: When wiring non-nil `Unconfigured*` fallback adapters into `Service`, guard optional background job enqueues with an explicit `*Configured(c)` helper (never `c != nil`) so unconfigured deployments do not spam cancelled River jobs, while explicit user-triggered endpoints still fail closed with `503`.
 - Distinguish genuinely optional background hooks from required workflow steps, and keep CI runner clients (`qctl`) failing open on `5xx` per Invariant #11.
 - When truncating/capping evidence sent to an LLM judge (e.g., max 5 baseline signatures), rank by relevance/similarity first so the closest match is never dropped while its similarity score is still reported.
 - CI workflows fail loudly on missing binaries, checksum mismatch, or unconfirmed API uploads (never mask failures with `|| true`).
@@ -63,6 +68,7 @@ Audit every changed/added file against all 8 domains. Record PASS, N/A, or a con
 - Distinguish clean `passed` from `flaky` (retried) outcomes — flaky executions MUST fail Burn-In and reset passive recovery counters.
 - Propagate `run_errors` into bound rerun/job failure outcomes even when observation counts are zero or passing.
 - Verify wildcard (`variant = "*"`) multi-project aggregation cannot over-credit multiple browser projects in 1 shard as multiple iterations, and verify async workers validate wildcard spec bindings cleanly (`suite` + `file_path` + `canonical_name`).
+- **Wildcard (`variant = "*"`) Side-Effect Parity**: Any ingestion/lifecycle timestamp or counter updated for `spec.ID` (e.g., `last_seen_on_default_branch_at`) MUST also propagate to the matched wildcard quarantine's `activeRec.TestSpecID` when concrete browser variants execute, preventing false auto-retirement or stale heartbeats.
 - Verify mixed runs (pass + failure/drift/flaky in the same run) cannot advance passive recovery counters.
 - When multi-incident records resolve one distinct failure (e.g., `append_signature`), verify aggregate state only transitions out of `DIAGNOSING` when zero active child incidents remain; when exiting diagnosis altogether, resolve all remaining active child incidents.
 
