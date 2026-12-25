@@ -3,9 +3,9 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 2 — In Progress (`2C` Complete; Next: `2D — Slack & Resilient Jira Adapters + Phase 2 Checkpoint`)
-- **Next Recommended Slice**: `2D — Slack & Resilient Jira Adapters + Phase 2 Checkpoint`
-- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`
+- **Active Phase**: Phase 2 — Complete (`2A`–`2D` Done; Next: Phase 3 — `3A — Ownership, Budgets & SLA Sweeps`)
+- **Next Recommended Slice**: `3A — Ownership, Budgets & SLA Sweeps`
+- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`
 
 ---
 
@@ -21,7 +21,7 @@
 - [x] **`2A` — River Queue & Re-Run Orchestrator**: Integrate `River` on existing `pgx/v5` pool, transactional `InsertTx` job dispatch, GitHub `workflow_dispatch` Heartbeat & Burn-In orchestration + `infra/workflows/quarantine-rerun.yml`, bind `CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE` to verified `rerun_jobs` (`passed_iterations >= resolved_policy.burn_in_runs`), integration tests.
 - [x] **`2B` — Stage 2 Drift Detection & Workbench**: Async `DriftClassifyJob` (`pgvector` similarity + structured LLM judge), `drift_incidents` schema + endpoints, Next.js Drift Diagnosis Workbench.
 - [x] **`2C` — Playwright Tier 1 Plugin & Artifacts**: `@quarantine/playwright-reporter` (pure observation, muted `[QUARANTINED]` output formatting to reduce `soft_fail` console noise, and presigned S3/R2 upload for `trace.zip` and failure screenshots) + discovery-time per-project `grepInvert` config helper for `skip` mode (zero native `skipped` report clutter; reports `skipped_by_manifest` with `manifest_version`).
-- [ ] **`2D` — Slack & Resilient Jira Adapters + Phase 2 Checkpoint**: Per-tenant Slack Block Kit approval/drift cards, async Jira River worker with fallback & Jira-Done → Burn-In webhook, Phase 2 checkpoint, and `docs/adr/002-river-transactional-jobs-and-drift-engine.md`.
+- [x] **`2D` — Slack & Resilient Jira Adapters + Phase 2 Checkpoint**: Per-tenant Slack Block Kit approval/drift cards, async Jira River worker with fallback & Jira-Done → Burn-In webhook, Phase 2 checkpoint, and `docs/adr/002-river-transactional-jobs-and-drift-engine.md`.
 
 ### Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics
 - [ ] **`3A` — Ownership, Budgets & SLA Sweeps**: `CODEOWNERS` + `git blame` resolver, layered policy engine (`platform_default` → `org_policy` → `repo_config`/optional `quarantine.yaml` → `spec_override` with hard-limit clamping & provenance audit), River periodic SLA escalation sweeps & stale-spec `RETIRED` transitions.
@@ -37,7 +37,23 @@
 
 ## Last Session Handoff
 - **Date**: 2026-12-24
-- **Completed (`2C`)**:
+- **Completed (`2D` — Phase 2 Checkpoint)**:
+  - Added migration `apps/api/internal/db/migrations/00008_integrations_slack_jira.sql`: created `integration_configs` (`ENABLE + FORCE ROW LEVEL SECURITY`, AES-256-GCM `encrypted_credentials`, globally unique `(provider, external_tenant_id)` blocking cross-tenant workspace/site hijacking), `external_tickets` (`ENABLE + FORCE ROW LEVEL SECURITY`, `UNIQUE (org_id, quarantine_record_id, provider)` enforcing max 1 ticket per active `QuarantineRecord`, composite tenant FK, no `DELETE` privilege for `app_user`), and narrow `SECURITY DEFINER` `webhook_lookup_integration_config(provider, external_tenant_id)`.
+  - Added `sqlc` queries (`apps/api/internal/db/queries/integrations.sql`, including `GetIntegrationConfigForUpdate` and `recovery_cycle` projection), regenerated `apps/api/internal/db/sqlc/`, and updated `pkg/api/openapi.yaml` (`v0.7.0`) with `GET/PUT/DELETE /api/v1/integrations/{provider}`, `GET /api/v1/quarantines/{id}/tickets`, `POST /api/v1/webhooks/slack/interactions[/{team_id}]`, and `POST /api/v1/webhooks/jira[/{external_tenant_id}]`.
+  - Implemented `apps/api/internal/secrets` (`AESGCMCipher` + `UnconfiguredCipher` fail-closed): random 96-bit nonces, AES-256-GCM authenticated encryption, and tenant+provider AAD binding (`<org_id>:<provider>`).
+  - Implemented `apps/api/internal/integrations/slack` (`Client`, `VerifySignature` raw-body `v0` HMAC-SHA256 + ±5m replay window, HTTPS + `slack.com` host validation + public-IP dial guard + non-retryable redirect blocking, Block Kit builders for proposal/drift/burn-in cards with mrkdwn escaping and `recovery_cycle` scoping) and `apps/api/internal/integrations/jira` (`Client`, `VerifyWebhookSignature`, HTTPS + public-IP/SSRF dial guard + non-retryable redirect blocking, single-pass template interpolation protecting core fields, automatic minimal-field fallback on `400` custom-field validation errors, and sanitized deterministic error summaries).
+  - Implemented transactional River integration hooks (`enqueueIntegrationNotificationsTx` inside `CreateOrProposeQuarantine`, `TransitionQuarantine`, and `transitionRecordSystemTx`, atomically pre-reserving `PENDING` `external_tickets` rows on `create_ticket`), `SlackNotifyWorker` (with stale-card skip on delayed retries + pre-egress secret redaction), `JiraSyncWorker` (idempotent max-1-ticket creation, `5xx`/`429` retry, `400` minimal-field fallback, async drift/unquarantine comments, and terminal failure audit events), and inbound webhook handlers (`HandleSlackInteractionWebhook` + `HandleJiraDoneWebhook` converting Jira "Done" strictly into `CANDIDATE_RECOVERY` + transactional `BURN_IN` dispatch — never `HEALTHY`).
+  - Wired `INTEGRATION_ENCRYPTION_KEY`, `INTEGRATION_ENCRYPTION_KEY_VERSION`, and `SLACK_SIGNING_SECRET` into `apps/api/cmd/server/main.go`.
+  - Added comprehensive unit tests (`internal/secrets`, `internal/integrations/slack`, `internal/integrations/jira`) and `testcontainers-go` + `httptest.NewServer` + stub Slack/Jira/GitHub integration tests (`apps/api/test/integration/slack_jira_integrations_test.go`), including the Phase 2 Jira-500-outage retry ritual; addressed every confirmed finding from the fresh read-only `Adversarial PR Auditor` subagent review (H1–H5, M1–M7, L1) and verified `go test -race -count=1 ./...`, `gofmt`, and `go vet` 100% green.
+  - Completed Phase 2 Checkpoint: authored `docs/adr/002-river-transactional-jobs-and-drift-engine.md` and updated `docs/invariants.md` (#23 & #24).
+- **Gotchas / Edge Cases Discovered**:
+  - **Global `SLACK_SIGNING_SECRET` vs. per-tenant `signing_secret`**: If a shared app signing secret is enabled on `/api/v1/webhooks/slack/interactions`, the handler MUST still decrypt the resolved org's `integration_configs` and verify via `subtle.ConstantTimeCompare` that the org's configured `signing_secret` matches the global secret so private-app tenants can never be bypassed.
+  - **`settings.app_base_url` vs. `slack.ValidateAPIBaseURL`**: Tightening `slack.ValidateAPIBaseURL` to `slack.com` / `*.slack.com` (for SSRF defense on outbound API calls) means the optional web-workbench link `settings.app_base_url` must be validated separately as a clean `https://` URL rather than through the Slack API host allowlist.
+  - **`add_comment` vs. `create_ticket` enqueue race**: Pre-inserting the `PENDING` `external_tickets` row inside `enqueueIntegrationNotificationsTx` (same `WithTenantTx` as `create_ticket` enqueue) guarantees that a fast subsequent `add_comment` job always observes `PENDING` and retries cleanly instead of seeing `pgx.ErrNoRows` and dropping the comment.
+  - **Burn-In/Heartbeat drift cards without `drift_incident_id`**: `BuildDriftCard` must omit `drift_claim` / `drift_append_signature` buttons when `DriftIncidentID == nil` (leaving `[Open Workbench]` link only) so users never click an empty-UUID button.
+- **Next Session Prompt Suggestion**: *"Start Slice 3A from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`2C`) Summary
   - Added migration `apps/api/internal/db/migrations/00007_artifacts.sql`: created `artifacts` with `org_id`, `ENABLE + FORCE ROW LEVEL SECURITY`, DB-level `CHECK` enforcing `orgs/{org_id}/repos/{repo_id}/%` key prefix and banning `..`, composite tenant FKs (`repositories`, `test_runs`, `test_run_results`), `org_id`-leading secondary indexes, and least-privilege `app_user` grants (no `DELETE`).
   - Added `sqlc` queries (`apps/api/internal/db/queries/artifacts.sql`) and projected `artifact_urls` + `diagnostic_context` onto `ListRecentResultsBySpecID` (`quarantine.sql`), regenerated `apps/api/internal/db/sqlc/`, extended `pkg/report.AttachmentRef` with additive `artifact_id`/`filename`/`size_bytes`, and updated `pkg/api/openapi.yaml` (`v0.6.0`) with `POST /api/v1/artifacts/presign` and `GET /api/v1/artifacts/{id}/download-url`.
   - Built stdlib AWS SigV4 S3/R2/MinIO presigner (`apps/api/internal/artifacts/presigner.go` + unit tests): HTTPS-enforced endpoint validation with canonicalized host/default-port stripping (CWE-319), virtual-hosted IP-literal guard, `Content-Type` + `Content-Length` PUT signing, safe `response-content-disposition` (`inline` only for safe raster images, `attachment` for zips/other types) + `response-content-type` GET signing, `VerifyPresignedURL` test helper, and fail-closed `UnconfiguredPresigner` (`503 artifact_storage_unconfigured`).

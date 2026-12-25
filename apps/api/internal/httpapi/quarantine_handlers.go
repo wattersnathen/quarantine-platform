@@ -461,6 +461,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, tenant.ErrMissingTenantContext):
 		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+	case errors.Is(err, quarantine.ErrWebhookUnauthorized):
+		writeError(w, http.StatusUnauthorized, "webhook_unauthorized", err.Error())
 	case errors.Is(err, quarantine.ErrAgentApprovalForbidden):
 		writeError(w, http.StatusForbidden, "agent_approval_forbidden", err.Error())
 	case errors.Is(err, quarantine.ErrHumanApprovalRequired):
@@ -487,10 +489,14 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "duplicate_rerun_execution", err.Error())
 	case errors.Is(err, quarantine.ErrDriftIncidentAlreadyResolved):
 		writeError(w, http.StatusConflict, "drift_incident_already_resolved", err.Error())
+	case errors.Is(err, quarantine.ErrExternalTenantAlreadyBound):
+		writeError(w, http.StatusConflict, "external_tenant_already_bound", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "job_queue_unavailable", err.Error())
 	case errors.Is(err, quarantine.ErrStorageUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "artifact_storage_unconfigured", err.Error())
+	case errors.Is(err, quarantine.ErrEncryptionNotConfigured):
+		writeError(w, http.StatusServiceUnavailable, "integration_encryption_unconfigured", err.Error())
 	case errors.Is(err, quarantine.ErrValidation),
 		errors.Is(err, quarantine.ErrInvalidState),
 		errors.Is(err, quarantine.ErrInvalidEnforcementMode),

@@ -21,6 +21,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
@@ -43,10 +44,12 @@ const (
 // and CI run ingestion. Every database operation executes inside tenant.WithTenantTx
 // and every state mutation passes through the centralized state machine (Invariants #3, #8, #9).
 type Service struct {
-	pool              *pgxpool.Pool
-	jobsMu            sync.RWMutex
-	jobs              JobInserter
-	artifactPresigner artifacts.Presigner
+	pool                             *pgxpool.Pool
+	jobsMu                           sync.RWMutex
+	jobs                             JobInserter
+	artifactPresigner                artifacts.Presigner
+	integrationCipher                secrets.Cipher
+	allowInsecureIntegrationLoopback bool
 }
 
 // NewService creates a quarantine domain Service backed by the app_user pgxpool.
@@ -68,6 +71,13 @@ func (s *Service) SetJobInserter(jobs JobInserter) {
 	s.jobsMu.Lock()
 	s.jobs = jobs
 	s.jobsMu.Unlock()
+}
+
+func (s *Service) jobInserter() JobInserter {
+	s.jobsMu.RLock()
+	j := s.jobs
+	s.jobsMu.RUnlock()
+	return j
 }
 
 // FailureSignatureDTO is the API/domain representation of a stored Stage 1 signature.
@@ -162,12 +172,14 @@ type CreateQuarantineInput struct {
 
 // TransitionQuarantineInput captures parameters for PATCH /api/v1/quarantines/{id}.
 type TransitionQuarantineInput struct {
-	RecordID        uuid.UUID
-	TargetState     *State
-	EnforcementMode *string
-	ReasonSummary   *string
-	OwnerHandle     *string
-	AppendFailure   *fingerprint.FailureInput
+	RecordID              uuid.UUID
+	ExpectedFromState     *State
+	ExpectedRecoveryCycle *int32
+	TargetState           *State
+	EnforcementMode       *string
+	ReasonSummary         *string
+	OwnerHandle           *string
+	AppendFailure         *fingerprint.FailureInput
 }
 
 // ListQuarantinesFilter filters GET /api/v1/quarantines.
@@ -390,7 +402,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 	}
 
 	var detail QuarantineDetailDTO
-	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		// 1. Determine repo_id first so lock order is strictly canonical:
 		// repositories FOR UPDATE (when activating budget) -> test_specs FOR UPDATE -> quarantine_records.
 		var repoID uuid.UUID
@@ -571,13 +583,22 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 		if err != nil {
 			return err
 		}
+		evType := eventTypeForTransition(fromState, targetState)
 		if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
 			OrgID:       tc.OrgID,
-			EventType:   eventTypeForTransition(fromState, targetState),
+			EventType:   evType,
 			AggregateID: rec.ID,
 			ActorID:     tc.ActorID,
 			ActorType:   tc.ActorType,
 			Payload:     eventPayload,
+		}); err != nil {
+			return err
+		}
+
+		if err := enqueueIntegrationNotificationsTx(ctx, q, tx, s.jobInserter(), tc.OrgID, integrationNotificationInput{
+			EventType:      evType,
+			RecordID:       rec.ID,
+			IdempotencyKey: fmt.Sprintf("%s:%s", evType, rec.ID),
 		}); err != nil {
 			return err
 		}
@@ -605,7 +626,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 	}
 
 	var detail QuarantineDetailDTO
-	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		// 1. Non-locking metadata lookup to establish canonical lock order:
 		// repositories FOR UPDATE (when activating budget) -> test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
 		meta, err := q.GetQuarantineRecordMetaByID(ctx, sqlcdb.GetQuarantineRecordMetaByIDParams{
@@ -666,6 +687,12 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 		}
 
 		fromState := State(rec.Status)
+		if in.ExpectedFromState != nil && fromState != *in.ExpectedFromState {
+			return fmt.Errorf("%w: expected record in state %s (current=%s)", ErrInvalidTransition, *in.ExpectedFromState, fromState)
+		}
+		if in.ExpectedRecoveryCycle != nil && rec.RecoveryCycle != *in.ExpectedRecoveryCycle {
+			return fmt.Errorf("%w: expected recovery_cycle %d (current=%d)", ErrInvalidTransition, *in.ExpectedRecoveryCycle, rec.RecoveryCycle)
+		}
 		toState := fromState
 		stateChanged := false
 
@@ -858,6 +885,16 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			Payload:     payload,
 		}); err != nil {
 			return err
+		}
+
+		if stateChanged {
+			if err := enqueueIntegrationNotificationsTx(ctx, q, tx, s.jobInserter(), tc.OrgID, integrationNotificationInput{
+				EventType:      eventType,
+				RecordID:       rec.ID,
+				IdempotencyKey: fmt.Sprintf("%s:%s:%s->%s:c%d", eventType, rec.ID, fromState, toState, rec.RecoveryCycle),
+			}); err != nil {
+				return err
+			}
 		}
 
 		detail, err = loadQuarantineDetailTx(ctx, q, tc.OrgID, rec.ID, true)

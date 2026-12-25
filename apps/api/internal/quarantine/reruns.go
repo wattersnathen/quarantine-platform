@@ -165,7 +165,7 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 		case RerunModeBurnIn:
 			switch recState {
 			case StateQuarantined, StateDiagnosing:
-				rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateCandidateRecovery, resolvedPolicy, map[string]any{
+				rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateCandidateRecovery, resolvedPolicy, map[string]any{
 					"trigger": "burn_in_requested",
 				})
 				if err != nil {
@@ -451,6 +451,8 @@ func (s *Service) enqueueTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, 
 func transitionRecordSystemTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
+	tx pgx.Tx,
+	jobs JobInserter,
 	tc tenant.Context,
 	rec sqlcdb.QuarantineRecord,
 	spec sqlcdb.TestSpec,
@@ -508,6 +510,9 @@ func transitionRecordSystemTx(
 		"resolved_policy":      resolvedPolicy,
 	}
 	for k, v := range extra {
+		if k == "skip_slack_notify" {
+			continue
+		}
 		payloadMap[k] = v
 	}
 	payloadBytes, err := json.Marshal(payloadMap)
@@ -515,15 +520,41 @@ func transitionRecordSystemTx(
 		return rec, spec, err
 	}
 
+	evType := eventTypeForTransition(fromState, toState)
 	if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
 		OrgID:       tc.OrgID,
-		EventType:   eventTypeForTransition(fromState, toState),
+		EventType:   evType,
 		AggregateID: rec.ID,
 		ActorID:     tc.ActorID,
 		ActorType:   tc.ActorType,
 		Payload:     payloadBytes,
 	}); err != nil {
 		return rec, spec, err
+	}
+
+	skipSlack, _ := extra["skip_slack_notify"].(bool)
+	if !skipSlack || evType == "quarantine.unquarantined" {
+		notif := integrationNotificationInput{
+			EventType:      evType,
+			RecordID:       rec.ID,
+			IdempotencyKey: fmt.Sprintf("%s:%s:c%d", evType, rec.ID, nextCycle),
+		}
+		if rawIncID, ok := extra["drift_incident_id"].(uuid.UUID); ok && rawIncID != uuid.Nil {
+			incCopy := rawIncID
+			notif.DriftIncidentID = &incCopy
+			notif.IdempotencyKey = fmt.Sprintf("%s:%s", evType, rawIncID)
+		} else if rawRerunID, ok := extra["rerun_job_id"].(uuid.UUID); ok && rawRerunID != uuid.Nil {
+			notif.IdempotencyKey = fmt.Sprintf("%s:%s", evType, rawRerunID)
+		}
+		if v, ok := extra["llm_verdict"].(string); ok {
+			notif.DriftVerdict = v
+		}
+		if s, ok := extra["diff_summary"].(string); ok {
+			notif.DriftSummary = s
+		}
+		if err := enqueueIntegrationNotificationsTx(ctx, q, tx, jobs, tc.OrgID, notif); err != nil {
+			return rec, spec, err
+		}
 	}
 
 	return updatedRec, updatedSpec, nil
@@ -712,7 +743,7 @@ func (s *Service) applyRerunIngestionTx(
 			if tally.SawDriftFailure {
 				target = StateDriftDetected
 			}
-			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, target, resolvedPolicy, map[string]any{
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, target, resolvedPolicy, map[string]any{
 				"rerun_job_id":      jobRow.ID,
 				"passed_iterations": newPassed,
 				"failed_iterations": newFailed,
@@ -739,11 +770,12 @@ func (s *Service) applyRerunIngestionTx(
 			}
 
 		case RerunStatusPassed:
-			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateProposedUnquarantine, resolvedPolicy, map[string]any{
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateProposedUnquarantine, resolvedPolicy, map[string]any{
 				"rerun_job_id":      jobRow.ID,
 				"passed_iterations": newPassed,
 				"required_burn_in":  policyRequired,
 				"trigger":           "burn_in_passed",
+				"skip_slack_notify": resolvedPolicy.Effective.AutoUnquarantineAfterBurnIn,
 			})
 			if err != nil {
 				return "", err
@@ -751,7 +783,7 @@ func (s *Service) applyRerunIngestionTx(
 
 			// Optional policy-driven auto-unquarantine after verified Burn-In passes.
 			if resolvedPolicy.Effective.AutoUnquarantineAfterBurnIn {
-				rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateHealthy, resolvedPolicy, map[string]any{
+				rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateHealthy, resolvedPolicy, map[string]any{
 					"rerun_job_id":      jobRow.ID,
 					"passed_iterations": newPassed,
 					"auto_unquarantine": true,
@@ -772,7 +804,7 @@ func (s *Service) applyRerunIngestionTx(
 		switch nextStatus {
 		case RerunStatusFailed:
 			if tally.SawDriftFailure {
-				rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateDriftDetected, resolvedPolicy, map[string]any{
+				rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateDriftDetected, resolvedPolicy, map[string]any{
 					"rerun_job_id": jobRow.ID,
 					"trigger":      "heartbeat_drift_detected",
 				})
@@ -829,7 +861,7 @@ func (s *Service) triggerRecoveryBurnInTx(
 	resolvedPolicy policy.ResolvedPolicySnapshot,
 	trigger string,
 ) (sqlcdb.TestSpec, error) {
-	rec, spec, err := transitionRecordSystemTx(ctx, q, tc, rec, spec, StateCandidateRecovery, resolvedPolicy, map[string]any{
+	rec, spec, err := transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateCandidateRecovery, resolvedPolicy, map[string]any{
 		"trigger": trigger,
 	})
 	if err != nil {

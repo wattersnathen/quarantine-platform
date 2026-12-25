@@ -23,6 +23,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -434,16 +435,18 @@ func isHeartbeatDue(cand sqlcdb.ListHeartbeatCandidatesForOrgRow, eff policy.Eff
 
 // RiverConfig configures the Postgres-native River client and worker pool.
 type RiverConfig struct {
-	Schema                  string
-	StartWorkers            bool
-	MaxWorkers              int
-	HeartbeatInterval       time.Duration
-	Logger                  *slog.Logger
-	TestOnly                bool
-	FastRetryForTest        bool
-	DriftEmbedder           drift.Embedder
-	DriftJudge              drift.DriftJudge
-	DriftAutoAliasThreshold float64
+	Schema                           string
+	StartWorkers                     bool
+	MaxWorkers                       int
+	HeartbeatInterval                time.Duration
+	Logger                           *slog.Logger
+	TestOnly                         bool
+	FastRetryForTest                 bool
+	DriftEmbedder                    drift.Embedder
+	DriftJudge                       drift.DriftJudge
+	DriftAutoAliasThreshold          float64
+	IntegrationCipher                secrets.Cipher
+	AllowInsecureIntegrationLoopback bool
 }
 
 type fastTestRetryPolicy struct{}
@@ -491,10 +494,27 @@ func NewRiverClient(
 	}
 	river.AddWorker(workers, &DriftClassifyWorker{
 		pool:               pool,
+		svc:                svc,
 		embedder:           embedder,
 		judge:              judge,
 		autoAliasThreshold: cfg.DriftAutoAliasThreshold,
 		logger:             cfg.Logger,
+	})
+	intCipher := cfg.IntegrationCipher
+	if intCipher == nil {
+		intCipher = secrets.UnconfiguredCipher{}
+	}
+	river.AddWorker(workers, &SlackNotifyWorker{
+		pool:          pool,
+		cipher:        intCipher,
+		allowLoopback: cfg.AllowInsecureIntegrationLoopback,
+		logger:        cfg.Logger,
+	})
+	river.AddWorker(workers, &JiraSyncWorker{
+		pool:          pool,
+		cipher:        intCipher,
+		allowLoopback: cfg.AllowInsecureIntegrationLoopback,
+		logger:        cfg.Logger,
 	})
 
 	rc := &river.Config{

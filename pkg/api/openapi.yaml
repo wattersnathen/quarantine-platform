@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.6.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2C — Playwright Tier 1 Plugin & Presigned Artifacts).
+  version: 0.7.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 2D — Per-Tenant Slack & Resilient Jira Adapters).
 servers:
   - url: http://localhost:8080
 security:
@@ -832,6 +832,226 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/integrations/{provider}:
+    get:
+      summary: Get per-organization integration configuration metadata (secrets are never returned)
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [slack, jira]
+      responses:
+        "200":
+          description: Sanitized integration configuration metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntegrationConfigResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      summary: Upsert per-organization Slack or Jira integration configuration (credentials envelope-encrypted at rest)
+      description: Requires org-wide human user principal (actor_type=user) with repos:write and quarantine:approve scopes.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [slack, jira]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertIntegrationConfigRequest"
+      responses:
+        "200":
+          description: Saved integration configuration metadata (secrets masked)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IntegrationConfigResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Remove per-organization Slack or Jira integration configuration
+      description: Requires org-wide human user principal (actor_type=user) with repos:write and quarantine:approve scopes.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [slack, jira]
+      responses:
+        "204":
+          description: Integration configuration removed
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/tickets:
+    get:
+      summary: List external tickets (e.g. Jira) linked to a quarantine record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Linked external tickets and async sync status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ExternalTicket"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/webhooks/slack/interactions:
+    post:
+      summary: Inbound Slack Block Kit interactive component webhook (raw-body HMAC-SHA256 verified)
+      security: []
+      description: Verifies X-Slack-Request-Timestamp (±5m) and X-Slack-Signature (v0 HMAC-SHA256) against raw request bytes before parsing payload. Executes approved human transitions through the centralized state machine.
+      responses:
+        "200":
+          description: Interaction processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlackInteractionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/webhooks/slack/interactions/{team_id}:
+    post:
+      summary: Inbound per-tenant Slack interactive webhook bound to Slack workspace team_id
+      security: []
+      parameters:
+        - name: team_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Interaction processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlackInteractionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/webhooks/jira:
+    post:
+      summary: Inbound Jira webhook (raw-body HMAC-SHA256 verified; Done transitions trigger Burn-In, never HEALTHY)
+      security: []
+      description: Resolves tenant via X-Jira-Cloud-Id header and verifies raw-body HMAC-SHA256 before parsing JSON. Closing a linked Jira ticket transitions eligible records to CANDIDATE_RECOVERY and enqueues a BURN_IN verification job.
+      responses:
+        "200":
+          description: Webhook processed or ignored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JiraWebhookResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/webhooks/jira/{external_tenant_id}:
+    post:
+      summary: Inbound per-tenant Jira webhook bound to jira_cloud_id / external_tenant_id
+      security: []
+      parameters:
+        - name: external_tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Webhook processed or ignored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JiraWebhookResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2108,3 +2328,133 @@ components:
           format: int64
         download:
           $ref: "#/components/schemas/PresignedRequestDirective"
+
+    UpsertIntegrationConfigRequest:
+      type: object
+      required: [external_tenant_id, credentials]
+      properties:
+        external_tenant_id:
+          type: string
+          description: Slack team_id (e.g. T01234567) or Jira cloud_id / site identifier
+        base_url:
+          type: string
+          format: uri
+          description: Required HTTPS site URL for Jira (e.g. https://acme.atlassian.net); optional custom API URL for Slack
+        credentials:
+          type: object
+          additionalProperties:
+            type: string
+          description: Provider credentials encrypted at rest with AES-256-GCM (slack -> bot_token, signing_secret; jira -> email, api_token, webhook_secret)
+        settings:
+          type: object
+          additionalProperties: true
+          description: Non-secret provider settings (slack -> default_channel, app_base_url, allowed_approver_user_ids; jira -> project_key, issue_type, done_statuses, done_status_categories)
+        field_mappings:
+          type: object
+          additionalProperties: true
+          description: Optional Jira custom field mapping template with {{variable}} interpolation
+        enabled:
+          type: boolean
+          default: true
+
+    IntegrationConfigResponse:
+      type: object
+      required: [id, org_id, provider, external_tenant_id, base_url, settings, field_mappings, enabled, credentials_configured, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        provider:
+          type: string
+          enum: [slack, jira]
+        external_tenant_id:
+          type: string
+        base_url:
+          type: string
+        settings:
+          type: object
+          additionalProperties: true
+        field_mappings:
+          type: object
+          additionalProperties: true
+        enabled:
+          type: boolean
+        credentials_configured:
+          type: object
+          additionalProperties:
+            type: boolean
+          description: Presence flags for stored secret fields (raw secrets are never returned)
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ExternalTicket:
+      type: object
+      required: [id, org_id, quarantine_record_id, provider, external_key, external_id, external_url, sync_status, sync_error, used_fallback, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        quarantine_record_id:
+          type: string
+          format: uuid
+        provider:
+          type: string
+          enum: [jira]
+        external_key:
+          type: string
+        external_id:
+          type: string
+        external_url:
+          type: string
+        sync_status:
+          type: string
+          enum: [PENDING, SYNCED, SYNCED_FALLBACK, FAILED]
+        sync_error:
+          type: string
+        used_fallback:
+          type: boolean
+        last_synced_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    JiraWebhookResponse:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [burn_in_enqueued, burn_in_already_active, ignored]
+        reason:
+          type: string
+        quarantine_record_id:
+          type: string
+          format: uuid
+        rerun_job_id:
+          type: string
+          format: uuid
+
+    SlackInteractionResponse:
+      type: object
+      required: [response_type, text]
+      properties:
+        response_type:
+          type: string
+          example: ephemeral
+        text:
+          type: string

@@ -10,16 +10,20 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
 // Config holds optional HTTP router configuration such as Clerk JWT verification, CORS,
-// and transactional River job insertion.
+// transactional River job insertion, artifact presigning, and per-tenant integration encryption.
 type Config struct {
-	JWTVerifier        tenant.JWTVerifier
-	CORSAllowedOrigins []string
-	JobInserter        quarantine.JobInserter
-	ArtifactPresigner  artifacts.Presigner
+	JWTVerifier                      tenant.JWTVerifier
+	CORSAllowedOrigins               []string
+	JobInserter                      quarantine.JobInserter
+	ArtifactPresigner                artifacts.Presigner
+	IntegrationCipher                secrets.Cipher
+	AllowInsecureIntegrationLoopback bool
+	SlackGlobalSigningSecret         string
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -43,12 +47,28 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	if cfg.ArtifactPresigner != nil {
 		qSvc.SetArtifactPresigner(cfg.ArtifactPresigner)
 	}
+	if cfg.IntegrationCipher != nil {
+		qSvc.SetIntegrationCipher(cfg.IntegrationCipher)
+	}
+	if cfg.AllowInsecureIntegrationLoopback {
+		qSvc.SetAllowInsecureIntegrationLoopback(true)
+	}
 	h := &handler{
-		pool: pool,
-		qSvc: qSvc,
+		pool:                     pool,
+		qSvc:                     qSvc,
+		slackGlobalSigningSecret: strings.TrimSpace(cfg.SlackGlobalSigningSecret),
 	}
 
 	r.Get("/healthz", h.handleHealthz)
+
+	// Inbound webhooks authenticate strictly via raw-body HMAC-SHA256 signatures
+	// BEFORE parsing payloads or resolving org_id (Invariant #19).
+	r.Route("/api/v1/webhooks", func(r chi.Router) {
+		r.Post("/slack/interactions", h.handleSlackInteractionWebhook)
+		r.Post("/slack/interactions/{team_id}", h.handleSlackInteractionWebhook)
+		r.Post("/jira", h.handleJiraWebhook)
+		r.Post("/jira/{external_tenant_id}", h.handleJiraWebhook)
+	})
 
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(tenant.AuthMiddlewareWithVerifier(pool, cfg.JWTVerifier))
@@ -89,6 +109,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/drift", h.handleListDriftByQuarantine)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/claim", h.handleClaimDriftIncident)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/resolve", h.handleResolveDriftIncident)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/tickets", h.handleListExternalTicketsByQuarantine)
 		})
 
 		r.Route("/drift-incidents", func(r chi.Router) {
@@ -100,9 +121,14 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetRerun)
 		})
 
-		r.Route("/integrations/github/installations", func(r chi.Router) {
-			r.With(tenant.RequireScope("repos:read")).Get("/", h.handleListGitHubInstallations)
-			r.With(tenant.RequireScope("repos:write")).Post("/", h.handleUpsertGitHubInstallation)
+		r.Route("/integrations", func(r chi.Router) {
+			r.Route("/github/installations", func(r chi.Router) {
+				r.With(tenant.RequireScope("repos:read")).Get("/", h.handleListGitHubInstallations)
+				r.With(tenant.RequireScope("repos:write")).Post("/", h.handleUpsertGitHubInstallation)
+			})
+			r.With(tenant.RequireScope("repos:read")).Get("/{provider}", h.handleGetIntegrationConfig)
+			r.With(tenant.RequireScope("repos:write")).Put("/{provider}", h.handleUpsertIntegrationConfig)
+			r.With(tenant.RequireScope("repos:write")).Delete("/{provider}", h.handleDeleteIntegrationConfig)
 		})
 
 		r.Route("/specs", func(r chi.Router) {

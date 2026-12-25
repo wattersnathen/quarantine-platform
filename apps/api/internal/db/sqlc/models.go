@@ -86,6 +86,22 @@ type DriftIncident struct {
 	UpdatedAt                 time.Time     `json:"updated_at"`
 }
 
+type ExternalTicket struct {
+	ID                 uuid.UUID  `json:"id"`
+	OrgID              uuid.UUID  `json:"org_id"`
+	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
+	Provider           string     `json:"provider"`
+	ExternalKey        string     `json:"external_key"`
+	ExternalID         string     `json:"external_id"`
+	ExternalUrl        string     `json:"external_url"`
+	SyncStatus         string     `json:"sync_status"`
+	SyncError          string     `json:"sync_error"`
+	UsedFallback       bool       `json:"used_fallback"`
+	LastSyncedAt       *time.Time `json:"last_synced_at"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
 type FailureSignature struct {
 	ID                 uuid.UUID       `json:"id"`
 	OrgID              uuid.UUID       `json:"org_id"`
@@ -99,6 +115,21 @@ type FailureSignature struct {
 	EmbeddingModel     pgtype.Text     `json:"embedding_model"`
 	IsPrimary          bool            `json:"is_primary"`
 	CreatedAt          time.Time       `json:"created_at"`
+}
+
+type IntegrationConfig struct {
+	ID                   uuid.UUID `json:"id"`
+	OrgID                uuid.UUID `json:"org_id"`
+	Provider             string    `json:"provider"`
+	ExternalTenantID     string    `json:"external_tenant_id"`
+	BaseUrl              string    `json:"base_url"`
+	EncryptedCredentials []byte    `json:"encrypted_credentials"`
+	KeyVersion           string    `json:"key_version"`
+	Settings             []byte    `json:"settings"`
+	FieldMappings        []byte    `json:"field_mappings"`
+	Enabled              bool      `json:"enabled"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type OrgGithubInstallation struct {

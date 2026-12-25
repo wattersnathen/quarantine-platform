@@ -60,6 +60,7 @@ func (DriftClassifyArgs) InsertOpts() river.InsertOpts {
 type DriftClassifyWorker struct {
 	river.WorkerDefaults[DriftClassifyArgs]
 	pool               *pgxpool.Pool
+	svc                *Service
 	embedder           drift.Embedder
 	judge              drift.DriftJudge
 	autoAliasThreshold float64
@@ -651,14 +652,18 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 					return err
 				}
 				if remaining == 0 {
-					rec, spec, err = transitionRecordSystemTx(tenantCtx, q, tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
+					var jobs JobInserter
+					if w.svc != nil {
+						jobs = w.svc.jobInserter()
+					}
+					rec, spec, err = transitionRecordSystemTx(tenantCtx, q, tx, jobs, tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
 						"drift_incident_id": incident.ID,
 						"trigger":           "stage2_auto_alias_recovery",
 					})
 					if err != nil {
 						return err
 					}
-					rec, spec, err = transitionRecordSystemTx(tenantCtx, q, tc, rec, spec, StateQuarantined, resolvedPolicy, map[string]any{
+					rec, spec, err = transitionRecordSystemTx(tenantCtx, q, tx, jobs, tc, rec, spec, StateQuarantined, resolvedPolicy, map[string]any{
 						"drift_incident_id":     incident.ID,
 						"alias_signature_id":    sigRow.ID,
 						"alias_structural_hash": observedHash,
@@ -711,11 +716,16 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 					return err
 				}
 			}
-			if _, _, err := transitionRecordSystemTx(tenantCtx, q, tc, rec, spec, StateDriftDetected, resolvedPolicy, map[string]any{
+			var jobs JobInserter
+			if w.svc != nil {
+				jobs = w.svc.jobInserter()
+			}
+			if _, _, err := transitionRecordSystemTx(tenantCtx, q, tx, jobs, tc, rec, spec, StateDriftDetected, resolvedPolicy, map[string]any{
 				"drift_incident_id": incident.ID,
 				"trigger_result_id": job.Args.TestRunResultID,
 				"observed_hash":     observedHash,
 				"llm_verdict":       verdict.Verdict,
+				"diff_summary":      verdict.DiffSummary,
 				"confidence":        verdict.Confidence,
 				"vector_similarity": closestSim,
 				"judge_model":       verdict.Model,
