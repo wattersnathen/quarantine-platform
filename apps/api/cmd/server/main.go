@@ -20,6 +20,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -145,14 +146,31 @@ func main() {
 		logger.Warn("GEMINI_API_KEY not set; Stage 2 drift misses will flag UNCERTAIN for human review in Drift Workbench")
 	}
 
+	// Configure AES-256-GCM cipher for per-tenant Slack/Jira integration credentials.
+	// Falls back to fail-closed UnconfiguredCipher when INTEGRATION_ENCRYPTION_KEY is unset.
+	var integrationCipher secrets.Cipher = secrets.UnconfiguredCipher{}
+	if rawEncKey := strings.TrimSpace(os.Getenv("INTEGRATION_ENCRYPTION_KEY")); rawEncKey != "" {
+		c, err := secrets.NewAESGCMCipherFromString(rawEncKey, strings.TrimSpace(os.Getenv("INTEGRATION_ENCRYPTION_KEY_VERSION")))
+		if err != nil {
+			logger.Error("invalid INTEGRATION_ENCRYPTION_KEY configuration", "error", err)
+			os.Exit(1)
+		}
+		integrationCipher = c
+		logger.Info("integration credential encryption enabled", "key_version", c.KeyVersion())
+	} else {
+		logger.Warn("INTEGRATION_ENCRYPTION_KEY not set; per-tenant Slack/Jira credential endpoints will fail closed (503)")
+	}
+
 	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
 	qSvc := quarantine.NewService(pool)
+	qSvc.SetIntegrationCipher(integrationCipher)
 	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
-		Schema:        db.RiverSchema,
-		StartWorkers:  startWorkers,
-		Logger:        logger,
-		DriftEmbedder: driftEmbedder,
-		DriftJudge:    driftJudge,
+		Schema:            db.RiverSchema,
+		StartWorkers:      startWorkers,
+		Logger:            logger,
+		DriftEmbedder:     driftEmbedder,
+		DriftJudge:        driftJudge,
+		IntegrationCipher: integrationCipher,
 	})
 	if err != nil {
 		logger.Error("failed to initialize River client", "error", err)
@@ -201,8 +219,10 @@ func main() {
 	}
 
 	routerCfg := httpapi.Config{
-		JobInserter:       riverClient,
-		ArtifactPresigner: artifactPresigner,
+		JobInserter:              riverClient,
+		ArtifactPresigner:        artifactPresigner,
+		IntegrationCipher:        integrationCipher,
+		SlackGlobalSigningSecret: strings.TrimSpace(os.Getenv("SLACK_SIGNING_SECRET")),
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string

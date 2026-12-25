@@ -302,7 +302,7 @@ func (s *Service) ClaimDriftIncident(ctx context.Context, recordID, incidentID u
 	}
 
 	var detail DriftIncidentDetailDTO
-	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		incMeta, err := q.GetDriftIncidentByID(ctx, sqlcdb.GetDriftIncidentByIDParams{
 			OrgID: tc.OrgID,
 			ID:    incidentID,
@@ -371,7 +371,7 @@ func (s *Service) ClaimDriftIncident(ctx context.Context, recordID, incidentID u
 			if err := ValidateTransition(StateDriftDetected, StateDiagnosing, tc); err != nil {
 				return err
 			}
-			if _, _, err := transitionRecordSystemTx(ctx, q, tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
+			if _, _, err := transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
 				"drift_incident_id": inc.ID,
 				"trigger":           "drift_incident_claimed",
 			}); err != nil {
@@ -514,7 +514,7 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 			if err := ValidateTransition(StateDriftDetected, StateDiagnosing, tc); err != nil {
 				return err
 			}
-			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
 				"drift_incident_id": inc.ID,
 				"trigger":           "drift_resolve_auto_claim",
 			})
@@ -648,7 +648,7 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 		}
 
 		if shouldTransitionRecord {
-			rec, spec, err = transitionRecordSystemTx(ctx, q, tc, rec, spec, targetState, resolvedPolicy, extra)
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, targetState, resolvedPolicy, extra)
 			if err != nil {
 				return err
 			}
