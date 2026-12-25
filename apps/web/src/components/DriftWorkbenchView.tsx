@@ -21,6 +21,7 @@ import {
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+import { ArtifactLinkList } from '@/components/ArtifactLinkList';
 import { ModeBadge, StateBadge } from '@/components/StateBadge';
 import { platformAPI, PlatformAPIError } from '@/lib/api-client';
 import type {
@@ -917,33 +918,8 @@ export function DriftWorkbenchView({
                   )}
 
                   {detail.observed_result.artifact_urls.length > 0 && (
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {detail.observed_result.artifact_urls.map((art, i) => {
-                        const label =
-                          typeof art.name === 'string' && art.name.trim()
-                            ? art.name
-                            : `artifact-${i + 1}`;
-                        const href = safeExternalHttpsUrl(art.url ?? art.path);
-                        return href ? (
-                          <a
-                            key={`${label}-${i}`}
-                            href={href}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-medium text-indigo-300 hover:border-indigo-400"
-                          >
-                            {label}
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
-                        ) : (
-                          <span
-                            key={`${label}-${i}`}
-                            className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-400"
-                          >
-                            {label}: {String(art.path ?? '')}
-                          </span>
-                        );
-                      })}
+                    <div className="pt-1">
+                      <ArtifactLinkList key={detail.id} artifacts={detail.observed_result.artifact_urls} />
                     </div>
                   )}
                 </div>

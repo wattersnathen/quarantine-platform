@@ -1,4 +1,4 @@
-.PHONY: up down sqlc build-qctl web-build test test-unit test-integration test-web-e2e
+.PHONY: up down sqlc build-qctl web-build test test-unit test-integration test-web-e2e test-reporter
 
 up:
 	docker compose -f infra/docker-compose.yml up -d
@@ -26,3 +26,6 @@ test-integration:
 
 test-web-e2e:
 	node apps/web/e2e/run-e2e.mjs
+
+test-reporter:
+	pnpm --dir packages/playwright-reporter run typecheck && pnpm --dir packages/playwright-reporter run build && pnpm --dir packages/playwright-reporter run test:unit && pnpm --dir packages/playwright-reporter run test:e2e

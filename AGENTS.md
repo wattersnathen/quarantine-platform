@@ -54,9 +54,8 @@ Before declaring a slice complete, you MUST complete all five steps—do not ski
 2. **Pre-PR Adversarial Security & Concurrency Self-Review (Before Pushing/Opening PR)**:
    - Activate and execute the workspace skill `.agents/skills/pre-pr-adversarial-review/SKILL.md` on `git diff main...HEAD` (delegating a fresh read-only `research` subagent for non-trivial diffs) and fix every confirmed finding before committing, pushing, or opening/updating a PR.
 3. **"Train the Human" Debrief**:
-   - Walk through the key architectural fundamentals introduced or modified in this slice (matching the phase checkpoint in `docs/architecture.md`).
+   - Walk through the key architectural fundamentals and **decision rationale** for this slice: for each non-trivial design choice, explain the alternatives considered, why they were rejected, the failure modes/invariants that drove the chosen design, and point to exact file/line references. (Educate the human on *how and why* the decisions were made—do **not** quiz the user with test questions.)
    - Run an explicit **Red-Flag Self-Audit** confirming none of the phase's red flags or `docs/invariants.md` rules were violated, pointing to exact file/line references.
-   - Ask **1–2 concise verification questions** (or highlight 1 specific assertion/query for the user to inspect) so the user can validate their own mental model before moving on.
 4. **Handoff & Memory Persistence**:
    - Update `docs/sessions/PROGRESS.md`: mark the slice status, summarize what was built, list any gotchas/edge cases discovered, and name the exact next slice.
    - If the slice completes a Phase (e.g., `1D`, `2D`, `3C`, `4C`), draft the phase's ADR in `docs/adr/` and update `docs/invariants.md` with any newly learned rules before starting the next phase.

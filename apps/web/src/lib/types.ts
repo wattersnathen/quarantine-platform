@@ -161,6 +161,29 @@ export interface TestSpecSummary {
   latest_run_at: string | null;
 }
 
+export interface AttachmentRef {
+  artifact_id?: string;
+  name?: string;
+  filename?: string;
+  content_type?: string;
+  path?: string;
+  url?: string;
+  size_bytes?: number;
+}
+
+export interface PresignArtifactDownloadResponse {
+  artifact_id: string;
+  name: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  download: {
+    method: 'GET';
+    url: string;
+    expires_at: string;
+  };
+}
+
 export interface SpecRunResult {
   id: string;
   test_run_id: string;
@@ -172,6 +195,8 @@ export interface SpecRunResult {
   error_message: string;
   stack_trace: string;
   failed_locator: string;
+  artifact_urls?: AttachmentRef[];
+  diagnostic_context?: Record<string, unknown>;
   duration_ms: number;
   retry_count: number;
   run_type: string;
@@ -254,7 +279,7 @@ export interface DriftObservedResult {
   raw_error_message: string;
   raw_stack_trace: string;
   raw_failed_locator: string;
-  artifact_urls: Array<Record<string, unknown>>;
+  artifact_urls: AttachmentRef[];
   diagnostic_context: Record<string, unknown>;
   duration_ms: number;
   retry_count: number;

@@ -1,0 +1,35 @@
+{
+  "name": "@quarantine/playwright-reporter",
+  "version": "0.1.0",
+  "description": "Playwright Tier 1 pure-observation reporter, muted soft_fail output formatter, presigned S3/R2 artifact uploader, and discovery-time per-project skip helper for Quarantine Platform.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test:unit": "tsc -p tsconfig.test.json && node --test dist-tests/tests/*.test.js",
+    "test:e2e": "npm run build && node tests/playwright-e2e.mjs"
+  },
+  "peerDependencies": {
+    "@playwright/test": ">=1.38.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.56.0",
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

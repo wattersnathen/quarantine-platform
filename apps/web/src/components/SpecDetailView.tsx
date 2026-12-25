@@ -14,6 +14,7 @@ import {
 import Link from 'next/link';
 import { useMemo, useState } from 'react';
 
+import { ArtifactLinkList } from '@/components/ArtifactLinkList';
 import {
   allowedNextStates,
   formatSLACountdown,
@@ -329,6 +330,15 @@ export function SpecDetailView({ specId }: { specId: string }) {
                         Stage 1 hash: <code>{selectedRun.structural_hash}</code>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {selectedRun.artifact_urls && selectedRun.artifact_urls.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      Captured Playwright Artifacts
+                    </div>
+                    <ArtifactLinkList key={selectedRun.id} artifacts={selectedRun.artifact_urls} />
                   </div>
                 )}
               </div>

@@ -1161,6 +1161,8 @@ SELECT
     trr.error_message,
     trr.stack_trace,
     trr.failed_locator,
+    trr.artifact_urls,
+    trr.diagnostic_context,
     trr.duration_ms,
     trr.retry_count,
     trr.created_at,
@@ -1185,25 +1187,27 @@ type ListRecentResultsBySpecIDParams struct {
 }
 
 type ListRecentResultsBySpecIDRow struct {
-	ID               uuid.UUID   `json:"id"`
-	TestRunID        uuid.UUID   `json:"test_run_id"`
-	TestSpecID       uuid.UUID   `json:"test_spec_id"`
-	RawOutcome       string      `json:"raw_outcome"`
-	EffectiveOutcome string      `json:"effective_outcome"`
-	StructuralHash   pgtype.Text `json:"structural_hash"`
-	ErrorType        string      `json:"error_type"`
-	ErrorMessage     string      `json:"error_message"`
-	StackTrace       string      `json:"stack_trace"`
-	FailedLocator    string      `json:"failed_locator"`
-	DurationMs       int32       `json:"duration_ms"`
-	RetryCount       int32       `json:"retry_count"`
-	CreatedAt        time.Time   `json:"created_at"`
-	RunType          string      `json:"run_type"`
-	GithubRunID      pgtype.Text `json:"github_run_id"`
-	Branch           string      `json:"branch"`
-	CommitSha        string      `json:"commit_sha"`
-	PrNumber         pgtype.Int4 `json:"pr_number"`
-	CiVerdict        string      `json:"ci_verdict"`
+	ID                uuid.UUID   `json:"id"`
+	TestRunID         uuid.UUID   `json:"test_run_id"`
+	TestSpecID        uuid.UUID   `json:"test_spec_id"`
+	RawOutcome        string      `json:"raw_outcome"`
+	EffectiveOutcome  string      `json:"effective_outcome"`
+	StructuralHash    pgtype.Text `json:"structural_hash"`
+	ErrorType         string      `json:"error_type"`
+	ErrorMessage      string      `json:"error_message"`
+	StackTrace        string      `json:"stack_trace"`
+	FailedLocator     string      `json:"failed_locator"`
+	ArtifactUrls      []byte      `json:"artifact_urls"`
+	DiagnosticContext []byte      `json:"diagnostic_context"`
+	DurationMs        int32       `json:"duration_ms"`
+	RetryCount        int32       `json:"retry_count"`
+	CreatedAt         time.Time   `json:"created_at"`
+	RunType           string      `json:"run_type"`
+	GithubRunID       pgtype.Text `json:"github_run_id"`
+	Branch            string      `json:"branch"`
+	CommitSha         string      `json:"commit_sha"`
+	PrNumber          pgtype.Int4 `json:"pr_number"`
+	CiVerdict         string      `json:"ci_verdict"`
 }
 
 func (q *Queries) ListRecentResultsBySpecID(ctx context.Context, arg ListRecentResultsBySpecIDParams) ([]ListRecentResultsBySpecIDRow, error) {
@@ -1226,6 +1230,8 @@ func (q *Queries) ListRecentResultsBySpecID(ctx context.Context, arg ListRecentR
 			&i.ErrorMessage,
 			&i.StackTrace,
 			&i.FailedLocator,
+			&i.ArtifactUrls,
+			&i.DiagnosticContext,
 			&i.DurationMs,
 			&i.RetryCount,
 			&i.CreatedAt,
