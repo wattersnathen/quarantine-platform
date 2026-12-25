@@ -205,6 +205,7 @@ type QuarantineRecord struct {
 	SlaNotifiedTier   int16       `json:"sla_notified_tier"`
 	SlaLastNotifiedAt *time.Time  `json:"sla_last_notified_at"`
 	SlaDeliveryStatus string      `json:"sla_delivery_status"`
+	FixPrUrl          string      `json:"fix_pr_url"`
 }
 
 type Repository struct {
@@ -298,4 +299,20 @@ type TestSpec struct {
 	TestTitle                 string     `json:"test_title"`
 	OwnerSource               string     `json:"owner_source"`
 	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
+}
+
+type TestSpecRename struct {
+	ID               uuid.UUID   `json:"id"`
+	OrgID            uuid.UUID   `json:"org_id"`
+	RepoID           uuid.UUID   `json:"repo_id"`
+	TestSpecID       uuid.UUID   `json:"test_spec_id"`
+	SupersededSpecID *uuid.UUID  `json:"superseded_spec_id"`
+	OldFilePath      string      `json:"old_file_path"`
+	NewFilePath      string      `json:"new_file_path"`
+	OldTestKey       string      `json:"old_test_key"`
+	NewTestKey       string      `json:"new_test_key"`
+	CommitSha        string      `json:"commit_sha"`
+	PrNumber         pgtype.Int4 `json:"pr_number"`
+	Source           string      `json:"source"`
+	CreatedAt        time.Time   `json:"created_at"`
 }

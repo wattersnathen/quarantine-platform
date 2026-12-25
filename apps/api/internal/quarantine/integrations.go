@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/jira"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/slack"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
@@ -165,6 +167,8 @@ func validIntegrationProvider(p string) (string, bool) {
 		return IntegrationProviderSlack, true
 	case IntegrationProviderJira:
 		return IntegrationProviderJira, true
+	case IntegrationProviderGitHub:
+		return IntegrationProviderGitHub, true
 	default:
 		return "", false
 	}
@@ -241,6 +245,12 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		if err := jira.ValidateBaseURL(baseURL, allowLoopback); err != nil {
 			return IntegrationConfigDTO{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
 		}
+	case IntegrationProviderGitHub:
+		if baseURL != "" {
+			if err := github.ValidateAPIBaseURL(baseURL, allowLoopback); err != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: %s", ErrValidation, err.Error())
+			}
+		}
 	}
 
 	settingsBytes := []byte("{}")
@@ -291,6 +301,11 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		if strings.TrimSpace(jCfg.ProjectKey) == "" {
 			return IntegrationConfigDTO{}, fmt.Errorf("%w: jira settings.project_key is required", ErrValidation)
 		}
+	case IntegrationProviderGitHub:
+		var gCfg GitHubWebhookSettings
+		if err := json.Unmarshal(settingsBytes, &gCfg); err != nil {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: invalid github settings JSON", ErrValidation)
+		}
 	}
 
 	aad := secrets.CredentialAAD(tc.OrgID.String(), provider)
@@ -321,6 +336,7 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 	var (
 		slackCreds       SlackCredentials
 		jiraCreds        JiraCredentials
+		githubCreds      GitHubCredentials
 		verifiedTenantID string
 	)
 
@@ -413,6 +429,62 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 			return IntegrationConfigDTO{}, fmt.Errorf("%w: jira site ownership verification failed", ErrExternalTenantVerificationFailed)
 		}
 		verifiedTenantID = vID
+
+	case IntegrationProviderGitHub:
+		incomingWebhookSecret := strings.TrimSpace(in.Credentials["webhook_secret"])
+		if destinationChanged && incomingWebhookSecret == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: webhook_secret must be explicitly re-supplied when changing external_tenant_id", ErrValidation)
+		}
+		var prev GitHubCredentials
+		if existing != nil && incomingWebhookSecret == "" {
+			dec, dErr := cipher.Decrypt(aad, existing.EncryptedCredentials, existing.KeyVersion)
+			if dErr != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: unable to decrypt existing github credentials for partial update; re-supply webhook_secret", ErrValidation)
+			}
+			if err := json.Unmarshal(dec, &prev); err != nil {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: unable to parse existing github credentials for partial update", ErrValidation)
+			}
+		}
+		githubCreds = GitHubCredentials{
+			WebhookSecret: pickSecret(incomingWebhookSecret, prev.WebhookSecret),
+		}
+		if githubCreds.WebhookSecret == "" {
+			return IntegrationConfigDTO{}, fmt.Errorf("%w: github credentials require webhook_secret", ErrValidation)
+		}
+
+		// CWE-862 anti-squatting ownership check: any numeric external_tenant_id (or any GitHub
+		// webhook config when installation binding is required) MUST match a verified
+		// org_github_installations row owned by tc.OrgID so another org cannot squat an
+		// installation ID and hijack /api/v1/webhooks/github routing.
+		parsedInstallID, parseErr := strconv.ParseInt(extTenantID, 10, 64)
+		requireBoundInstall := parseErr == nil || github.PullRequestClientRequiresInstallationBinding(s.getPullRequestClient())
+		if requireBoundInstall {
+			if parseErr != nil || parsedInstallID <= 0 {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: github external_tenant_id must be a positive bound github_installation_id", ErrExternalTenantVerificationFailed)
+			}
+			var owned bool
+			if err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+				if _, gErr := q.GetOrgGitHubInstallationByID(ctx, sqlcdb.GetOrgGitHubInstallationByIDParams{
+					OrgID:                tc.OrgID,
+					GithubInstallationID: parsedInstallID,
+				}); gErr != nil {
+					if errors.Is(gErr, pgx.ErrNoRows) {
+						return nil
+					}
+					return gErr
+				}
+				owned = true
+				return nil
+			}); err != nil {
+				return IntegrationConfigDTO{}, err
+			}
+			if !owned {
+				return IntegrationConfigDTO{}, fmt.Errorf("%w: github installation %d is not bound to this organization", ErrExternalTenantVerificationFailed, parsedInstallID)
+			}
+			verifiedTenantID = strconv.FormatInt(parsedInstallID, 10)
+		} else {
+			verifiedTenantID = extTenantID
+		}
 	}
 
 	// Step 3: Short locked write transaction re-verifying concurrent partial updates before persisting.
@@ -460,6 +532,22 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 			}
 			var mErr error
 			plaintextCreds, mErr = json.Marshal(jiraCreds)
+			if mErr != nil {
+				return mErr
+			}
+		case IntegrationProviderGitHub:
+			if lockedExisting != nil && existing != nil && !lockedExisting.UpdatedAt.Equal(existing.UpdatedAt) {
+				if strings.TrimSpace(in.Credentials["webhook_secret"]) == "" {
+					if dec, dErr := cipher.Decrypt(aad, lockedExisting.EncryptedCredentials, lockedExisting.KeyVersion); dErr == nil {
+						var latest GitHubCredentials
+						if json.Unmarshal(dec, &latest) == nil && latest.WebhookSecret != "" {
+							githubCreds.WebhookSecret = latest.WebhookSecret
+						}
+					}
+				}
+			}
+			var mErr error
+			plaintextCreds, mErr = json.Marshal(githubCreds)
 			if mErr != nil {
 				return mErr
 			}
@@ -1200,6 +1288,11 @@ func (s *Service) toIntegrationConfigDTO(row sqlcdb.IntegrationConfig) Integrati
 				if json.Unmarshal(dec, &c) == nil {
 					credFlags["email"] = strings.TrimSpace(c.Email) != ""
 					credFlags["api_token"] = strings.TrimSpace(c.APIToken) != ""
+					credFlags["webhook_secret"] = strings.TrimSpace(c.WebhookSecret) != ""
+				}
+			case IntegrationProviderGitHub:
+				var c GitHubCredentials
+				if json.Unmarshal(dec, &c) == nil {
 					credFlags["webhook_secret"] = strings.TrimSpace(c.WebhookSecret) != ""
 				}
 			}

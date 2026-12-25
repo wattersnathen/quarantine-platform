@@ -510,12 +510,14 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 			return err
 		}
 
-		// For link_fix_pr, bind the PR URL strictly to this repository's GitHub pull request path
-		// so operators/agents cannot attach arbitrary unrelated URLs or another repository's PR.
+		// For link_fix_pr, bind & canonicalize the PR URL strictly to this repository's GitHub pull request path
+		// so operators/agents cannot attach arbitrary unrelated URLs or trailing-slash mismatches.
 		if in.Action == DriftActionLinkFixPR {
-			if err := validateRepoFixPRURL(fixPRURL, repoRow.GithubFullName); err != nil {
+			canonicalPR, err := normalizeRepoFixPRURL(fixPRURL, repoRow.GithubFullName)
+			if err != nil {
 				return fmt.Errorf("%w: fix_pr_url %v", ErrValidation, err)
 			}
+			fixPRURL = canonicalPR
 		}
 
 		// Ensure state machine path DRIFT_DETECTED -> DIAGNOSING -> <target> is always respected.
@@ -609,6 +611,15 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 				ExcludeID:          &inc.ID,
 			}); err != nil {
 				return err
+			}
+			if in.Action == DriftActionLinkFixPR && fixPRURL != "" {
+				if _, err := q.UpdateQuarantineFixPRURL(ctx, sqlcdb.UpdateQuarantineFixPRURLParams{
+					OrgID:    tc.OrgID,
+					ID:       rec.ID,
+					FixPrUrl: fixPRURL,
+				}); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -941,34 +952,39 @@ func validateHTTPSURL(raw string) error {
 	return nil
 }
 
-// validateRepoFixPRURL ensures fix_pr_url points to a pull request on this exact repository
-// (https://github.com/{owner}/{repo}/pull/{number}) with no query/fragment/credentials.
-func validateRepoFixPRURL(raw, repoFullName string) error {
+// normalizeRepoFixPRURL ensures fix_pr_url points to a pull request on this exact repository
+// (https://github.com/{owner}/{repo}/pull/{number}) with no query/fragment/credentials,
+// returning the canonical URL (no trailing slash, normalized PR integer).
+func normalizeRepoFixPRURL(raw, repoFullName string) (string, error) {
 	if err := validateHTTPSURL(raw); err != nil {
-		return err
+		return "", err
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return errors.New("must be a valid URL")
+		return "", errors.New("must be a valid URL")
 	}
 	if !strings.EqualFold(u.Hostname(), "github.com") || u.Port() != "" {
-		return errors.New("must point to https://github.com")
+		return "", errors.New("must point to https://github.com")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("must not include query parameters or fragments")
+		return "", errors.New("must not include query parameters or fragments")
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	if len(parts) != 4 || !strings.EqualFold(parts[2], "pull") {
-		return errors.New("must match https://github.com/<owner>/<repo>/pull/<number>")
+		return "", errors.New("must match https://github.com/<owner>/<repo>/pull/<number>")
 	}
 	prNum, err := strconv.Atoi(parts[3])
 	if err != nil || prNum <= 0 {
-		return errors.New("must end with a positive pull request number")
+		return "", errors.New("must end with a positive pull request number")
 	}
 	expectedRepo := strings.TrimSpace(repoFullName)
 	actualRepo := parts[0] + "/" + parts[1]
 	if expectedRepo != "" && !strings.EqualFold(actualRepo, expectedRepo) {
-		return fmt.Errorf("must reference repository %q (got %q)", expectedRepo, actualRepo)
+		return "", fmt.Errorf("must reference repository %q (got %q)", expectedRepo, actualRepo)
 	}
-	return nil
+	canonRepo := actualRepo
+	if expectedRepo != "" {
+		canonRepo = expectedRepo
+	}
+	return fmt.Sprintf("https://github.com/%s/pull/%d", canonRepo, prNum), nil
 }

@@ -292,6 +292,7 @@ func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request)
 		EnforcementMode *string         `json:"enforcement_mode"`
 		ReasonSummary   *string         `json:"reason_summary"`
 		OwnerHandle     *string         `json:"owner_handle"`
+		FixPRURL        *string         `json:"fix_pr_url"`
 		AppendFailure   *failurePayload `json:"append_failure"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -326,6 +327,7 @@ func (h *handler) handleUpdateQuarantine(w http.ResponseWriter, r *http.Request)
 		EnforcementMode: req.EnforcementMode,
 		ReasonSummary:   req.ReasonSummary,
 		OwnerHandle:     req.OwnerHandle,
+		FixPRURL:        req.FixPRURL,
 		AppendFailure:   appendFail,
 	})
 	if err != nil {
@@ -526,10 +528,12 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "integration_encryption_unconfigured", err.Error())
 	case errors.Is(err, github.ErrOwnershipUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "ownership_unconfigured", err.Error())
+	case errors.Is(err, github.ErrPullRequestClientUnconfigured):
+		writeError(w, http.StatusServiceUnavailable, "pull_request_client_unconfigured", err.Error())
 	case isGitHubDispatchError(err):
 		var de *github.DispatchError
 		_ = errors.As(err, &de)
-		if de.StatusCode == http.StatusForbidden {
+		if de.StatusCode == http.StatusForbidden && !de.Retryable {
 			writeError(w, http.StatusForbidden, "github_forbidden", "GitHub credentials are not authorized for this repository")
 		} else {
 			writeError(w, http.StatusBadGateway, "github_upstream_error", "GitHub API request failed")

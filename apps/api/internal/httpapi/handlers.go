@@ -22,9 +22,10 @@ import (
 )
 
 type handler struct {
-	pool                     *pgxpool.Pool
-	qSvc                     *quarantine.Service
-	slackGlobalSigningSecret string
+	pool                      *pgxpool.Pool
+	qSvc                      *quarantine.Service
+	slackGlobalSigningSecret  string
+	githubGlobalWebhookSecret string
 }
 
 type organizationDTO struct {

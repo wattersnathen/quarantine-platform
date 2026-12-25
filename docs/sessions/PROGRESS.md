@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics (`3A` Done; Next: `3B — Rename Resilience & Multi-Runner Parsers`)
-- **Next Recommended Slice**: `3B — Rename Resilience & Multi-Runner Parsers`
+- **Active Phase**: Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics (`3B` Done; Next: `3C — Analytics Dashboard + Phase 3 Checkpoint`)
+- **Next Recommended Slice**: `3C — Analytics Dashboard + Phase 3 Checkpoint`
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`
 
 ---
@@ -25,7 +25,7 @@
 
 ### Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics
 - [x] **`3A` — Ownership, Budgets & SLA Sweeps**: `CODEOWNERS` + `git blame` resolver, layered policy engine (`platform_default` → `org_policy` → `repo_config`/optional `quarantine.yaml` → `spec_override` with hard-limit clamping & provenance audit), River periodic SLA escalation sweeps & stale-spec `RETIRED` transitions.
-- [ ] **`3B` — Rename Resilience & Multi-Runner Parsers**: PR-merge `git diff --find-renames` `test_key` migration, PR-merge → Burn-In loop, additional `qctl` parsers (`ctrf`, `go-test-json`, `xcresult`).
+- [x] **`3B` — Rename Resilience & Multi-Runner Parsers**: PR-merge `git diff --find-renames` `test_key` migration, PR-merge → Burn-In loop, additional `qctl` parsers (`ctrf`, `go-test-json`, `xcresult`).
 - [ ] **`3C` — Analytics Dashboard + Phase 3 Checkpoint**: Multi-tenant CI noise-saved & MTTU analytics endpoints/UI, Phase 3 checkpoint, and `docs/adr/003-state-machine-and-sla-automation.md`.
 
 ### Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance
@@ -36,6 +36,29 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-25
+- **Completed (`3B` — Rename Resilience & Multi-Runner Parsers)**:
+  - Added migration `apps/api/internal/db/migrations/00010_rename_resilience_and_github_webhooks.sql`: extended `integration_configs` and `processed_webhook_events` provider checks to include `'github'`, appended `quarantine_records.fix_pr_url` (+ `org_id`-leading partial index & backfill from resolved `link_fix_pr` drift incidents), added `org_id`-leading `idx_test_specs_org_repo_file_path`, and created append-only `test_spec_renames` (`ENABLE + FORCE ROW LEVEL SECURITY`, `SELECT, INSERT`-only grants for `app_user`).
+  - Added `sqlc` queries (`apps/api/internal/db/queries/renames.sql`) + updated `quarantine.sql` & `sla_ownership.sql` with `fix_pr_url`, regenerated `apps/api/internal/db/sqlc/`, and updated `pkg/api/openapi.yaml` (`v0.9.0`) with `GET/POST /api/v1/repos/{id}/renames`, `POST /api/v1/webhooks/github[/{external_tenant_id}]`, `fix_pr_url` on `QuarantineDetail`/`UpdateQuarantineRequest`, and `ctrf`/`go-test-json`/`xcresult` report formats.
+  - Implemented SSRF-safe, redirect-blocking GitHub PR files & webhook signature package (`apps/api/internal/integrations/github/pull_requests.go` + unit tests): raw-body `X-Hub-Signature-256` verification (`VerifyWebhookSignature`), paginated `ListPullRequestFiles` (`pull_requests: read` per-installation tokens via `AppInstallationTokenProvider` or dedicated single-org `GITHUB_PR_TOKEN` + `GITHUB_PR_ALLOWED_ORG_ID` — never silently expanding `GITHUB_OWNERSHIP_TOKEN`), and fail-closed `UnconfiguredPullRequestClient`.
+  - Implemented server-authoritative rename resilience & PR-merge Burn-In domain logic (`apps/api/internal/quarantine/renames.go`, `integrations.go`, `service.go`, `drift.go`, `httpapi/rename_handlers.go`):
+    - `POST/GET /api/v1/repos/{id}/renames`: locks `repositories` -> all affected `test_specs` in deterministic `ORDER BY id ASC FOR UPDATE` order, stages simultaneous chained (`a->b, b->c`) and swap (`a<->b`) renames via temporary staging keys (`rename-staging:<id>`), supersedes colliding `HEALTHY`/`RETIRED` target rows to `RETIRED` with `superseded:<id>` keys (zero `DELETE`, Invariant #10), preserves active-on-active collisions as non-destructive conflicts, and writes `test_spec_renames` + `spec.renamed` `domain_events` atomically.
+    - `PUT /api/v1/integrations/github` with CWE-862 anti-squatting ownership verification against `org_github_installations` + HTTPS `base_url` validation.
+    - `POST /api/v1/webhooks/github[/{external_tenant_id}]`: verifies raw-body HMAC-SHA256 BEFORE parsing JSON (Invariant #19), enforces installation parity with registered repo & global-secret constant-time parity (Invariant #23), fetches merged PR files strictly outside DB transactions (Invariant #12), deduplicates deliveries atomically in `processed_webhook_events`, migrates renamed spec paths BEFORE matching Burn-In targets (so `workflow_dispatch` uses the post-rename path!), canonicalizes `fix_pr_url` (stripping trailing slashes/leading zeros), and transitions matched `QUARANTINED`/`DIAGNOSING`/`CANDIDATE_RECOVERY` specs through the centralized state machine into `CANDIDATE_RECOVERY` + transactional River `BURN_IN` dispatch (never directly to `HEALTHY`, Invariants #8, #9, #14).
+  - Implemented multi-runner parsers in `pkg/report/` (`ctrf.go`, `gotest.go`, `xcresult.go`, `types.go`, `multirunner_test.go`):
+    - `ctrf`: Common Test Report Format JSON (both string & array `suite` forms, `retries > 0` on `passed` -> `OutcomeFlaky`, bounded duration clamping).
+    - `go-test-json`: `go test -json` NDJSON streaming with deterministic package-level `FilePath` (100% identical `test_key` across pass & fail), smart parent rollup omission (`hasFailedSubtest` so parent `t.Log` setup never breaks subtest quarantine masking while standalone parent cleanup failures are preserved), and package `build-fail` -> `RunError`.
+    - `xcresult`: supports both modern Xcode 16+ `testNodes` JSON and legacy `summaries._values` JSON with deterministic `<Target>/<Suite>` `FilePath` stability across pass & fail and repetition/timeout handling.
+  - Wired all 5 formats (`playwright-json`, `junit`, `ctrf`, `go-test-json`, `xcresult`) + `qctl migrate-renames` (`git diff --name-status -M --find-renames -z`, flag-injection guard, 500-pair batching) into `packages/qctl` and `packages/gha-action/action.yml`, including `go-test-json` optional empty `--report-path` stdout capture and safe repeat `.xcresult` bundle directory cleanup.
+  - Added full `testcontainers-go` + `httptest.NewServer` + River integration tests (`apps/api/test/integration/rename_and_multirunner_test.go`, updated `rls_isolation_test.go`); executed fresh read-only `Adversarial PR Auditor` review and resolved every confirmed finding (H1–H5, M6–M7, L8) with targeted regression tests; verified `gofmt`, `go vet ./...`, and `go test -race -count=1 ./...` 100% green.
+- **Gotchas / Edge Cases Discovered**:
+  - **Simultaneous chained & swap renames (`[a->b, b->c]`, `[a<->b]`)**: Applying rename pairs sequentially one-by-one causes `a->b` to collide with `b` and then `b->c` to pick up and double-migrate `a` onto `c`. Pre-locking all source + target specs in canonical `ORDER BY id ASC FOR UPDATE` order and staging moving specs to temporary `rename-staging:<spec_id>` keys before writing final `(new_file_path, new_test_key)` makes simultaneous chains/swaps atomic and deadlock-free.
+  - **Pass/fail `test_key` stability for Go & Xcode runners**: `go test -json` and Xcode `xcresulttool` only emit source filenames (`foo_test.go:42` / `FooTests.swift:42`) on *failing* tests, omitting them on passing tests. Setting `FilePath` deterministically from Go package path / `<Target>/<Suite>` (and keeping source file:line in `StackTrace` / `DiagnosticContext`) guarantees identical `test_key` across fail and pass so recovery counters and Burn-In tallying work reliably.
+  - **Go parent `t.Log` vs. subtest quarantine masking**: When a table-driven Go parent test logs setup info (`t.Log(...)`) and a quarantined subtest fails, Go emits a parent `fail` event. Tracking `hasFailedSubtest` on ancestors omits the synthetic parent rollup so quarantining the subtest cleanly masks CI without suppressing genuine parent-only cleanup failures.
+  - **Host global `commit.gpgsign=true` in temporary git tests**: Tests creating ephemeral `git` repos should pass `-c commit.gpgsign=false -c tag.gpgsign=false` so host SSH/GPG signing config never breaks hermetic test execution.
+- **Next Session Prompt Suggestion**: *"Start Slice 3C from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`3A`) Summary
 - **Date**: 2026-12-25
 - **Completed (`3A` — Ownership, Budgets & SLA Sweeps)**:
   - Added migration `apps/api/internal/db/migrations/00009_ownership_policy_sla.sql`: appended `repositories.quarantine_yaml_{sha,synced_at,error}`, `test_specs.{owner_source,last_seen_on_default_branch_at}` (with `org_id`-leading partial index `idx_test_specs_org_stale_retire`), and `quarantine_records.{owner_source,sla_notified_tier,sla_last_notified_at}` (with `org_id`-leading partial index `idx_quarantine_records_org_sla_tier`), preserving `FORCE ROW LEVEL SECURITY` and zero `DELETE` privileges on history tables.

@@ -31,6 +31,8 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		os.Exit(runCmd(os.Args[2:]))
+	case "migrate-renames":
+		os.Exit(migrateRenamesCmd(os.Args[2:]))
 	case "version", "--version", "-v":
 		fmt.Printf("qctl %s\n", version)
 		os.Exit(0)
@@ -49,6 +51,7 @@ func printRootUsage() {
 
 Usage:
   qctl run [flags] -- <test command...>
+  qctl migrate-renames [flags]
   qctl version
 
 Examples:
@@ -71,7 +74,7 @@ func runCmd(args []string) int {
 	// Never embed live secrets into flag DefValue so --help / usage output never prints credentials.
 	apiKey := fs.String("api-key", "", "Scoped CI API key (env: QUARANTINE_API_KEY)")
 	repoIDStr := fs.String("repo-id", envOrDefault("QUARANTINE_REPO_ID", ""), "Repository UUID (env: QUARANTINE_REPO_ID)")
-	reportFormat := fs.String("report-format", envOrDefault("QUARANTINE_REPORT_FORMAT", "playwright-json"), "Report format: playwright-json | junit")
+	reportFormat := fs.String("report-format", envOrDefault("QUARANTINE_REPORT_FORMAT", "playwright-json"), "Report format: playwright-json | junit | ctrf | go-test-json | xcresult")
 	reportPath := fs.String("report-path", envOrDefault("QUARANTINE_REPORT_PATH", ""), "Path to test runner report file")
 	suite := fs.String("suite", envOrDefault("QUARANTINE_SUITE", runner.DefaultSuite), "Logical test suite name")
 	runType := fs.String("run-type", envOrDefault("QUARANTINE_RUN_TYPE", runner.DefaultRunType), "Run type: ci | quarantine_rerun | burn_in | diagnose")
@@ -194,6 +197,78 @@ func runCmd(args []string) int {
 		return 1
 	}
 	return outcome.ExitCode
+}
+
+func migrateRenamesCmd(args []string) int {
+	fs := flag.NewFlagSet("migrate-renames", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	apiURL := fs.String("api-url", envOrDefault("QUARANTINE_API_URL", ""), "Quarantine Platform API base URL (env: QUARANTINE_API_URL)")
+	apiKey := fs.String("api-key", "", "Scoped API key (env: QUARANTINE_API_KEY)")
+	repoIDStr := fs.String("repo-id", envOrDefault("QUARANTINE_REPO_ID", ""), "Repository UUID (env: QUARANTINE_REPO_ID)")
+	baseRef := fs.String("base-ref", envOrDefault("QUARANTINE_BASE_REF", "HEAD~1"), "Git base ref for git diff --find-renames")
+	headRef := fs.String("head-ref", envOrDefault("QUARANTINE_HEAD_REF", "HEAD"), "Git head ref for git diff --find-renames")
+	commitSHA := fs.String("commit-sha", envOrDefault("QUARANTINE_COMMIT_SHA", os.Getenv("GITHUB_SHA")), "Optional git commit SHA to record on rename audit entries")
+	prNumberStr := fs.String("pr-number", detectPRNumber(), "Optional pull request number")
+	workDir := fs.String("dir", "", "Git repository working directory (defaults to current directory)")
+	apiTimeout := fs.Duration("api-timeout", envDurationOrDefault("QUARANTINE_API_TIMEOUT", runner.DefaultAPITimeout), "Strict timeout for platform API request")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	resolvedAPIKey := strings.TrimSpace(*apiKey)
+	if resolvedAPIKey == "" {
+		resolvedAPIKey = envOrDefault("QUARANTINE_API_KEY", "")
+	}
+	repoID, err := uuid.Parse(strings.TrimSpace(*repoIDStr))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "qctl migrate-renames: invalid --repo-id %q: %v\n", *repoIDStr, err)
+		return 2
+	}
+
+	var prNum *int32
+	if trimmed := strings.TrimSpace(*prNumberStr); trimmed != "" {
+		n, err := strconv.ParseInt(trimmed, 10, 32)
+		if err != nil || n <= 0 {
+			fmt.Fprintf(os.Stderr, "qctl migrate-renames: invalid --pr-number %q\n", trimmed)
+			return 2
+		}
+		v := int32(n)
+		prNum = &v
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := runner.MigrateRenames(ctx, runner.MigrateRenamesConfig{
+		APIURL:     *apiURL,
+		APIKey:     resolvedAPIKey,
+		RepoID:     repoID,
+		WorkDir:    *workDir,
+		BaseRef:    *baseRef,
+		HeadRef:    *headRef,
+		CommitSHA:  *commitSHA,
+		PRNumber:   prNum,
+		APITimeout: *apiTimeout,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "qctl migrate-renames: %v\n", err)
+		return 1
+	}
+	if len(res.DetectedRenames) == 0 {
+		fmt.Println("[qctl] no file renames detected via git diff --find-renames")
+		return 0
+	}
+	migratedCount := 0
+	conflictCount := 0
+	if res.Response != nil {
+		migratedCount = len(res.Response.Migrated)
+		conflictCount = len(res.Response.Conflicts)
+	}
+	fmt.Printf("[qctl] detected %d file rename(s); migrated %d spec(s), %d conflict(s)\n",
+		len(res.DetectedRenames), migratedCount, conflictCount)
+	return 0
 }
 
 func envOrDefault(key, fallback string) string {
