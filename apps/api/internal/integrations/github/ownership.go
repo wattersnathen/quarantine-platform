@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	maxOwnershipResponseBytes = 1 << 20 // 1 MiB cap on GitHub Contents/Commits responses
+	// Cap GitHub Contents/Commits responses at 5 MiB (sufficient for GitHub's 3 MB base64-encoded CODEOWNERS).
+	maxOwnershipResponseBytes = 5 << 20
 )
 
 var (
@@ -90,9 +91,11 @@ type OwnershipClientConfig struct {
 	// TokenProvider overrides Token/AllowedOrgID when using per-installation GitHub App tokens.
 	TokenProvider TokenProvider
 
-	// Token + AllowedOrgID bind a single-org static token strictly to one organization (CWE-862).
+	// Token + AllowedOrgID (+ optional AllowedRepos) bind a single-org static token strictly
+	// to one organization and optional repository allowlist (CWE-862).
 	Token        string
 	AllowedOrgID uuid.UUID
+	AllowedRepos []string
 
 	// AllowAnyOrgForTest permits integration tests with multiple seeded orgs to share a stub server.
 	// MUST NEVER be enabled in production server wiring.
@@ -131,6 +134,7 @@ func NewHTTPOwnershipClient(cfg OwnershipClientConfig) *HTTPOwnershipClient {
 		tp = &StaticScopedTokenProvider{
 			Token:              strings.TrimSpace(cfg.Token),
 			AllowedOrgID:       cfg.AllowedOrgID,
+			AllowedRepos:       cfg.AllowedRepos,
 			AllowAnyOrgForTest: cfg.AllowAnyOrgForTest,
 		}
 		requireInstallation = cfg.AllowAnyOrgForTest
@@ -181,7 +185,11 @@ func (c *HTTPOwnershipClient) ResolveOwnership(ctx context.Context, req Ownershi
 		if !found {
 			continue
 		}
-		match := ownership.ParseCodeowners(content).Match(filePath)
+		co, parseErr := ownership.ParseCodeowners(content)
+		if parseErr != nil {
+			return OwnershipResult{}, &DispatchError{Retryable: false, Message: parseErr.Error()}
+		}
+		match := co.Match(filePath)
 		if match.Matched {
 			return OwnershipResult{
 				Resolved:    true,
@@ -330,14 +338,28 @@ func (c *HTTPOwnershipClient) doGET(ctx context.Context, token, endpoint string)
 		if errors.Is(err, errOwnershipSSRFBlocked) {
 			return nil, 0, &DispatchError{Retryable: false, Message: "github ownership connection to non-public IP blocked"}
 		}
-		if errors.Is(err, context.Canceled) {
-			return nil, 0, &DispatchError{Retryable: false, Message: "github ownership request canceled"}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, fmt.Errorf("github ownership request canceled: %w", err)
 		}
-		return nil, 0, &DispatchError{Retryable: true, Message: err.Error()}
+		return nil, 0, &DispatchError{Retryable: true, Message: "github ownership transport request failed"}
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxOwnershipResponseBytes))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOwnershipResponseBytes+1))
+	if readErr != nil {
+		return nil, resp.StatusCode, &DispatchError{
+			StatusCode: resp.StatusCode,
+			Retryable:  true,
+			Message:    "failed reading github ownership API response body",
+		}
+	}
+	if len(body) > maxOwnershipResponseBytes {
+		return nil, resp.StatusCode, &DispatchError{
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			Message:    "github ownership API response exceeds maximum supported size",
+		}
+	}
 	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 		return body, resp.StatusCode, nil
 	}

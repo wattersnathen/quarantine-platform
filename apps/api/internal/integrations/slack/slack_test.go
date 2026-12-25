@@ -184,6 +184,9 @@ func TestBuildSLABreachCard_EscapesAndRendersTier(t *testing.T) {
 	if fallback == "" || len(blocks) != 3 {
 		t.Fatalf("expected 3 blocks and non-empty fallback, got %d (%q)", len(blocks), fallback)
 	}
+	if containsRawLink(fallback) {
+		t.Fatalf("expected mrkdwn characters escaped in SLA breach fallback text, got: %s", fallback)
+	}
 	section := blocks[1]["text"].(map[string]any)["text"].(string)
 	if containsRawLink(section) {
 		t.Fatalf("expected mrkdwn characters escaped in SLA breach card, got: %s", section)

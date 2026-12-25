@@ -115,14 +115,37 @@ func main() {
 			Token:        ghToken,
 			AllowedOrgID: allowedOrgID,
 		})
-		ownershipClient = github.NewHTTPOwnershipClient(github.OwnershipClientConfig{
-			BaseURL:      ghAPIURL,
-			Token:        ghToken,
-			AllowedOrgID: allowedOrgID,
-		})
-		logger.Info("github single-org workflow_dispatch & ownership clients enabled", "allowed_org_id", allowedOrgID)
+		logger.Info("github single-org workflow_dispatch client enabled", "allowed_org_id", allowedOrgID)
 	} else {
-		logger.Warn("no GitHub credentials configured; dispatch and ownership jobs will fail closed until configured")
+		logger.Warn("no GitHub workflow_dispatch credentials configured; dispatch jobs will fail closed until configured")
+	}
+
+	// Dedicated static ownership token (never silently expands GITHUB_DISPATCH_TOKEN to read repo contents).
+	// GitHub App installations above automatically authorize per-repo contents:read via org_github_installations.
+	if !github.OwnershipClientConfigured(ownershipClient) {
+		if ownToken := strings.TrimSpace(os.Getenv("GITHUB_OWNERSHIP_TOKEN")); ownToken != "" {
+			rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_OWNERSHIP_ALLOWED_ORG_ID"))
+			allowedOrgID, err := uuid.Parse(rawOrgID)
+			if err != nil || allowedOrgID == uuid.Nil {
+				logger.Error("GITHUB_OWNERSHIP_TOKEN requires a valid GITHUB_OWNERSHIP_ALLOWED_ORG_ID UUID")
+				os.Exit(1)
+			}
+			var allowedRepos []string
+			if rawRepos := strings.TrimSpace(os.Getenv("GITHUB_OWNERSHIP_ALLOWED_REPOS")); rawRepos != "" {
+				for _, part := range strings.Split(rawRepos, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						allowedRepos = append(allowedRepos, trimmed)
+					}
+				}
+			}
+			ownershipClient = github.NewHTTPOwnershipClient(github.OwnershipClientConfig{
+				BaseURL:      ghAPIURL,
+				Token:        ownToken,
+				AllowedOrgID: allowedOrgID,
+				AllowedRepos: allowedRepos,
+			})
+			logger.Info("github single-org ownership client enabled", "allowed_org_id", allowedOrgID, "allowed_repo_count", len(allowedRepos))
+		}
 	}
 
 	// Configure optional Stage 2 Drift Engine (Gemini REST adapter, HTTPS-enforced per CWE-319).

@@ -1,9 +1,8 @@
 package ownership
 
 import (
-	"path"
+	"errors"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -11,9 +10,19 @@ const (
 	SourceCodeowners = "codeowners"
 	SourceGitBlame   = "git_blame"
 
-	maxCodeownersBytes = 512 * 1024 // 512 KiB safety cap
-	maxPatternLength   = 512        // Bound glob segment DP allocation (CWE-400)
+	// GitHub CODEOWNERS hard file limit is 3 MB; never silently truncate rules (which would
+	// drop winning last-match rules at the bottom of the file).
+	MaxCodeownersBytes = 3 * 1024 * 1024
+	maxCodeownersRules = 5000
+	maxPatternLength   = 512
+	maxTargetPathBytes = 4096
+	maxPathSegments    = 64
+	maxTotalMatchCells = 1_000_000 // CWE-400 total DP work budget across all rules per Match call
 )
+
+// ErrCodeownersTooLarge is returned when a CODEOWNERS file exceeds GitHub's supported size cap
+// or rule budget so callers never silently resolve ownership from a truncated rule prefix.
+var ErrCodeownersTooLarge = errors.New("CODEOWNERS file exceeds maximum supported size or rule count")
 
 // Rule represents one parsed CODEOWNERS pattern -> owners entry.
 type Rule struct {
@@ -36,23 +45,17 @@ type MatchResult struct {
 }
 
 // ParseCodeowners parses GitHub CODEOWNERS file content according to GitHub's syntax:
-// - blank lines and `#` comment lines are ignored (and inline `#` comments stripped),
-// - escaped spaces (`\ `) inside patterns are supported,
-// - last matching rule wins, and a matching rule with zero owners clears ownership.
-func ParseCodeowners(raw string) Codeowners {
-	if len(raw) > maxCodeownersBytes {
-		cut := maxCodeownersBytes
-		for cut > 0 && !utf8.RuneStart(raw[cut]) {
-			cut--
-		}
-		raw = raw[:cut]
-		// Drop any partially truncated trailing line so we never persist half an owner handle.
-		if lastNL := strings.LastIndexByte(raw, '\n'); lastNL >= 0 {
-			raw = raw[:lastNL]
-		}
+//   - blank lines, `#` comments, and section headers (`[Section]`) are ignored,
+//   - escaped spaces (`\ `) inside patterns are supported,
+//   - unsupported GitHub CODEOWNERS syntax (bracket character ranges `[a-z]`, negation `!`,
+//     brace expansion `{a,b}`) is ignored per GitHub docs,
+//   - oversized files return ErrCodeownersTooLarge instead of silently dropping trailing rules.
+func ParseCodeowners(raw string) (Codeowners, error) {
+	if len(raw) > MaxCodeownersBytes {
+		return Codeowners{}, ErrCodeownersTooLarge
 	}
 	lines := strings.Split(raw, "\n")
-	rules := make([]Rule, 0, len(lines))
+	rules := make([]Rule, 0, min(len(lines), maxCodeownersRules))
 
 	for _, line := range lines {
 		line = strings.TrimRight(line, "\r")
@@ -69,6 +72,12 @@ func ParseCodeowners(raw string) Codeowners {
 		if pattern == "" || len(pattern) > maxPatternLength {
 			continue
 		}
+		if hasUnsupportedCodeownersSyntax(pattern) {
+			continue
+		}
+		if len(rules) >= maxCodeownersRules {
+			return Codeowners{}, ErrCodeownersTooLarge
+		}
 
 		owners := parseOwners(rest)
 		rules = append(rules, Rule{
@@ -77,19 +86,30 @@ func ParseCodeowners(raw string) Codeowners {
 		})
 	}
 
-	return Codeowners{Rules: rules}
+	return Codeowners{Rules: rules}, nil
 }
 
-// Match evaluates filePath against all CODEOWNERS rules using GitHub's last-match-wins precedence.
+// Match evaluates filePath against all CODEOWNERS rules using GitHub's last-match-wins precedence,
+// enforcing strict target path and total matching-work budgets (CWE-400).
 func (c Codeowners) Match(filePath string) MatchResult {
 	norm := normalizePath(filePath)
-	if norm == "" {
+	if norm == "" || len(norm) > maxTargetPathBytes {
+		return MatchResult{}
+	}
+	fileSegs := strings.Split(norm, "/")
+	if len(fileSegs) > maxPathSegments {
 		return MatchResult{}
 	}
 
+	remainingBudget := maxTotalMatchCells
 	var matched *Rule
 	for i := range c.Rules {
-		if matchCodeownersPattern(c.Rules[i].Pattern, norm) {
+		if remainingBudget <= 0 {
+			break
+		}
+		ok, cost := matchCodeownersPattern(c.Rules[i].Pattern, fileSegs, remainingBudget)
+		remainingBudget -= cost
+		if ok {
 			matched = &c.Rules[i]
 		}
 	}
@@ -108,6 +128,15 @@ func (c Codeowners) Match(filePath string) MatchResult {
 		OwnerHandle: ownerHandle,
 		OwnerTeam:   ownerTeam,
 	}
+}
+
+// hasUnsupportedCodeownersSyntax rejects patterns using syntax explicitly unsupported by
+// GitHub CODEOWNERS: negation (`!`), character ranges (`[...]` / `]`), and brace expansion (`{...}`).
+func hasUnsupportedCodeownersSyntax(pattern string) bool {
+	if strings.HasPrefix(pattern, "!") {
+		return true
+	}
+	return strings.ContainsAny(pattern, "[]{}")
 }
 
 func splitHandleAndTeam(owners []string) (handle string, team string) {
@@ -132,9 +161,6 @@ func splitHandleAndTeam(owners []string) (handle string, team string) {
 	return handle, team
 }
 
-// isSectionHeader recognizes GitHub CODEOWNERS section headers such as
-// `[Checkout]`, `^[Payments][2] @org/team`, while NOT swallowing valid glob
-// character-class patterns like `[a-z]*.spec.ts @alice`.
 func isSectionHeader(trimmed string) bool {
 	s := strings.TrimPrefix(trimmed, "^")
 	if !strings.HasPrefix(s, "[") {
@@ -163,7 +189,6 @@ func splitPatternAndRest(line string) (string, string) {
 			continue
 		}
 		if ch == '#' {
-			// Comment immediately terminates the line.
 			return pat.String(), ""
 		}
 		if ch == ' ' || ch == '\t' {
@@ -179,7 +204,6 @@ func parseOwners(rest string) []string {
 	if rest == "" {
 		return nil
 	}
-	// Strip unescaped inline comment.
 	if idx := strings.Index(rest, "#"); idx >= 0 {
 		rest = rest[:idx]
 	}
@@ -200,16 +224,17 @@ func normalizePath(p string) string {
 	return p
 }
 
-// matchCodeownersPattern implements GitHub CODEOWNERS / gitignore-style path matching:
+// matchCodeownersPattern implements GitHub CODEOWNERS path matching:
 //   - `*` alone matches every file
 //   - leading `/` anchors to repository root
-//   - trailing `/` matches all files inside that directory recursively (requires >=1 child segment)
-//   - internal `/` (other than trailing `/`) anchors to repository root
-//   - pattern without any `/` matches basename or any directory suffix at any depth
+//   - trailing `/` matches all files inside that directory recursively (>=1 child segment)
+//   - internal `/` anchors to repository root
+//   - single-level wildcards (`docs/*`) match ONLY direct children, NOT nested descendants
+//   - literal directory names without trailing slash (`/docs`) also match descendants (`/docs/...`)
 //   - `**` matches zero or more path segments
-func matchCodeownersPattern(pattern, filePath string) bool {
+func matchCodeownersPattern(pattern string, fileSegs []string, budget int) (bool, int) {
 	if pattern == "*" {
-		return true
+		return true, 1
 	}
 
 	dirOnly := strings.HasSuffix(pattern, "/")
@@ -217,51 +242,68 @@ func matchCodeownersPattern(pattern, filePath string) bool {
 	anchored := strings.HasPrefix(cleanPat, "/") || strings.Contains(cleanPat, "/")
 	cleanPat = strings.TrimPrefix(cleanPat, "/")
 	if cleanPat == "" {
-		return false
+		return false, 1
 	}
 
 	patSegs := strings.Split(cleanPat, "/")
+	if len(patSegs) > maxPathSegments {
+		return false, 1
+	}
 	if dirOnly {
-		// Directory patterns must match at least one child segment (e.g. docs/a, NOT a file named docs).
 		patSegs = append(patSegs, "*", "**")
 	}
 
-	fileSegs := strings.Split(filePath, "/")
-
 	if anchored {
-		// Exact match against repo-relative path OR prefix match if pattern names a directory
-		// without trailing slash (GitHub treats `/docs` as matching `/docs/...` too).
-		if matchSegmentsDP(patSegs, fileSegs) {
-			return true
+		ok, cost := matchSegmentsDP(patSegs, fileSegs, budget)
+		if ok {
+			return true, cost
 		}
-		if !dirOnly && patSegs[len(patSegs)-1] != "**" {
-			return matchSegmentsDP(append(append([]string{}, patSegs...), "*", "**"), fileSegs)
+		// Only apply implicit directory prefix recursion to literal directory names (no wildcards in last segment).
+		// Single-level wildcards such as `docs/*` MUST remain non-recursive per GitHub CODEOWNERS spec.
+		lastSeg := patSegs[len(patSegs)-1]
+		if !dirOnly && lastSeg != "**" && !strings.ContainsAny(lastSeg, "*?") {
+			dirRec := make([]string, len(patSegs)+2)
+			copy(dirRec, patSegs)
+			dirRec[len(patSegs)] = "*"
+			dirRec[len(patSegs)+1] = "**"
+			ok2, cost2 := matchSegmentsDP(dirRec, fileSegs, budget-cost)
+			return ok2, cost + cost2
 		}
-		return false
+		return false, cost
 	}
 
 	// Unanchored single-segment pattern: matches at any depth.
-	// E.g. `*.spec.ts` matches `a/b/foo.spec.ts`, and `checkout/` matches `tests/checkout/pay.spec.ts`.
 	if !dirOnly {
-		// Check basename match first, then any directory prefix match.
-		if ok, err := path.Match(cleanPat, fileSegs[len(fileSegs)-1]); err == nil && ok {
-			return true
+		cost := len(fileSegs)
+		if cost > budget {
+			return false, budget
 		}
-		for i := 0; i < len(fileSegs)-1; i++ {
-			if ok, err := path.Match(cleanPat, fileSegs[i]); err == nil && ok {
-				return true
+		if matchGitHubSegment(cleanPat, fileSegs[len(fileSegs)-1]) {
+			return true, cost
+		}
+		// Only match intermediate directory names if pattern has no wildcard (or exact dir name).
+		if !strings.ContainsAny(cleanPat, "*?") {
+			for i := 0; i < len(fileSegs)-1; i++ {
+				if matchGitHubSegment(cleanPat, fileSegs[i]) {
+					return true, cost
+				}
 			}
 		}
-		return false
+		return false, cost
 	}
 
-	// Unanchored directory pattern `docs/` -> matches `**/docs/*/**`.
-	unanchoredDir := append([]string{"**"}, patSegs...)
-	return matchSegmentsDP(unanchoredDir, fileSegs)
+	unanchoredDir := make([]string, len(patSegs)+1)
+	unanchoredDir[0] = "**"
+	copy(unanchoredDir[1:], patSegs)
+	return matchSegmentsDP(unanchoredDir, fileSegs, budget)
 }
 
-func matchSegmentsDP(pat, target []string) bool {
+func matchSegmentsDP(pat, target []string, budget int) (bool, int) {
 	m, n := len(pat), len(target)
+	cells := (m + 1) * (n + 1)
+	if cells > budget {
+		return false, budget
+	}
 	dp := make([][]bool, m+1)
 	for i := range dp {
 		dp[i] = make([]bool, n+1)
@@ -277,10 +319,37 @@ func matchSegmentsDP(pat, target []string) bool {
 		for j := 1; j <= n; j++ {
 			if p == "**" {
 				dp[i][j] = dp[i-1][j] || dp[i][j-1]
-			} else if ok, err := path.Match(p, target[j-1]); err == nil && ok {
+			} else if matchGitHubSegment(p, target[j-1]) {
 				dp[i][j] = dp[i-1][j-1]
 			}
 		}
 	}
-	return dp[m][n]
+	return dp[m][n], cells
+}
+
+// matchGitHubSegment matches a single path segment using ONLY `*` and `?` wildcards
+// (no bracket character ranges per GitHub CODEOWNERS syntax) in O(len(p)*len(s)) worst-case time.
+func matchGitHubSegment(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
 }

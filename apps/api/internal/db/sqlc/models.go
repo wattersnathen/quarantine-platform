@@ -204,6 +204,7 @@ type QuarantineRecord struct {
 	OwnerSource       string      `json:"owner_source"`
 	SlaNotifiedTier   int16       `json:"sla_notified_tier"`
 	SlaLastNotifiedAt *time.Time  `json:"sla_last_notified_at"`
+	SlaDeliveryStatus string      `json:"sla_delivery_status"`
 }
 
 type Repository struct {

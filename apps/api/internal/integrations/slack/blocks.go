@@ -179,7 +179,7 @@ func BuildSLABreachCard(c CardContext) (string, []map[string]any) {
 		dueStr = c.SLADueAt.UTC().Format(time.RFC3339)
 	}
 
-	fallback := fmt.Sprintf("Quarantine SLA Breached (Tier %d — %s): %s (%s)", c.SLATier, role, c.CanonicalName, c.RepoFullName)
+	fallback := fmt.Sprintf("Quarantine SLA Breached (Tier %d — %s): %s (%s)", c.SLATier, escapeMrkdwn(role), escapeMrkdwn(c.CanonicalName), escapeMrkdwn(c.RepoFullName))
 	blocks := []map[string]any{
 		headerBlock(fmt.Sprintf("Quarantine SLA Breached — Tier %d (%s)", c.SLATier, role)),
 		sectionBlock(fmt.Sprintf("*Spec:* %s\n*Repo:* `%s` | *Owner:* `%s` | *Team:* `%s`\n*SLA Due:* `%s`\n*Reason:* %s",

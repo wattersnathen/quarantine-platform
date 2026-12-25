@@ -245,12 +245,32 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 		})
 		if cErr != nil {
 			if errors.Is(cErr, pgx.ErrNoRows) {
+				if job.Args.EventType == "quarantine.sla.breached" && job.Args.SLATier > 0 {
+					if err := q.MarkSLADeliveryStatus(tenantCtx, sqlcdb.MarkSLADeliveryStatusParams{
+						OrgID:             job.Args.OrgID,
+						ID:                job.Args.QuarantineRecordID,
+						SlaNotifiedTier:   job.Args.SLATier,
+						SlaDeliveryStatus: "FAILED",
+					}); err != nil {
+						return err
+					}
+				}
 				skip = true
 				return nil
 			}
 			return cErr
 		}
 		if !cRow.Enabled {
+			if job.Args.EventType == "quarantine.sla.breached" && job.Args.SLATier > 0 {
+				if err := q.MarkSLADeliveryStatus(tenantCtx, sqlcdb.MarkSLADeliveryStatusParams{
+					OrgID:             job.Args.OrgID,
+					ID:                job.Args.QuarantineRecordID,
+					SlaNotifiedTier:   job.Args.SLATier,
+					SlaDeliveryStatus: "FAILED",
+				}); err != nil {
+					return err
+				}
+			}
 			skip = true
 			return nil
 		}
@@ -360,8 +380,24 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 		return nil
 	}
 
+	targetChannel := settings.DefaultChannel
+	if job.Args.EventType == "quarantine.sla.breached" {
+		switch job.Args.SLATier {
+		case SLATierTeam:
+			if ch := strings.TrimSpace(settings.EscalationTeamChannel); ch != "" {
+				targetChannel = ch
+			}
+		case SLATierEM:
+			if ch := strings.TrimSpace(settings.EscalationEMChannel); ch != "" {
+				targetChannel = ch
+			} else if ch := strings.TrimSpace(settings.EscalationTeamChannel); ch != "" {
+				targetChannel = ch
+			}
+		}
+	}
+
 	resp, sendErr := client.PostMessage(ctx, slack.PostMessageRequest{
-		Channel: settings.DefaultChannel,
+		Channel: targetChannel,
 		Text:    fallbackText,
 		Blocks:  blocks,
 	})
@@ -371,7 +407,7 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 		retryable := slack.IsRetryable(sendErr)
 		isFinal := !retryable || job.Attempt >= job.MaxAttempts
 		if isFinal {
-			if dbErr := w.recordNotificationFailure(tenantCtx, tc, job.Args, settings.DefaultChannel, sendErr.Error()); dbErr != nil {
+			if dbErr := w.recordNotificationFailure(tenantCtx, tc, job.Args, targetChannel, sendErr.Error()); dbErr != nil {
 				return dbErr
 			}
 		}
@@ -382,6 +418,16 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 	}
 
 	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if job.Args.EventType == "quarantine.sla.breached" && job.Args.SLATier > 0 {
+			if err := q.MarkSLADeliveryStatus(tenantCtx, sqlcdb.MarkSLADeliveryStatusParams{
+				OrgID:             job.Args.OrgID,
+				ID:                job.Args.QuarantineRecordID,
+				SlaNotifiedTier:   job.Args.SLATier,
+				SlaDeliveryStatus: "DELIVERED",
+			}); err != nil {
+				return err
+			}
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"quarantine_record_id": job.Args.QuarantineRecordID,
 			"event_type":           job.Args.EventType,
@@ -408,6 +454,16 @@ func (w *SlackNotifyWorker) recordNotificationFailure(
 	errMsg string,
 ) error {
 	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if args.EventType == "quarantine.sla.breached" && args.SLATier > 0 {
+			if err := q.MarkSLADeliveryStatus(tenantCtx, sqlcdb.MarkSLADeliveryStatusParams{
+				OrgID:             args.OrgID,
+				ID:                args.QuarantineRecordID,
+				SlaNotifiedTier:   args.SLATier,
+				SlaDeliveryStatus: "FAILED",
+			}); err != nil {
+				return err
+			}
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"quarantine_record_id": args.QuarantineRecordID,
 			"event_type":           args.EventType,

@@ -14,6 +14,7 @@ import (
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 )
 
 // BudgetUtilization reports a repository's current active quarantine debt against its effective cap.
@@ -102,6 +103,9 @@ func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) 
 	ov, err := policy.DecodeStrictJSON(rawJSON, true)
 	if err != nil {
 		return OrganizationPolicyResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ov.ConfigRevision)), "quarantine.yaml@") {
+		return OrganizationPolicyResult{}, fmt.Errorf("%w: config_revision cannot spoof quarantine.yaml@ provenance on organization policy updates", ErrValidation)
 	}
 	encoded, err := json.Marshal(ov)
 	if err != nil {
@@ -370,8 +374,12 @@ func resolveSpecMatchContextTx(ctx context.Context, q *sqlcdb.Queries, orgID, re
 	if strings.TrimSpace(query.FilePath) == "" && strings.TrimSpace(query.Suite) == "" && strings.TrimSpace(query.Variant) == "" {
 		return nil, nil
 	}
+	normPath := ""
+	if trimmed := strings.TrimSpace(query.FilePath); trimmed != "" {
+		normPath = fingerprint.NormalizeFilePath(trimmed)
+	}
 	return &policy.SpecMatchContext{
-		FilePath: strings.TrimSpace(query.FilePath),
+		FilePath: normPath,
 		Suite:    strings.TrimSpace(query.Suite),
 		Variant:  strings.TrimSpace(query.Variant),
 	}, nil

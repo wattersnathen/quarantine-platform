@@ -73,11 +73,22 @@ type ClampedField struct {
 // ResolvedPolicySnapshot is persisted on test_runs.resolved_policy and returned by
 // GET /api/v1/repos/{id}/effective-policy and POST /api/v1/ingest/runs (Invariant #7).
 type ResolvedPolicySnapshot struct {
-	Effective      EffectivePolicy            `json:"effective"`
-	Provenance     map[string]FieldProvenance `json:"provenance"`
-	NonDefaultKeys []string                   `json:"non_default_keys"`
-	Clamped        []ClampedField             `json:"clamped"`
-	ConfigRevision string                     `json:"config_revision,omitempty"`
+	Effective            EffectivePolicy                   `json:"effective"`
+	Provenance           map[string]FieldProvenance        `json:"provenance"`
+	NonDefaultKeys       []string                          `json:"non_default_keys"`
+	Clamped              []ClampedField                    `json:"clamped"`
+	ConfigRevision       string                            `json:"config_revision,omitempty"`
+	SpecOverridesApplied map[string]ResolvedPolicySnapshot `json:"spec_overrides_applied,omitempty"`
+}
+
+// HasSpecOverride reports whether any field in the snapshot came from a spec_override layer.
+func (s ResolvedPolicySnapshot) HasSpecOverride() bool {
+	for _, fp := range s.Provenance {
+		if fp.Source == SourceSpecOverride {
+			return true
+		}
+	}
+	return false
 }
 
 // SpecMatchContext identifies a single spec for evaluating spec_override rules.

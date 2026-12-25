@@ -281,6 +281,26 @@ func TestLayeredPolicyYAMLAndSpecOverrides(t *testing.T) {
 		t.Fatalf("expected 403 for agent updating repo policy, got %d", resp.StatusCode)
 	}
 
+	// 1b. Repository registration enforces the exact same policy publication boundary (no agent bypass, no spoofed YAML revision).
+	resp, _ = h.doJSON(t, http.MethodPost, "/api/v1/repos", agentKeyA, map[string]any{
+		"github_full_name": "acme/agent-policy-bypass",
+		"policy_config": map[string]any{
+			"spec_overrides": []map[string]any{
+				{"file_pattern": "tests/**", "auto_unquarantine_after_burnin": true},
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for agent setting policy_config on POST /repos, got %d", resp.StatusCode)
+	}
+	resp, _ = h.doJSON(t, http.MethodPut, "/api/v1/orgs/current/policy", userKeyA, map[string]any{
+		"config_revision": "quarantine.yaml@fake",
+		"sla_days":        5,
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for reserved quarantine.yaml@ config_revision on PUT /orgs/current/policy, got %d", resp.StatusCode)
+	}
+
 	// 2. Human admin sets org_policy with org hard ceilings.
 	resp, body := h.doJSON(t, http.MethodPut, "/api/v1/orgs/current/policy", userKeyA, map[string]any{
 		"sla_days":                   12,
@@ -353,9 +373,10 @@ spec_overrides:
 		t.Fatalf("unexpected budget snapshot: %+v", repoPolicyResp.Budget)
 	}
 
-	// 4. Spec-aware GET /effective-policy resolves matching spec_override layer with provenance.
+	// 4. Spec-aware GET /effective-policy resolves matching spec_override layer with provenance
+	// (including dot-segment normalization matching persisted spec paths).
 	resp, body = h.doJSON(t, http.MethodGet,
-		fmt.Sprintf("/api/v1/repos/%s/effective-policy?file_path=tests/checkout/pay.spec.ts&suite=web-e2e", repoA),
+		fmt.Sprintf("/api/v1/repos/%s/effective-policy?file_path=tests/./checkout/pay.spec.ts&suite=web-e2e", repoA),
 		userKeyA, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /effective-policy with spec filters failed (%d): %s", resp.StatusCode, string(body))
@@ -691,6 +712,24 @@ func TestOwnershipResolutionCodeownersAndGitBlame(t *testing.T) {
 		t.Fatalf("expected forced resolve-owner to update to @alice (codeowners), got %+v", resolveResp)
 	}
 
+	// Case C2: When CODEOWNERS removes the team and leaves only `@alice`, refreshing clears obsolete automatic owner_team.
+	h.ghOwnerStub.setCodeowners("acme/shop", ".github/CODEOWNERS", "tests/checkout/** @alice\n")
+	resp, body = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/resolve-owner", recA.ID), humanKeyA, map[string]any{"force": false})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh resolve-owner failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var refreshedResp struct {
+		Resolved    bool   `json:"resolved"`
+		OwnerHandle string `json:"owner_handle"`
+		OwnerTeam   string `json:"owner_team"`
+	}
+	if err := json.Unmarshal(body, &refreshedResp); err != nil {
+		t.Fatalf("decode refreshedResp: %v", err)
+	}
+	if !refreshedResp.Resolved || refreshedResp.OwnerHandle != "@alice" || refreshedResp.OwnerTeam != "" {
+		t.Fatalf("expected obsolete automatic owner_team cleared on refresh, got %+v", refreshedResp)
+	}
+
 	// Case D: Cross-tenant negative test & unbound repo installation check (CWE-862).
 	resp, _ = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/resolve-owner", recA.ID), humanKeyB, map[string]any{"force": true})
 	if resp.StatusCode != http.StatusNotFound {
@@ -771,7 +810,9 @@ func TestSLASweepIdempotentTierEscalationAndTenantIsolation(t *testing.T) {
 				"signing_secret": "slack_secret_123",
 			},
 			"settings": map[string]any{
-				"default_channel": tc.ch,
+				"default_channel":         tc.ch,
+				"escalation_team_channel": tc.ch + "_TEAM",
+				"escalation_em_channel":   tc.ch + "_EM",
 			},
 			"enabled": true,
 		})
@@ -860,23 +901,27 @@ func TestSLASweepIdempotentTierEscalationAndTenantIsolation(t *testing.T) {
 	if len(msgs) != 3 {
 		t.Fatalf("expected exactly 3 Slack escalation cards across 2 sweeps (zero duplicates), got %d", len(msgs))
 	}
+	seenChannels := map[string]bool{}
 	for _, m := range msgs {
-		if m.Channel != "C_SLA_A" {
+		if !strings.HasPrefix(m.Channel, "C_SLA_A") {
 			t.Fatalf("cross-tenant Slack leak detected: message sent to channel %q", m.Channel)
 		}
+		seenChannels[m.Channel] = true
+	}
+	if !seenChannels["C_SLA_A"] || !seenChannels["C_SLA_A_TEAM"] || !seenChannels["C_SLA_A_EM"] {
+		t.Fatalf("expected tiered channel routing across Owner/Team/EM channels, got %+v", seenChannels)
 	}
 
-	// Verify DB sla_notified_tier = 1, 2, 3 and domain_events contain policy provenance.
+	// Verify DB sla_notified_tier = 1, 2, 3, sla_delivery_status = DELIVERED, and domain_events contain policy provenance.
 	expectedTiers := []int16{1, 2, 3}
 	for i, id := range recIDs {
 		var tier int16
-		if err := sharedEnv.adminPool.QueryRow(context.Background(),
-			`SELECT sla_notified_tier FROM quarantine_records WHERE id = $1`, id).Scan(&tier); err != nil {
-			t.Fatalf("query sla_notified_tier %d: %v", i, err)
-		}
-		if tier != expectedTiers[i] {
-			t.Fatalf("record %d expected sla_notified_tier=%d, got %d", i, expectedTiers[i], tier)
-		}
+		var deliveryStatus string
+		waitForCondition(t, 5*time.Second, fmt.Sprintf("sla_delivery_status=DELIVERED for record %d", i), func() bool {
+			err := sharedEnv.adminPool.QueryRow(context.Background(),
+				`SELECT sla_notified_tier, sla_delivery_status FROM quarantine_records WHERE id = $1`, id).Scan(&tier, &deliveryStatus)
+			return err == nil && tier == expectedTiers[i] && deliveryStatus == "DELIVERED"
+		})
 
 		var evCount int
 		var payloadBytes []byte
@@ -1006,9 +1051,9 @@ func TestStaleSpecAutoRetirementAndReappearance(t *testing.T) {
 	})
 
 	// Backdate timestamps:
-	// - staleRec: 20 days stale (> 14d repo policy) -> MUST RETIRE
+	// - staleRec: 20 days stale on default branch (> 14d repo policy), even WITH a recent PR last_confirmed_at -> MUST RETIRE (PR failures never block default-branch retirement)
 	// - slowRec: 20 days stale (< 30d spec_override) -> MUST STAY QUARANTINED
-	// - skipActiveRec: quarantined 25 days ago, last_confirmed_at 1 day ago (Heartbeat) -> MUST STAY QUARANTINED
+	// - skipActiveRec: 25 days stale on default branch, skip mode with NO completed HEARTBEAT after last activity -> MUST STAY QUARANTINED (platform skip directive cannot cause false retirement)
 	// - wildcardRec: backdated 20 days, then refreshed by a concrete chromium pass on main -> MUST STAY QUARANTINED
 	now := time.Now().UTC()
 	twentyDaysAgo := now.Add(-20 * 24 * time.Hour)
@@ -1019,14 +1064,14 @@ func TestStaleSpecAutoRetirementAndReappearance(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{`UPDATE test_specs SET created_at = $1, last_seen_at = $1, last_seen_on_default_branch_at = $1 WHERE id = $2`, []any{twentyDaysAgo, staleRec.TestSpecID}},
-		{`UPDATE quarantine_records SET created_at = $1, quarantined_at = $1, last_confirmed_at = $1 WHERE id = $2`, []any{twentyDaysAgo, staleRec.ID}},
+		{`UPDATE test_specs SET created_at = $1, last_seen_at = $2, last_seen_on_default_branch_at = $1 WHERE id = $3`, []any{twentyDaysAgo, oneDayAgo, staleRec.TestSpecID}},
+		{`UPDATE quarantine_records SET created_at = $1, quarantined_at = $1, last_confirmed_at = $2 WHERE id = $3`, []any{twentyDaysAgo, oneDayAgo, staleRec.ID}},
 
 		{`UPDATE test_specs SET created_at = $1, last_seen_at = $1, last_seen_on_default_branch_at = $1 WHERE id = $2`, []any{twentyDaysAgo, slowRec.TestSpecID}},
 		{`UPDATE quarantine_records SET created_at = $1, quarantined_at = $1, last_confirmed_at = $1 WHERE id = $2`, []any{twentyDaysAgo, slowRec.ID}},
 
-		{`UPDATE test_specs SET created_at = $1, last_seen_at = $2, last_seen_on_default_branch_at = $2 WHERE id = $3`, []any{twentyFiveDaysAgo, oneDayAgo, skipActiveRec.TestSpecID}},
-		{`UPDATE quarantine_records SET created_at = $1, quarantined_at = $1, last_confirmed_at = $2 WHERE id = $3`, []any{twentyFiveDaysAgo, oneDayAgo, skipActiveRec.ID}},
+		{`UPDATE test_specs SET created_at = $1, last_seen_at = $1, last_seen_on_default_branch_at = $1 WHERE id = $2`, []any{twentyFiveDaysAgo, skipActiveRec.TestSpecID}},
+		{`UPDATE quarantine_records SET created_at = $1, quarantined_at = $1, last_confirmed_at = $1 WHERE id = $2`, []any{twentyFiveDaysAgo, skipActiveRec.ID}},
 
 		{`UPDATE test_specs SET created_at = $1, last_seen_at = $1, last_seen_on_default_branch_at = $1 WHERE id = $2`, []any{twentyDaysAgo, wildcardRec.TestSpecID}},
 		{`UPDATE quarantine_records SET created_at = $1, quarantined_at = $1, last_confirmed_at = $1 WHERE id = $2`, []any{twentyDaysAgo, wildcardRec.ID}},
@@ -1145,5 +1190,61 @@ func TestStaleSpecAutoRetirementAndReappearance(t *testing.T) {
 	if specDetail.Spec.CurrentState != quarantine.StateHealthy || specDetail.ActiveQuarantine != nil || len(specDetail.QuarantineHistory) != 1 || specDetail.QuarantineHistory[0].Status != quarantine.StateRetired {
 		t.Fatalf("expected restored HEALTHY spec with preserved RETIRED history, got state=%s active=%v history=%d",
 			specDetail.Spec.CurrentState, specDetail.ActiveQuarantine, len(specDetail.QuarantineHistory))
+	}
+
+	// Verify Inline #17: spec_override drift_blocks_ci=false on a drift_blocks_ci=true repo
+	// persists spec_overrides_applied on test_runs.resolved_policy, spec_policy on results, and
+	// resolved_policy on spec.failure.ingested so the audit record fully explains the CI verdict.
+	resp, body = h.doJSON(t, http.MethodPut, fmt.Sprintf("/api/v1/repos/%s/policy", repoA), keyA, map[string]any{
+		"drift_blocks_ci": true,
+		"spec_overrides": []map[string]any{
+			{
+				"file_pattern":    "tests/slow/**",
+				"drift_blocks_ci": false,
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set drift_blocks_ci spec override failed (%d): %s", resp.StatusCode, string(body))
+	}
+	resp, body = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", keyA, map[string]any{
+		"repo_id":    repoA,
+		"run_type":   "ci",
+		"branch":     "pr/spec-policy-provenance",
+		"commit_sha": "prov1234",
+		"observations": []report.TestObservation{
+			{
+				Suite:        "e2e",
+				FilePath:     "tests/slow/keep.spec.ts",
+				TestTitle:    "slow spec with 30d override",
+				RawOutcome:   report.OutcomeFailed,
+				ErrorType:    "AssertionError",
+				ErrorMessage: "brand new drift error message",
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("spec override provenance ingest failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var provIngest quarantine.IngestRunResponse
+	if err := json.Unmarshal(body, &provIngest); err != nil {
+		t.Fatalf("decode provIngest: %v", err)
+	}
+	if provIngest.CIVerdict != quarantine.VerdictPass {
+		t.Fatalf("expected ci_verdict=pass via spec_override drift_blocks_ci=false, got %s", provIngest.CIVerdict)
+	}
+	if len(provIngest.Results) != 1 || provIngest.Results[0].SpecPolicy == nil || provIngest.Results[0].SpecPolicy.Effective.DriftBlocksCI {
+		t.Fatalf("expected spec_policy provenance on IngestResultItem with drift_blocks_ci=false, got %+v", provIngest.Results)
+	}
+	if len(provIngest.ResolvedPolicy.SpecOverridesApplied) == 0 {
+		t.Fatalf("expected spec_overrides_applied persisted on resolved_policy")
+	}
+	var storedRunPolicy []byte
+	if err := sharedEnv.adminPool.QueryRow(context.Background(),
+		`SELECT resolved_policy FROM test_runs WHERE id = $1`, provIngest.RunID).Scan(&storedRunPolicy); err != nil {
+		t.Fatalf("query stored test_runs.resolved_policy: %v", err)
+	}
+	if !strings.Contains(string(storedRunPolicy), `"spec_overrides_applied"`) {
+		t.Fatalf("expected spec_overrides_applied persisted in test_runs.resolved_policy: %s", string(storedRunPolicy))
 	}
 }

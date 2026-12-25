@@ -17,11 +17,15 @@ const advanceSLANotifiedTier = `-- name: AdvanceSLANotifiedTier :one
 UPDATE quarantine_records
 SET sla_notified_tier = $3,
     sla_last_notified_at = $4,
+    sla_delivery_status = $5,
     updated_at = now()
 WHERE org_id = $1
   AND id = $2
   AND resolved_at IS NULL
-  AND sla_notified_tier < $3
+  AND (
+      sla_notified_tier < $3
+      OR (sla_notified_tier = $3 AND sla_delivery_status = 'FAILED')
+  )
   AND status IN (
       'QUARANTINED',
       'DRIFT_DETECTED',
@@ -29,7 +33,7 @@ WHERE org_id = $1
       'CANDIDATE_RECOVERY',
       'PROPOSED_UNQUARANTINE'
   )
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status
 `
 
 type AdvanceSLANotifiedTierParams struct {
@@ -37,6 +41,7 @@ type AdvanceSLANotifiedTierParams struct {
 	ID                uuid.UUID  `json:"id"`
 	SlaNotifiedTier   int16      `json:"sla_notified_tier"`
 	SlaLastNotifiedAt *time.Time `json:"sla_last_notified_at"`
+	SlaDeliveryStatus string     `json:"sla_delivery_status"`
 }
 
 func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANotifiedTierParams) (QuarantineRecord, error) {
@@ -45,6 +50,7 @@ func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANoti
 		arg.ID,
 		arg.SlaNotifiedTier,
 		arg.SlaLastNotifiedAt,
+		arg.SlaDeliveryStatus,
 	)
 	var i QuarantineRecord
 	err := row.Scan(
@@ -69,6 +75,7 @@ func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANoti
 		&i.OwnerSource,
 		&i.SlaNotifiedTier,
 		&i.SlaLastNotifiedAt,
+		&i.SlaDeliveryStatus,
 	)
 	return i, err
 }
@@ -149,6 +156,32 @@ func (q *Queries) GetOwnershipResolutionContext(ctx context.Context, arg GetOwne
 	return i, err
 }
 
+const hasCompletedHeartbeatSince = `-- name: HasCompletedHeartbeatSince :one
+SELECT EXISTS (
+    SELECT 1
+    FROM rerun_jobs
+    WHERE org_id = $1
+      AND quarantine_record_id = $2
+      AND mode = 'HEARTBEAT'
+      AND status IN ('PASSED', 'FAILED')
+      AND completed_at IS NOT NULL
+      AND completed_at > $3
+)::boolean AS probed
+`
+
+type HasCompletedHeartbeatSinceParams struct {
+	OrgID              uuid.UUID  `json:"org_id"`
+	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
+	CompletedAt        *time.Time `json:"completed_at"`
+}
+
+func (q *Queries) HasCompletedHeartbeatSince(ctx context.Context, arg HasCompletedHeartbeatSinceParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasCompletedHeartbeatSince, arg.OrgID, arg.QuarantineRecordID, arg.CompletedAt)
+	var probed bool
+	err := row.Scan(&probed)
+	return probed, err
+}
+
 const listSLABreachCandidatesForOrg = `-- name: ListSLABreachCandidatesForOrg :many
 SELECT
     qr.id AS quarantine_record_id,
@@ -164,6 +197,7 @@ SELECT
     qr.sla_due_at,
     qr.sla_notified_tier,
     qr.sla_last_notified_at,
+    qr.sla_delivery_status,
     r.github_full_name
 FROM quarantine_records qr
 JOIN test_specs ts
@@ -174,7 +208,7 @@ WHERE qr.org_id = $1
   AND qr.resolved_at IS NULL
   AND qr.sla_due_at IS NOT NULL
   AND qr.sla_due_at <= $2
-  AND qr.sla_notified_tier < 3
+  AND (qr.sla_notified_tier < 3 OR qr.sla_delivery_status = 'FAILED')
   AND qr.status IN (
       'QUARANTINED',
       'DRIFT_DETECTED',
@@ -204,6 +238,7 @@ type ListSLABreachCandidatesForOrgRow struct {
 	SlaDueAt           *time.Time `json:"sla_due_at"`
 	SlaNotifiedTier    int16      `json:"sla_notified_tier"`
 	SlaLastNotifiedAt  *time.Time `json:"sla_last_notified_at"`
+	SlaDeliveryStatus  string     `json:"sla_delivery_status"`
 	GithubFullName     string     `json:"github_full_name"`
 }
 
@@ -230,6 +265,7 @@ func (q *Queries) ListSLABreachCandidatesForOrg(ctx context.Context, arg ListSLA
 			&i.SlaDueAt,
 			&i.SlaNotifiedTier,
 			&i.SlaLastNotifiedAt,
+			&i.SlaDeliveryStatus,
 			&i.GithubFullName,
 		); err != nil {
 			return nil, err
@@ -328,6 +364,33 @@ func (q *Queries) ListStaleQuarantinedSpecsForOrg(ctx context.Context, orgID uui
 	return items, nil
 }
 
+const markSLADeliveryStatus = `-- name: MarkSLADeliveryStatus :exec
+UPDATE quarantine_records
+SET sla_delivery_status = $4,
+    updated_at = now()
+WHERE org_id = $1
+  AND id = $2
+  AND sla_notified_tier = $3
+  AND sla_delivery_status = 'PENDING'
+`
+
+type MarkSLADeliveryStatusParams struct {
+	OrgID             uuid.UUID `json:"org_id"`
+	ID                uuid.UUID `json:"id"`
+	SlaNotifiedTier   int16     `json:"sla_notified_tier"`
+	SlaDeliveryStatus string    `json:"sla_delivery_status"`
+}
+
+func (q *Queries) MarkSLADeliveryStatus(ctx context.Context, arg MarkSLADeliveryStatusParams) error {
+	_, err := q.db.Exec(ctx, markSLADeliveryStatus,
+		arg.OrgID,
+		arg.ID,
+		arg.SlaNotifiedTier,
+		arg.SlaDeliveryStatus,
+	)
+	return err
+}
+
 const updateQuarantineOwnership = `-- name: UpdateQuarantineOwnership :one
 UPDATE quarantine_records
 SET owner_handle = $3,
@@ -337,7 +400,7 @@ WHERE org_id = $1
   AND id = $2
   AND resolved_at IS NULL
   AND ($5::boolean OR owner_source <> 'manual')
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status
 `
 
 type UpdateQuarantineOwnershipParams struct {
@@ -379,6 +442,7 @@ func (q *Queries) UpdateQuarantineOwnership(ctx context.Context, arg UpdateQuara
 		&i.OwnerSource,
 		&i.SlaNotifiedTier,
 		&i.SlaLastNotifiedAt,
+		&i.SlaDeliveryStatus,
 	)
 	return i, err
 }

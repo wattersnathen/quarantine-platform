@@ -214,15 +214,16 @@ type IngestRunInput struct {
 
 // IngestResultItem is the server-authoritative evaluation for one test observation.
 type IngestResultItem struct {
-	TestSpecID       uuid.UUID `json:"test_spec_id"`
-	TestKey          string    `json:"test_key"`
-	FilePath         string    `json:"file_path"`
-	CanonicalName    string    `json:"canonical_name"`
-	VariantKey       string    `json:"variant_key"`
-	RawOutcome       string    `json:"raw_outcome"`
-	EffectiveOutcome string    `json:"effective_outcome"`
-	StructuralHash   *string   `json:"structural_hash"`
-	SpecState        State     `json:"spec_state"`
+	TestSpecID       uuid.UUID                      `json:"test_spec_id"`
+	TestKey          string                         `json:"test_key"`
+	FilePath         string                         `json:"file_path"`
+	CanonicalName    string                         `json:"canonical_name"`
+	VariantKey       string                         `json:"variant_key"`
+	RawOutcome       string                         `json:"raw_outcome"`
+	EffectiveOutcome string                         `json:"effective_outcome"`
+	StructuralHash   *string                        `json:"structural_hash"`
+	SpecState        State                          `json:"spec_state"`
+	SpecPolicy       *policy.ResolvedPolicySnapshot `json:"spec_policy,omitempty"`
 }
 
 // IngestRunSummary aggregates per-run outcomes.
@@ -1079,11 +1080,9 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	var resp IngestRunResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		// 1. Resolve repository & effective policy snapshot with provenance.
+		// Final resolvedPolicyBytes is marshaled after evaluating observations so any
+		// per-spec overrides affecting CI verdicts are persisted on test_runs.resolved_policy (Invariant #7).
 		resolvedPolicy, orgRow, repoRow, err := resolveSpecPolicyWithOrgRepoTx(ctx, q, tc.OrgID, in.RepoID, nil)
-		if err != nil {
-			return err
-		}
-		resolvedPolicyBytes, err := json.Marshal(resolvedPolicy)
 		if err != nil {
 			return err
 		}
@@ -1144,6 +1143,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			quarantineRecordID  *uuid.UUID
 			originRecoveryCycle int32
 			fingerprintMiss     bool
+			specPolicy          policy.ResolvedPolicySnapshot
 		}
 
 		evaluated := make([]evaluatedObs, 0, len(in.Observations))
@@ -1186,8 +1186,8 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			})
 
 			// Record default-branch observation timestamp when the spec actually executed on the
-			// repository's default branch (prevents false stale-spec retirement of active specs).
-			if obs.RawOutcome != report.OutcomeSkippedByManifest && defaultBranchRun {
+			// repository's default branch (excludes native skipped and manifest-skipped observations).
+			if obs.RawOutcome != report.OutcomeSkipped && obs.RawOutcome != report.OutcomeSkippedByManifest && defaultBranchRun {
 				if _, seen := touchedDefaultSpecs[spec.ID]; !seen {
 					if err := q.TouchTestSpecDefaultBranchSeen(ctx, sqlcdb.TouchTestSpecDefaultBranchSeenParams{
 						OrgID: tc.OrgID,
@@ -1233,8 +1233,9 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			}
 
 			ev := evaluatedObs{
-				obs:  obs,
-				spec: spec,
+				obs:        obs,
+				spec:       spec,
+				specPolicy: specPolicy,
 			}
 
 			switch {
@@ -1425,6 +1426,25 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			evaluated = append(evaluated, ev)
 		}
 
+		// Retain any per-spec policy snapshots that fired during evaluation so test_runs.resolved_policy
+		// and the response always explain spec-overridden CI verdicts (Invariant #7).
+		var specPoliciesApplied map[string]policy.ResolvedPolicySnapshot
+		for _, ev := range evaluated {
+			if ev.specPolicy.HasSpecOverride() {
+				if specPoliciesApplied == nil {
+					specPoliciesApplied = make(map[string]policy.ResolvedPolicySnapshot)
+				}
+				specPoliciesApplied[ev.spec.ID.String()] = ev.specPolicy
+			}
+		}
+		if len(specPoliciesApplied) > 0 {
+			resolvedPolicy.SpecOverridesApplied = specPoliciesApplied
+		}
+		resolvedPolicyBytes, err := json.Marshal(resolvedPolicy)
+		if err != nil {
+			return err
+		}
+
 		// 3. Persist test_runs with authoritative ci_verdict + resolved_policy snapshot.
 		var ghRunID pgtype.Text
 		if strings.TrimSpace(in.GithubRunID) != "" {
@@ -1596,6 +1616,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					"effective_outcome":    ev.effectiveOutcome,
 					"structural_hash":      ev.structuralHash.String,
 					"fingerprint_miss":     ev.fingerprintMiss,
+					"resolved_policy":      ev.specPolicy,
 				})
 				if err != nil {
 					return err
@@ -1633,6 +1654,11 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				h := ev.structuralHash.String
 				hashPtr = &h
 			}
+			var specPolicyPtr *policy.ResolvedPolicySnapshot
+			if ev.specPolicy.HasSpecOverride() {
+				copied := ev.specPolicy
+				specPolicyPtr = &copied
+			}
 			resultItems = append(resultItems, IngestResultItem{
 				TestSpecID:       ev.spec.ID,
 				TestKey:          ev.spec.TestKey,
@@ -1643,6 +1669,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				EffectiveOutcome: ev.effectiveOutcome,
 				StructuralHash:   hashPtr,
 				SpecState:        State(ev.spec.CurrentState),
+				SpecPolicy:       specPolicyPtr,
 			})
 		}
 

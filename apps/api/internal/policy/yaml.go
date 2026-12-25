@@ -19,12 +19,17 @@ const (
 	MaxPatternBytes  = 512
 	MaxSelectorBytes = 128
 	MaxRevisionBytes = 128
+	maxGlobPathBytes = 4096
+	maxGlobSegments  = 64
 )
 
 var commitSHARe = regexp.MustCompile(`^[A-Za-z0-9._-]{4,64}$`)
 
-// DecodeStrictJSON decodes a policy Overrides payload rejecting unknown fields and JSON null
-// so clients cannot sneak unsupported/state-mutating keys or wipe policy with `null`.
+// DecodeStrictJSON decodes a policy Overrides payload strictly:
+//   - rejects non-object JSON (including `null`),
+//   - rejects duplicate object keys at any nesting level,
+//   - rejects explicit `null` field values (keeping omitted fields distinct from `null`),
+//   - rejects unknown or state-mutating keys (`DisallowUnknownFields`).
 func DecodeStrictJSON(raw []byte, allowOrgHardLimits bool) (Overrides, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -36,6 +41,11 @@ func DecodeStrictJSON(raw []byte, allowOrgHardLimits bool) (Overrides, error) {
 	if trimmed[0] != '{' {
 		return Overrides{}, errors.New("policy JSON must be an object")
 	}
+
+	if err := validateJSONTokens(trimmed); err != nil {
+		return Overrides{}, err
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	var ov Overrides
@@ -52,11 +62,101 @@ func DecodeStrictJSON(raw []byte, allowOrgHardLimits bool) (Overrides, error) {
 	return ov, nil
 }
 
+// validateJSONTokens walks the JSON token stream rejecting duplicate object keys,
+// explicit `null` values, and excessive nesting depth before typed decoding.
+func validateJSONTokens(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("invalid policy JSON: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return errors.New("policy JSON must be an object")
+	}
+	if err := validateJSONObject(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("policy JSON must contain a single JSON object")
+	}
+	return nil
+}
+
+func validateJSONObject(dec *json.Decoder, depth int) error {
+	if depth > 16 {
+		return errors.New("policy JSON nesting depth exceeds limit")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("invalid policy JSON: %w", err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("policy JSON object keys must be strings")
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("policy JSON contains duplicate key %q", key)
+		}
+		seen[key] = struct{}{}
+
+		valTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("invalid policy JSON: %w", err)
+		}
+		if err := validateJSONValue(dec, key, valTok, depth+1); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("invalid policy JSON: %w", err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return errors.New("invalid policy JSON object terminator")
+	}
+	return nil
+}
+
+func validateJSONValue(dec *json.Decoder, key string, tok json.Token, depth int) error {
+	if depth > 16 {
+		return errors.New("policy JSON nesting depth exceeds limit")
+	}
+	if tok == nil {
+		return fmt.Errorf("policy JSON field %q must not be null (omit the field to inherit defaults)", key)
+	}
+	if delim, ok := tok.(json.Delim); ok {
+		switch delim {
+		case '{':
+			return validateJSONObject(dec, depth)
+		case '[':
+			for dec.More() {
+				elemTok, err := dec.Token()
+				if err != nil {
+					return fmt.Errorf("invalid policy JSON: %w", err)
+				}
+				if err := validateJSONValue(dec, key, elemTok, depth+1); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("invalid policy JSON: %w", err)
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != ']' {
+				return errors.New("invalid policy JSON array terminator")
+			}
+		}
+	}
+	return nil
+}
+
 // ParseAndValidateYAML parses a checked-in quarantine.yaml file strictly:
-// - rejects non-mapping roots (`null`, `~`, scalars, lists),
-// - rejects YAML anchors/aliases (CWE-776) and duplicate keys,
-// - rejects unknown or state-override keys (Invariants #6 & #7),
-// - stamps ConfigRevision = "quarantine.yaml@<sha>".
+//   - rejects non-mapping roots (`null`, `~`, scalars, lists),
+//   - rejects YAML anchors/aliases (CWE-776), duplicate keys, and explicit null/blank field values,
+//   - rejects unknown or state-override keys (Invariants #6 & #7),
+//   - stamps ConfigRevision = "quarantine.yaml@<sha>".
 func ParseAndValidateYAML(rawYAML []byte, commitSHA string) (Overrides, error) {
 	sha := strings.TrimSpace(commitSHA)
 	if !commitSHARe.MatchString(sha) {
@@ -70,7 +170,7 @@ func ParseAndValidateYAML(rawYAML []byte, commitSHA string) (Overrides, error) {
 		return Overrides{}, errors.New("quarantine.yaml must not be empty")
 	}
 
-	// Phase 1: Inspect YAML AST to block alias bombs, duplicate keys, and null/scalar documents.
+	// Phase 1: Inspect YAML AST to block alias bombs, duplicate keys, null fields, and scalar documents.
 	nodeDec := yaml.NewDecoder(bytes.NewReader(trimmed))
 	var doc yaml.Node
 	if err := nodeDec.Decode(&doc); err != nil {
@@ -111,13 +211,16 @@ func validateYAMLNode(n *yaml.Node, depth int) error {
 	if n.Kind == yaml.AliasNode || n.Anchor != "" {
 		return errors.New("quarantine.yaml anchors and aliases are not permitted")
 	}
+	if n.Kind == yaml.ScalarNode && n.Tag == "!!null" {
+		return errors.New("quarantine.yaml fields must not be null or empty (omit fields to inherit defaults)")
+	}
 	if n.Kind == yaml.MappingNode {
 		seen := make(map[string]struct{}, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
 			k := n.Content[i]
 			v := n.Content[i+1]
-			if k.Kind != yaml.ScalarNode {
-				return errors.New("quarantine.yaml mapping keys must be scalar strings")
+			if k.Kind != yaml.ScalarNode || k.Tag == "!!null" {
+				return errors.New("quarantine.yaml mapping keys must be non-null scalar strings")
 			}
 			if _, dup := seen[k.Value]; dup {
 				return fmt.Errorf("quarantine.yaml contains duplicate key %q", k.Value)
@@ -207,19 +310,28 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 func MatchGlob(pattern, filePath string) bool {
 	p := normalizeGlobPath(pattern)
 	f := normalizeGlobPath(filePath)
-	if p == "" || f == "" {
+	if p == "" || f == "" || len(p) > MaxPatternBytes || len(f) > maxGlobPathBytes {
 		return false
 	}
 	patSegs := strings.Split(p, "/")
 	fileSegs := strings.Split(f, "/")
+	if len(patSegs) > maxGlobSegments || len(fileSegs) > maxGlobSegments {
+		return false
+	}
 	return matchSegments(patSegs, fileSegs)
 }
 
 func normalizeGlobPath(s string) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\\", "/"))
-	s = strings.TrimPrefix(s, "./")
-	s = strings.TrimPrefix(s, "/")
-	return s
+	if s == "" {
+		return ""
+	}
+	cleaned := path.Clean(s)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "." || cleaned == "" {
+		return ""
+	}
+	return cleaned
 }
 
 func matchSegments(pat, target []string) bool {

@@ -1518,6 +1518,11 @@ components:
             $ref: "#/components/schemas/ClampedField"
         config_revision:
           type: string
+        spec_overrides_applied:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ResolvedPolicySnapshot"
+          description: Per-spec policy snapshots recorded when spec_overrides affected a run evaluation
 
     QuarantineManifestItem:
       type: object
@@ -2537,7 +2542,7 @@ components:
         settings:
           type: object
           additionalProperties: true
-          description: Non-secret provider settings (slack -> default_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)
+          description: Non-secret provider settings (slack -> default_channel, escalation_team_channel, escalation_em_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)
         field_mappings:
           type: object
           additionalProperties: true

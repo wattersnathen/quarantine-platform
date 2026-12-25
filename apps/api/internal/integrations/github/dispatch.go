@@ -237,10 +237,12 @@ func NewHTTPWorkflowDispatcher(cfg WorkflowDispatcherConfig) *HTTPWorkflowDispat
 	}
 }
 
-// StaticScopedTokenProvider binds a static dispatch token to a single organization (CWE-862).
+// StaticScopedTokenProvider binds a static token to a single organization (CWE-862)
+// and an optional explicit repository allowlist.
 type StaticScopedTokenProvider struct {
 	Token              string
 	AllowedOrgID       uuid.UUID
+	AllowedRepos       []string
 	AllowAnyOrgForTest bool
 }
 
@@ -253,7 +255,24 @@ func (p *StaticScopedTokenProvider) TokenForDispatch(_ context.Context, req Work
 			return "", &DispatchError{
 				StatusCode: http.StatusForbidden,
 				Retryable:  false,
-				Message:    "organization is not authorized to use the configured static GitHub dispatch token",
+				Message:    "organization is not authorized to use the configured static GitHub token",
+			}
+		}
+		if len(p.AllowedRepos) > 0 {
+			allowed := false
+			target := strings.ToLower(strings.TrimSpace(req.RepoFullName))
+			for _, r := range p.AllowedRepos {
+				if strings.ToLower(strings.TrimSpace(r)) == target {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return "", &DispatchError{
+					StatusCode: http.StatusForbidden,
+					Retryable:  false,
+					Message:    "repository is not in the configured static GitHub token allowlist",
+				}
 			}
 		}
 	}
@@ -350,8 +369,8 @@ func (p *AppInstallationTokenProvider) TokenForPermissions(ctx context.Context, 
 		if errors.Is(err, errOwnershipSSRFBlocked) {
 			return "", &DispatchError{Retryable: false, Message: "github installation token connection to non-public IP blocked"}
 		}
-		if errors.Is(err, context.Canceled) {
-			return "", &DispatchError{Retryable: false, Message: "github installation token request canceled"}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", fmt.Errorf("github installation token request canceled: %w", err)
 		}
 		return "", &DispatchError{Retryable: true, Message: "github installation token transport request failed"}
 	}

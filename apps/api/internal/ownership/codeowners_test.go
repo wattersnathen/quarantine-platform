@@ -1,6 +1,10 @@
 package ownership
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 func TestCodeowners_PrecedenceAndPatterns(t *testing.T) {
 	raw := `
@@ -16,10 +20,16 @@ tests/checkout/** @acme/payments @alice # inline comment
 # Root-anchored directory
 /docs/ @acme/docs
 
+# Single-level wildcard (MUST NOT recurse into subdirectories!)
+docs/* @acme/docs-top
+
 # Unowned override resets ownership
 tests/checkout/unowned.spec.ts
 `
-	co := ParseCodeowners(raw)
+	co, err := ParseCodeowners(raw)
+	if err != nil {
+		t.Fatalf("ParseCodeowners failed: %v", err)
+	}
 
 	cases := []struct {
 		file       string
@@ -32,7 +42,10 @@ tests/checkout/unowned.spec.ts
 		{"tests/checkout/pay.spec.ts", true, "@alice", "@acme/payments"},
 		{"tests/checkout/nested/card.spec.ts", true, "@alice", "@acme/payments"},
 		{"other/tests/checkout/pay.spec.ts", true, "@qa-lead", "@acme/qa"},
-		{"docs/guide/intro.md", true, "@acme/docs", "@acme/docs"},
+		// Direct child matches `docs/*` (last match wins over `/docs/`).
+		{"docs/intro.md", true, "@acme/docs-top", "@acme/docs-top"},
+		// Nested descendant MUST NOT match `docs/*`, so `/docs/` wins!
+		{"docs/build-app/troubleshooting.md", true, "@acme/docs", "@acme/docs"},
 		{"sub/docs/intro.md", true, "@acme/platform", "@acme/platform"},
 		{"tests/checkout/unowned.spec.ts", false, "", ""},
 	}
@@ -48,7 +61,10 @@ tests/checkout/unowned.spec.ts
 }
 
 func TestCodeowners_UnanchoredDirAndTeamOnly(t *testing.T) {
-	co := ParseCodeowners("payments/ @acme/payments-team\n")
+	co, err := ParseCodeowners("payments/ @acme/payments-team\n")
+	if err != nil {
+		t.Fatalf("ParseCodeowners failed: %v", err)
+	}
 	res := co.Match("apps/web/payments/checkout.spec.ts")
 	if !res.Matched || res.OwnerHandle != "@acme/payments-team" || res.OwnerTeam != "@acme/payments-team" {
 		t.Fatalf("expected unanchored dir match with team fallback handle, got %+v", res)
@@ -59,14 +75,31 @@ func TestCodeowners_UnanchoredDirAndTeamOnly(t *testing.T) {
 	}
 }
 
-func TestCodeowners_CharClassGlobNotSwallowedAsSectionHeader(t *testing.T) {
+func TestCodeowners_IgnoresUnsupportedBracketRangesAndRejectsOversizedFiles(t *testing.T) {
 	raw := `
-[Checkout][2] @acme/checkout
+* @acme/platform
 [a-z]*.spec.ts @alice
+!excluded.spec.ts @bob
 `
-	co := ParseCodeowners(raw)
-	res := co.Match("tests/checkout.spec.ts")
-	if !res.Matched || res.OwnerHandle != "@alice" {
-		t.Fatalf("expected [a-z]*.spec.ts rule to match @alice, got %+v", res)
+	co, err := ParseCodeowners(raw)
+	if err != nil {
+		t.Fatalf("ParseCodeowners failed: %v", err)
+	}
+	// GitHub CODEOWNERS does not support [a-z] character ranges; fallback `*` must win.
+	res := co.Match("checkout.spec.ts")
+	if !res.Matched || res.OwnerHandle != "@acme/platform" {
+		t.Fatalf("expected unsupported bracket-range rule ignored and fallback @acme/platform to match, got %+v", res)
+	}
+
+	// Oversized file (>3 MB) returns explicit ErrCodeownersTooLarge instead of silent truncation.
+	huge := strings.Repeat("# comment\n", (MaxCodeownersBytes/10)+100)
+	if _, err := ParseCodeowners(huge); !errors.Is(err, ErrCodeownersTooLarge) {
+		t.Fatalf("expected ErrCodeownersTooLarge for >3MB file, got %v", err)
+	}
+
+	// Adversarial deeply segmented path fails fast within budget (CWE-400).
+	deepPath := strings.Repeat("a/", 5000) + "x.spec.ts"
+	if res := co.Match(deepPath); res.Matched {
+		t.Fatalf("expected over-segmented target path rejected cleanly, got %+v", res)
 	}
 }

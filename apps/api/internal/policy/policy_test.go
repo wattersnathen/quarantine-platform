@@ -163,21 +163,32 @@ spec_overrides:
 	if _, err := ParseAndValidateYAML([]byte("hard_max_sla_days: 5\n"), "abc1234"); err == nil {
 		t.Fatalf("expected error for hard_max_* in repo quarantine.yaml")
 	}
-	// Reject null/empty/scalar YAML documents and YAML anchors/aliases (CWE-776).
+	// Reject null/empty/scalar YAML documents, null field values, and YAML anchors/aliases (CWE-776).
 	for _, bad := range []string{
 		"null\n",
 		"~\n",
 		"- item1\n",
 		"a: &anchor\n  sla_days: 5\nb: *anchor\n",
 		"sla_days: 5\nsla_days: 10\n",
+		"burn_in_runs: null\n",
+		"burn_in_runs:\n",
+		"spec_overrides:\n  - file_pattern: \"tests/**\"\n    burn_in_runs: null\n",
 	} {
 		if _, err := ParseAndValidateYAML([]byte(bad), "abc1234"); err == nil {
 			t.Fatalf("expected error for adversarial YAML %q", bad)
 		}
 	}
-	// Reject JSON null in DecodeStrictJSON.
-	if _, err := DecodeStrictJSON([]byte("null"), false); err == nil {
-		t.Fatalf("expected error for JSON null in DecodeStrictJSON")
+	// Reject JSON null, null fields, and duplicate JSON keys in DecodeStrictJSON.
+	for _, badJSON := range []string{
+		"null",
+		`{"burn_in_runs": null}`,
+		`{"burn_in_runs": 20, "burn_in_runs": 1}`,
+		`{"spec_overrides": [{"file_pattern": "tests/**", "burn_in_runs": null}]}`,
+		`{"spec_overrides": [{"file_pattern": "tests/**", "sla_days": 5, "sla_days": 10}]}`,
+	} {
+		if _, err := DecodeStrictJSON([]byte(badJSON), false); err == nil {
+			t.Fatalf("expected error for invalid JSON %s", badJSON)
+		}
 	}
 }
 

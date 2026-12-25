@@ -47,6 +47,8 @@ type SlackCredentials struct {
 // AllowedApproverUserIDs is fail-closed: only listed Slack user IDs receive quarantine:approve scope.
 type SlackSettings struct {
 	DefaultChannel         string   `json:"default_channel"`
+	EscalationTeamChannel  string   `json:"escalation_team_channel,omitempty"`
+	EscalationEMChannel    string   `json:"escalation_em_channel,omitempty"`
 	AppBaseURL             string   `json:"app_base_url,omitempty"`
 	AllowedApproverUserIDs []string `json:"allowed_approver_user_ids,omitempty"`
 }

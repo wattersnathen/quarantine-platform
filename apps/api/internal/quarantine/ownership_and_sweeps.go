@@ -235,10 +235,11 @@ func applyResolvedOwnershipTx(
 
 	// Enforce strict canonical lock order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE
 	// to prevent AB-BA deadlocks with TransitionQuarantine, IngestRun, and StaleSpecRetireSweepWorker.
-	if _, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
+	specLocked, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
 		OrgID: tc.OrgID,
 		ID:    specID,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
@@ -260,31 +261,46 @@ func applyResolvedOwnershipTx(
 	}
 
 	// Mutate parent (test_specs) before child (quarantine_records) in canonical lock order.
+	// Always apply the resolved team (including clearing obsolete automatic teams when CODEOWNERS
+	// removes a team) while preserving manual teams via the SQL owner_source <> 'manual' guard.
+	appliedTeam := specLocked.OwnerTeam
+	appliedSpecSource := specLocked.OwnerSource
 	updatedSpec := false
-	if team := strings.TrimSpace(res.OwnerTeam); team != "" {
-		if _, err := q.UpdateTestSpecOwnership(ctx, sqlcdb.UpdateTestSpecOwnershipParams{
+	nextTeam := strings.TrimSpace(res.OwnerTeam)
+	if force || specLocked.OwnerSource != ownership.SourceManual {
+		if updated, err := q.UpdateTestSpecOwnership(ctx, sqlcdb.UpdateTestSpecOwnershipParams{
 			OrgID:       tc.OrgID,
 			ID:          specID,
-			OwnerTeam:   team,
+			OwnerTeam:   nextTeam,
 			OwnerSource: res.Source,
 			Column5:     force,
 		}); err == nil {
-			updatedSpec = true
+			appliedTeam = updated.OwnerTeam
+			appliedSpecSource = updated.OwnerSource
+			if updated.OwnerTeam != specLocked.OwnerTeam || updated.OwnerSource != specLocked.OwnerSource {
+				updatedSpec = true
+			}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return false, err
 		}
 	}
 
+	appliedHandle := recLocked.OwnerHandle
+	appliedRecordSource := recLocked.OwnerSource
 	updatedRecord := false
 	if handle := strings.TrimSpace(res.OwnerHandle); handle != "" {
-		if _, err := q.UpdateQuarantineOwnership(ctx, sqlcdb.UpdateQuarantineOwnershipParams{
+		if updated, err := q.UpdateQuarantineOwnership(ctx, sqlcdb.UpdateQuarantineOwnershipParams{
 			OrgID:       tc.OrgID,
 			ID:          recordID,
 			OwnerHandle: handle,
 			OwnerSource: res.Source,
 			Column5:     force,
 		}); err == nil {
-			updatedRecord = true
+			appliedHandle = updated.OwnerHandle
+			appliedRecordSource = updated.OwnerSource
+			if updated.OwnerHandle != recLocked.OwnerHandle || updated.OwnerSource != recLocked.OwnerSource {
+				updatedRecord = true
+			}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return false, err
 		}
@@ -294,12 +310,15 @@ func applyResolvedOwnershipTx(
 		return false, nil
 	}
 
+	// Emit the audit event strictly with the values that were actually applied/persisted
+	// (never echoing a handle or team rejected by the manual-owner guard).
 	payload, err := json.Marshal(map[string]any{
 		"quarantine_record_id": recordID,
 		"test_spec_id":         specID,
-		"owner_handle":         strings.TrimSpace(res.OwnerHandle),
-		"owner_team":           strings.TrimSpace(res.OwnerTeam),
-		"owner_source":         res.Source,
+		"owner_handle":         appliedHandle,
+		"owner_source":         appliedRecordSource,
+		"owner_team":           appliedTeam,
+		"spec_owner_source":    appliedSpecSource,
 		"forced":               force,
 	})
 	if err != nil {
@@ -390,6 +409,11 @@ func (w *OwnershipResolveWorker) Work(ctx context.Context, job *river.Job[Resolv
 		FilePath:       ownCtx.FilePath,
 	})
 	if err != nil {
+		// On worker shutdown or context cancellation, return the error directly so River retries
+		// rather than permanently cancelling the ownership job.
+		if ctx.Err() != nil {
+			return err
+		}
 		if errors.Is(err, github.ErrOwnershipUnconfigured) || !github.IsRetryable(err) {
 			return river.JobCancel(err)
 		}
@@ -445,6 +469,14 @@ func (w *SLASweepWorker) Work(ctx context.Context, _ *river.Job[SLASweepArgs]) e
 				return nil
 			}
 
+			slackEnabled, err := q.HasEnabledIntegrationConfig(tenantCtx, sqlcdb.HasEnabledIntegrationConfigParams{
+				OrgID:    orgID,
+				Provider: IntegrationProviderSlack,
+			})
+			if err != nil {
+				return err
+			}
+
 			for _, cand := range candidates {
 				if cand.SlaDueAt == nil {
 					continue
@@ -459,17 +491,26 @@ func (w *SLASweepWorker) Work(ctx context.Context, _ *river.Job[SLASweepArgs]) e
 				}
 
 				targetTier, targetRole := computeSLATier(*cand.SlaDueAt, now, snap.Effective)
-				if targetTier <= cand.SlaNotifiedTier {
+				if targetTier == 0 {
+					continue
+				}
+				if targetTier < cand.SlaNotifiedTier || (targetTier == cand.SlaNotifiedTier && cand.SlaDeliveryStatus != "FAILED") {
 					continue
 				}
 
-				// State-guarded atomic escalation: WHERE resolved_at IS NULL AND sla_notified_tier < $target
-				// guarantees at-most-once escalation per tier across concurrent API replicas.
+				deliveryStatus := "DELIVERED"
+				if slackEnabled && w.svc.hasJobInserter() {
+					deliveryStatus = "PENDING"
+				}
+
+				// State-guarded atomic escalation: advances monotonically per tier OR re-arms a
+				// FAILED delivery once Slack recovers, guaranteeing zero duplicates across replicas.
 				if _, err := q.AdvanceSLANotifiedTier(tenantCtx, sqlcdb.AdvanceSLANotifiedTierParams{
 					OrgID:             orgID,
 					ID:                cand.QuarantineRecordID,
 					SlaNotifiedTier:   targetTier,
 					SlaLastNotifiedAt: &now,
+					SlaDeliveryStatus: deliveryStatus,
 				}); err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
 						continue
@@ -492,14 +533,15 @@ func (w *SLASweepWorker) Work(ctx context.Context, _ *river.Job[SLASweepArgs]) e
 				if err != nil {
 					return err
 				}
-				if _, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+				ev, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
 					OrgID:       orgID,
 					EventType:   "quarantine.sla.breached",
 					AggregateID: cand.QuarantineRecordID,
 					ActorID:     tc.ActorID,
 					ActorType:   tc.ActorType,
 					Payload:     evPayload,
-				}); err != nil {
+				})
+				if err != nil {
 					return err
 				}
 
@@ -508,7 +550,7 @@ func (w *SLASweepWorker) Work(ctx context.Context, _ *river.Job[SLASweepArgs]) e
 					RecordID:       cand.QuarantineRecordID,
 					SLATier:        targetTier,
 					SLATargetRole:  targetRole,
-					IdempotencyKey: fmt.Sprintf("sla_breach:%s:t%d", cand.QuarantineRecordID, targetTier),
+					IdempotencyKey: fmt.Sprintf("sla_breach:%s:t%d:%s", cand.QuarantineRecordID, targetTier, ev.EventID),
 				}); err != nil {
 					return err
 				}
@@ -621,19 +663,35 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 					continue
 				}
 
-				// Re-check staleness after locking in case an ingest or heartbeat just updated timestamps.
+				// Re-check default-branch staleness after locking in case an ingest or heartbeat just
+				// updated timestamps. Intentionally ignores unbranched PR last_confirmed_at so PR failures
+				// cannot keep a spec alive after it was deleted from the default branch.
 				recheckLast := recLocked.CreatedAt
 				if recLocked.QuarantinedAt != nil && recLocked.QuarantinedAt.After(recheckLast) {
 					recheckLast = *recLocked.QuarantinedAt
-				}
-				if recLocked.LastConfirmedAt != nil && recLocked.LastConfirmedAt.After(recheckLast) {
-					recheckLast = *recLocked.LastConfirmedAt
 				}
 				if specLocked.LastSeenOnDefaultBranchAt != nil && specLocked.LastSeenOnDefaultBranchAt.After(recheckLast) {
 					recheckLast = *specLocked.LastSeenOnDefaultBranchAt
 				}
 				if now.Sub(recheckLast) < threshold {
 					continue
+				}
+
+				// For skip-mode quarantines, the platform's own manifest prevents execution in normal CI.
+				// Never auto-retire a skip-mode spec unless at least one HEARTBEAT rerun on the default
+				// branch completed after recheckLast (confirming the spec is genuinely missing from main).
+				if recLocked.EnforcementMode == policy.ModeSkip {
+					probed, pErr := q.HasCompletedHeartbeatSince(tenantCtx, sqlcdb.HasCompletedHeartbeatSinceParams{
+						OrgID:              orgID,
+						QuarantineRecordID: recLocked.ID,
+						CompletedAt:        &recheckLast,
+					})
+					if pErr != nil {
+						return pErr
+					}
+					if !probed {
+						continue
+					}
 				}
 
 				// Transition strictly through the centralized state machine (Invariant #8 & #10).
@@ -669,9 +727,6 @@ func latestDefaultBranchActivity(cand sqlcdb.ListStaleQuarantinedSpecsForOrgRow)
 	latest := cand.CreatedAt
 	if cand.QuarantinedAt != nil && cand.QuarantinedAt.After(latest) {
 		latest = *cand.QuarantinedAt
-	}
-	if cand.LastConfirmedAt != nil && cand.LastConfirmedAt.After(latest) {
-		latest = *cand.LastConfirmedAt
 	}
 	if cand.LastSeenOnDefaultBranchAt != nil && cand.LastSeenOnDefaultBranchAt.After(latest) {
 		latest = *cand.LastSeenOnDefaultBranchAt
