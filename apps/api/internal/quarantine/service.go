@@ -20,6 +20,8 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/ownership"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
@@ -47,6 +49,8 @@ type Service struct {
 	pool                             *pgxpool.Pool
 	jobsMu                           sync.RWMutex
 	jobs                             JobInserter
+	ownerMu                          sync.RWMutex
+	ownerClient                      github.OwnershipClient
 	artifactPresigner                artifacts.Presigner
 	integrationCipher                secrets.Cipher
 	allowInsecureIntegrationLoopback bool
@@ -120,10 +124,14 @@ type QuarantineDetailDTO struct {
 	EnforcementMode   string                `json:"enforcement_mode"`
 	ReasonSummary     string                `json:"reason_summary"`
 	OwnerHandle       string                `json:"owner_handle"`
+	OwnerTeam         string                `json:"owner_team"`
+	OwnerSource       string                `json:"owner_source"`
 	CreatedByActor    string                `json:"created_by_actor"`
 	ApprovedByUser    *string               `json:"approved_by_user"`
 	MaskedCIHits      int32                 `json:"masked_ci_hits"`
 	SLADueAt          *time.Time            `json:"sla_due_at"`
+	SLANotifiedTier   int16                 `json:"sla_notified_tier"`
+	SLALastNotifiedAt *time.Time            `json:"sla_last_notified_at"`
 	QuarantinedAt     *time.Time            `json:"quarantined_at"`
 	ResolvedAt        *time.Time            `json:"resolved_at"`
 	LastConfirmedAt   *time.Time            `json:"last_confirmed_at"`
@@ -496,8 +504,12 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			return err
 		}
 
-		// 3. Resolve repo policy (provenance recorded on domain_event).
-		resolvedPolicy, err := resolveRepoPolicyTx(ctx, q, tc.OrgID, spec.RepoID)
+		// 3. Resolve spec-aware repo policy (provenance recorded on domain_event).
+		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		})
 		if err != nil {
 			return err
 		}
@@ -532,18 +544,25 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			approvedBy = pgtype.Text{String: tc.ActorID, Valid: true}
 		}
 
+		ownerHandle := strings.TrimSpace(in.OwnerHandle)
+		ownerSource := ""
+		if ownerHandle != "" {
+			ownerSource = ownership.SourceManual
+		}
+
 		rec, err := q.CreateQuarantineRecord(ctx, sqlcdb.CreateQuarantineRecordParams{
 			OrgID:           tc.OrgID,
 			TestSpecID:      spec.ID,
 			Status:          string(targetState),
 			EnforcementMode: enforcementMode,
 			ReasonSummary:   reason,
-			OwnerHandle:     strings.TrimSpace(in.OwnerHandle),
+			OwnerHandle:     ownerHandle,
 			CreatedByActor:  tc.ActorID,
 			ApprovedByUser:  approvedBy,
 			SlaDueAt:        slaDueAt,
 			QuarantinedAt:   quarantinedAt,
 			ResolvedAt:      nil,
+			OwnerSource:     ownerSource,
 		})
 		if err != nil {
 			return err
@@ -602,6 +621,18 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			IdempotencyKey: fmt.Sprintf("%s:%s", evType, ev.EventID),
 		}); err != nil {
 			return err
+		}
+
+		// Enqueue async CODEOWNERS + git blame resolution when no explicit manual owner was supplied
+		// and a configured ownership client + River queue are attached (strictly outside DB tx — Invariant #12).
+		if ownerHandle == "" && s.hasJobInserter() && github.OwnershipClientConfigured(s.ownershipClient()) {
+			if err := s.enqueueTx(ctx, tx, ResolveOwnershipArgs{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: rec.ID,
+				Force:              false,
+			}, nil); err != nil {
+				return fmt.Errorf("enqueue ownership resolve job: %w", err)
+			}
 		}
 
 		detail, err = loadQuarantineDetailTx(ctx, q, tc.OrgID, rec.ID, true)
@@ -719,7 +750,11 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			}
 		}
 
-		resolvedPolicy, err := resolveRepoPolicyTx(ctx, q, tc.OrgID, spec.RepoID)
+		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		})
 		if err != nil {
 			return err
 		}
@@ -766,8 +801,14 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			nextReason = strings.TrimSpace(*in.ReasonSummary)
 		}
 		nextOwner := rec.OwnerHandle
+		nextOwnerSource := rec.OwnerSource
 		if in.OwnerHandle != nil {
 			nextOwner = strings.TrimSpace(*in.OwnerHandle)
+			if nextOwner != "" {
+				nextOwnerSource = ownership.SourceManual
+			} else {
+				nextOwnerSource = ""
+			}
 		}
 
 		approvedBy := rec.ApprovedByUser
@@ -806,6 +847,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			QuarantinedAt:   quarantinedAt,
 			ResolvedAt:      resolvedAt,
 			RecoveryCycle:   nextRecoveryCycle,
+			OwnerSource:     nextOwnerSource,
 		})
 		if err != nil {
 			return err
@@ -972,9 +1014,9 @@ func (s *Service) ListQuarantines(ctx context.Context, f ListQuarantinesFilter) 
 			out = append(out, toQuarantineDetailDTO(
 				r.ID, r.OrgID, r.RepoID, r.TestSpecID, r.TestKey, r.Suite, r.FilePath,
 				r.CanonicalName, r.VariantKey, r.Status, r.SpecCurrentState,
-				r.EnforcementMode, r.ReasonSummary, r.OwnerHandle, r.CreatedByActor,
-				r.ApprovedByUser, r.MaskedCiHits, r.SlaDueAt, r.QuarantinedAt, r.ResolvedAt,
-				r.LastConfirmedAt, r.ConsecutivePasses,
+				r.EnforcementMode, r.ReasonSummary, r.OwnerHandle, r.OwnerTeam, r.OwnerSource, r.CreatedByActor,
+				r.ApprovedByUser, r.MaskedCiHits, r.SlaDueAt, r.SlaNotifiedTier, r.SlaLastNotifiedAt,
+				r.QuarantinedAt, r.ResolvedAt, r.LastConfirmedAt, r.ConsecutivePasses,
 				r.CreatedAt, r.UpdatedAt, sigs, nil,
 			))
 		}
@@ -1037,7 +1079,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 	var resp IngestRunResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		// 1. Resolve repository & effective policy snapshot with provenance.
-		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, in.RepoID)
+		resolvedPolicy, orgRow, repoRow, err := resolveSpecPolicyWithOrgRepoTx(ctx, q, tc.OrgID, in.RepoID, nil)
 		if err != nil {
 			return err
 		}
@@ -1122,6 +1164,9 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		passedQuarantinedSpecs := make(map[uuid.UUID]uuid.UUID) // quarantine_record_id -> test_spec_id
 		failedQuarantinedRecs := make(map[uuid.UUID]bool)       // records with failure/drift/flaky in this run
 
+		defaultBranchRun := isDefaultBranchRun(in.Branch, repoRow.DefaultBranch)
+		touchedDefaultSpecs := make(map[uuid.UUID]struct{})
+
 		for _, obs := range in.Observations {
 			id := fingerprint.TestIdentity{
 				Suite:             obs.Suite,
@@ -1133,6 +1178,25 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			spec, err := upsertSpecTx(ctx, q, tc.OrgID, in.RepoID, id)
 			if err != nil {
 				return err
+			}
+			specPolicy := resolveSnapshotFromRows(orgRow, repoRow, &policy.SpecMatchContext{
+				FilePath: spec.FilePath,
+				Suite:    spec.Suite,
+				Variant:  spec.VariantKey,
+			})
+
+			// Record default-branch observation timestamp when the spec actually executed on the
+			// repository's default branch (prevents false stale-spec retirement of active specs).
+			if obs.RawOutcome != report.OutcomeSkippedByManifest && defaultBranchRun {
+				if _, seen := touchedDefaultSpecs[spec.ID]; !seen {
+					if err := q.TouchTestSpecDefaultBranchSeen(ctx, sqlcdb.TouchTestSpecDefaultBranchSeenParams{
+						OrgID: tc.OrgID,
+						ID:    spec.ID,
+					}); err != nil {
+						return err
+					}
+					touchedDefaultSpecs[spec.ID] = struct{}{}
+				}
 			}
 
 			// Re-introducing a RETIRED spec in a live test run restores it to HEALTHY through
@@ -1181,6 +1245,20 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				activeRec, matchedSpecState, err := findApplicableQuarantineTx(ctx, q, tc.OrgID, in.RepoID, spec, id)
 				if err != nil {
 					return err
+				}
+				// When a concrete browser variant (e.g. chromium) runs on the default branch and
+				// matches a wildcard quarantine (variant = "*"), also refresh the wildcard spec's
+				// last_seen_on_default_branch_at so it is never falsely auto-retired.
+				if defaultBranchRun && activeRec != nil && activeRec.TestSpecID != spec.ID {
+					if _, seen := touchedDefaultSpecs[activeRec.TestSpecID]; !seen {
+						if err := q.TouchTestSpecDefaultBranchSeen(ctx, sqlcdb.TouchTestSpecDefaultBranchSeenParams{
+							OrgID: tc.OrgID,
+							ID:    activeRec.TestSpecID,
+						}); err != nil {
+							return err
+						}
+						touchedDefaultSpecs[activeRec.TestSpecID] = struct{}{}
+					}
 				}
 				matchesBoundRerun := boundRerun != nil && (spec.ID == boundRerun.TestSpecID || (activeRec != nil && activeRec.ID == boundRerun.QuarantineRecordID))
 
@@ -1247,6 +1325,17 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				if err != nil {
 					return err
 				}
+				if defaultBranchRun && activeRec != nil && activeRec.TestSpecID != spec.ID {
+					if _, seen := touchedDefaultSpecs[activeRec.TestSpecID]; !seen {
+						if err := q.TouchTestSpecDefaultBranchSeen(ctx, sqlcdb.TouchTestSpecDefaultBranchSeenParams{
+							OrgID: tc.OrgID,
+							ID:    activeRec.TestSpecID,
+						}); err != nil {
+							return err
+						}
+						touchedDefaultSpecs[activeRec.TestSpecID] = struct{}{}
+					}
+				}
 				if matchedSpecState != "" {
 					specState = matchedSpecState
 				}
@@ -1300,7 +1389,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 						ev.effectiveOutcome = EffectiveQuarantinedDrift
 						ev.fingerprintMiss = true
 						summary.QuarantinedDrift++
-						if resolvedPolicy.Effective.DriftBlocksCI {
+						if specPolicy.Effective.DriftBlocksCI {
 							ciVerdict = VerdictFail
 						}
 						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
@@ -1561,7 +1650,18 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		// atomically inside the same WithTenantTx (zero synchronous external HTTP calls — Invariant #12).
 		updatedSpecStates := make(map[uuid.UUID]State)
 		if boundRerun != nil && (tally.PassedTotal > 0 || tally.Failed > 0 || tally.RunErrorCount > 0 || tally.BoundMaskedHits > 0 || tally.BoundResetConsecutive) {
-			nextState, err := s.applyRerunIngestionTx(ctx, q, tx, tc, boundRerun.ID, repoRow, resolvedPolicy, in.GithubRunID, tally)
+			rerunPolicy := resolvedPolicy
+			if boundSpec, sErr := q.GetTestSpecDetailByID(ctx, sqlcdb.GetTestSpecDetailByIDParams{
+				OrgID: tc.OrgID,
+				ID:    boundRerun.TestSpecID,
+			}); sErr == nil {
+				rerunPolicy = resolveSnapshotFromRows(orgRow, repoRow, &policy.SpecMatchContext{
+					FilePath: boundSpec.FilePath,
+					Suite:    boundSpec.Suite,
+					Variant:  boundSpec.VariantKey,
+				})
+			}
+			nextState, err := s.applyRerunIngestionTx(ctx, q, tx, tc, boundRerun.ID, repoRow, rerunPolicy, in.GithubRunID, tally)
 			if err != nil {
 				return err
 			}
@@ -1598,10 +1698,15 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				if err != nil {
 					return err
 				}
+				specPolicy := resolveSnapshotFromRows(orgRow, repoRow, &policy.SpecMatchContext{
+					FilePath: specLocked.FilePath,
+					Suite:    specLocked.Suite,
+					Variant:  specLocked.VariantKey,
+				})
 				// Only trigger automatic Burn-In when the background River queue is attached so
 				// ordinary CI ingestion never fails when running without River configured.
-				if int(passes) >= resolvedPolicy.Effective.RecoveryPassThreshold && s.hasJobInserter() {
-					specAfter, err := s.triggerRecoveryBurnInTx(ctx, q, tx, tc, recLocked, specLocked, repoRow, resolvedPolicy, "consecutive_passes")
+				if int(passes) >= specPolicy.Effective.RecoveryPassThreshold && s.hasJobInserter() {
+					specAfter, err := s.triggerRecoveryBurnInTx(ctx, q, tx, tc, recLocked, specLocked, repoRow, specPolicy, "consecutive_passes")
 					if err != nil {
 						return err
 					}
@@ -1669,30 +1774,19 @@ func resolveRepoPolicyTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID u
 }
 
 func resolveRepoPolicyWithRepoTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID) (policy.ResolvedPolicySnapshot, sqlcdb.Repository, error) {
-	org, err := q.GetOrganizationByID(ctx, orgID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, ErrNotFound
-		}
-		return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, err
+	return resolveSpecPolicyWithRepoTx(ctx, q, orgID, repoID, nil)
+}
+
+func isDefaultBranchRun(branch, defaultBranch string) bool {
+	b := strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	if b == "" {
+		return false
 	}
-	repo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
-		OrgID: orgID,
-		ID:    repoID,
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, ErrNotFound
-		}
-		return policy.ResolvedPolicySnapshot{}, sqlcdb.Repository{}, err
+	def := strings.TrimPrefix(strings.TrimSpace(defaultBranch), "refs/heads/")
+	if def == "" {
+		def = "main"
 	}
-	return policy.Resolve(
-		org.PlanLimits,
-		"org:"+org.Slug,
-		repo.PolicyConfig,
-		"repo:"+repo.GithubFullName,
-		nil,
-	), repo, nil
+	return b == def
 }
 
 func upsertSpecTx(ctx context.Context, q *sqlcdb.Queries, orgID, repoID uuid.UUID, id fingerprint.TestIdentity) (sqlcdb.TestSpec, error) {
@@ -1844,9 +1938,9 @@ func loadQuarantineDetailTx(ctx context.Context, q *sqlcdb.Queries, orgID, recor
 	return toQuarantineDetailDTO(
 		row.ID, row.OrgID, row.RepoID, row.TestSpecID, row.TestKey, row.Suite, row.FilePath,
 		row.CanonicalName, row.VariantKey, row.Status, row.SpecCurrentState,
-		row.EnforcementMode, row.ReasonSummary, row.OwnerHandle, row.CreatedByActor,
-		row.ApprovedByUser, row.MaskedCiHits, row.SlaDueAt, row.QuarantinedAt, row.ResolvedAt,
-		row.LastConfirmedAt, row.ConsecutivePasses,
+		row.EnforcementMode, row.ReasonSummary, row.OwnerHandle, row.OwnerTeam, row.OwnerSource, row.CreatedByActor,
+		row.ApprovedByUser, row.MaskedCiHits, row.SlaDueAt, row.SlaNotifiedTier, row.SlaLastNotifiedAt,
+		row.QuarantinedAt, row.ResolvedAt, row.LastConfirmedAt, row.ConsecutivePasses,
 		row.CreatedAt, row.UpdatedAt, sigs, events,
 	), nil
 }
@@ -1881,10 +1975,13 @@ func listSignaturesDTOTx(ctx context.Context, q *sqlcdb.Queries, orgID, recordID
 
 func toQuarantineDetailDTO(
 	id, orgID, repoID, specID uuid.UUID,
-	testKey, suite, filePath, canonicalName, variantKey, status, specState, mode, reason, owner, createdBy string,
+	testKey, suite, filePath, canonicalName, variantKey, status, specState, mode, reason, owner, ownerTeam, ownerSource, createdBy string,
 	approvedBy pgtype.Text,
 	maskedHits int32,
-	slaDue, quarantinedAt, resolvedAt, lastConfirmedAt *time.Time,
+	slaDue *time.Time,
+	slaNotifiedTier int16,
+	slaLastNotifiedAt *time.Time,
+	quarantinedAt, resolvedAt, lastConfirmedAt *time.Time,
 	consecutivePasses int32,
 	createdAt, updatedAt time.Time,
 	sigs []FailureSignatureDTO,
@@ -1913,10 +2010,14 @@ func toQuarantineDetailDTO(
 		EnforcementMode:   mode,
 		ReasonSummary:     reason,
 		OwnerHandle:       owner,
+		OwnerTeam:         ownerTeam,
+		OwnerSource:       ownerSource,
 		CreatedByActor:    createdBy,
 		ApprovedByUser:    approvedPtr,
 		MaskedCIHits:      maskedHits,
 		SLADueAt:          slaDue,
+		SLANotifiedTier:   slaNotifiedTier,
+		SLALastNotifiedAt: slaLastNotifiedAt,
 		QuarantinedAt:     quarantinedAt,
 		ResolvedAt:        resolvedAt,
 		LastConfirmedAt:   lastConfirmedAt,

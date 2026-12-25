@@ -77,6 +77,7 @@ func main() {
 	// Multi-tenant authorization (CWE-862): prefer per-installation GitHub App tokens; static PATs MUST
 	// be explicitly bound to a single allowed org UUID (GITHUB_DISPATCH_ALLOWED_ORG_ID).
 	var dispatcher github.WorkflowDispatcher = github.UnconfiguredWorkflowDispatcher{Logger: logger}
+	var ownershipClient github.OwnershipClient = github.UnconfiguredOwnershipClient{Logger: logger}
 	if appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID")); appID != "" {
 		pemStr := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
 		if pemStr == "" {
@@ -88,15 +89,20 @@ func main() {
 			logger.Error("failed to parse GITHUB_APP_PRIVATE_KEY", "error", err)
 			os.Exit(1)
 		}
+		appTP := &github.AppInstallationTokenProvider{
+			AppID:      appID,
+			PrivateKey: privKey,
+			BaseURL:    ghAPIURL,
+		}
 		dispatcher = github.NewHTTPWorkflowDispatcher(github.WorkflowDispatcherConfig{
-			BaseURL: ghAPIURL,
-			TokenProvider: &github.AppInstallationTokenProvider{
-				AppID:      appID,
-				PrivateKey: privKey,
-				BaseURL:    ghAPIURL,
-			},
+			BaseURL:       ghAPIURL,
+			TokenProvider: appTP,
 		})
-		logger.Info("github app per-installation workflow_dispatch client enabled", "app_id", appID)
+		ownershipClient = github.NewHTTPOwnershipClient(github.OwnershipClientConfig{
+			BaseURL:       ghAPIURL,
+			TokenProvider: appTP,
+		})
+		logger.Info("github app per-installation workflow_dispatch & ownership clients enabled", "app_id", appID)
 	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
 		rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_ALLOWED_ORG_ID"))
 		allowedOrgID, err := uuid.Parse(rawOrgID)
@@ -109,9 +115,14 @@ func main() {
 			Token:        ghToken,
 			AllowedOrgID: allowedOrgID,
 		})
-		logger.Info("github single-org workflow_dispatch client enabled", "allowed_org_id", allowedOrgID)
+		ownershipClient = github.NewHTTPOwnershipClient(github.OwnershipClientConfig{
+			BaseURL:      ghAPIURL,
+			Token:        ghToken,
+			AllowedOrgID: allowedOrgID,
+		})
+		logger.Info("github single-org workflow_dispatch & ownership clients enabled", "allowed_org_id", allowedOrgID)
 	} else {
-		logger.Warn("no GitHub workflow_dispatch credentials configured; dispatch jobs will fail closed until configured")
+		logger.Warn("no GitHub credentials configured; dispatch and ownership jobs will fail closed until configured")
 	}
 
 	// Configure optional Stage 2 Drift Engine (Gemini REST adapter, HTTPS-enforced per CWE-319).
@@ -164,6 +175,7 @@ func main() {
 	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
 	qSvc := quarantine.NewService(pool)
 	qSvc.SetIntegrationCipher(integrationCipher)
+	qSvc.SetOwnershipClient(ownershipClient)
 	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
 		Schema:            db.RiverSchema,
 		StartWorkers:      startWorkers,
@@ -171,6 +183,7 @@ func main() {
 		DriftEmbedder:     driftEmbedder,
 		DriftJudge:        driftJudge,
 		IntegrationCipher: integrationCipher,
+		OwnershipClient:   ownershipClient,
 	})
 	if err != nil {
 		logger.Error("failed to initialize River client", "error", err)
@@ -223,6 +236,7 @@ func main() {
 		ArtifactPresigner:        artifactPresigner,
 		IntegrationCipher:        integrationCipher,
 		SlackGlobalSigningSecret: strings.TrimSpace(os.Getenv("SLACK_SIGNING_SECRET")),
+		OwnershipClient:          ownershipClient,
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string

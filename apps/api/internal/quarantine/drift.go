@@ -16,6 +16,7 @@ import (
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -361,7 +362,11 @@ func (s *Service) ClaimDriftIncident(ctx context.Context, recordID, incidentID u
 			return ErrDriftIncidentAlreadyResolved
 		}
 
-		resolvedPolicy, err := resolveRepoPolicyTx(ctx, q, tc.OrgID, spec.RepoID)
+		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		})
 		if err != nil {
 			return err
 		}
@@ -496,7 +501,11 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 			return ErrDriftIncidentAlreadyResolved
 		}
 
-		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID)
+		resolvedPolicy, repoRow, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		})
 		if err != nil {
 			return err
 		}

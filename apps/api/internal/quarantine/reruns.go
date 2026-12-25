@@ -156,7 +156,11 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 			return ErrRecordAlreadyResolved
 		}
 
-		resolvedPolicy, repoRow, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID)
+		resolvedPolicy, repoRow, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
+		})
 		if err != nil {
 			return err
 		}
@@ -488,6 +492,7 @@ func transitionRecordSystemTx(
 		QuarantinedAt:   rec.QuarantinedAt,
 		ResolvedAt:      resolvedAt,
 		RecoveryCycle:   nextCycle,
+		OwnerSource:     rec.OwnerSource,
 	})
 	if err != nil {
 		return rec, spec, err

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -40,6 +41,10 @@ type CardContext struct {
 	EnforcementMode    string
 	ReasonSummary      string
 	OwnerHandle        string
+	OwnerTeam          string
+	SLATier            int16
+	SLATargetRole      string
+	SLADueAt           *time.Time
 	DriftVerdict       string
 	DriftSummary       string
 	AppBaseURL         string
@@ -149,6 +154,49 @@ func BuildBurnInPassedCard(c CardContext) (string, []map[string]any) {
 			buttonBlock("Approve Unquarantine", ActionUnquarantineApprove, val, "primary"),
 			buttonBlock("Keep Quarantined", ActionUnquarantineReject, val, "danger"),
 		),
+	}
+	return fallback, blocks
+}
+
+// BuildSLABreachCard constructs the Slack Block Kit escalation nudge for quarantine.sla.breached
+// (Tier 1: Owner -> Tier 2: Team -> Tier 3: Engineering Manager).
+func BuildSLABreachCard(c CardContext) (string, []map[string]any) {
+	specLabel := formatSpecLabel(c)
+	role := strings.TrimSpace(c.SLATargetRole)
+	if role == "" {
+		role = "Owner"
+	}
+	owner := strings.TrimSpace(c.OwnerHandle)
+	if owner == "" {
+		owner = "unassigned"
+	}
+	team := strings.TrimSpace(c.OwnerTeam)
+	if team == "" {
+		team = "unassigned"
+	}
+	dueStr := "unknown"
+	if c.SLADueAt != nil {
+		dueStr = c.SLADueAt.UTC().Format(time.RFC3339)
+	}
+
+	fallback := fmt.Sprintf("Quarantine SLA Breached (Tier %d — %s): %s (%s)", c.SLATier, role, c.CanonicalName, c.RepoFullName)
+	blocks := []map[string]any{
+		headerBlock(fmt.Sprintf("Quarantine SLA Breached — Tier %d (%s)", c.SLATier, role)),
+		sectionBlock(fmt.Sprintf("*Spec:* %s\n*Repo:* `%s` | *Owner:* `%s` | *Team:* `%s`\n*SLA Due:* `%s`\n*Reason:* %s",
+			escapeMrkdwn(specLabel),
+			escapeMrkdwn(c.RepoFullName),
+			escapeMrkdwn(owner),
+			escapeMrkdwn(team),
+			escapeMrkdwn(dueStr),
+			escapeMrkdwn(truncateText(c.ReasonSummary, 300)),
+		)),
+	}
+	if specURL := safeHTTPSPath(c.AppBaseURL, "/"); specURL != "" {
+		blocks = append(blocks, actionsBlock(map[string]any{
+			"type": "button",
+			"text": map[string]any{"type": "plain_text", "text": "Open Quarantine Queue"},
+			"url":  specURL,
+		}))
 	}
 	return fallback, blocks
 }

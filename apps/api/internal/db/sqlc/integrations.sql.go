@@ -303,10 +303,13 @@ SELECT
     qr.enforcement_mode,
     qr.reason_summary,
     qr.owner_handle,
+    qr.owner_source,
     qr.created_by_actor,
     qr.approved_by_user,
     qr.masked_ci_hits,
     qr.sla_due_at,
+    qr.sla_notified_tier,
+    qr.sla_last_notified_at,
     qr.quarantined_at,
     qr.resolved_at,
     qr.recovery_cycle,
@@ -316,6 +319,7 @@ SELECT
     ts.canonical_name,
     ts.test_title,
     ts.variant_key,
+    ts.owner_team,
     r.github_full_name
 FROM quarantine_records qr
 JOIN test_specs ts
@@ -340,10 +344,13 @@ type GetQuarantineNotificationContextRow struct {
 	EnforcementMode    string      `json:"enforcement_mode"`
 	ReasonSummary      string      `json:"reason_summary"`
 	OwnerHandle        string      `json:"owner_handle"`
+	OwnerSource        string      `json:"owner_source"`
 	CreatedByActor     string      `json:"created_by_actor"`
 	ApprovedByUser     pgtype.Text `json:"approved_by_user"`
 	MaskedCiHits       int32       `json:"masked_ci_hits"`
 	SlaDueAt           *time.Time  `json:"sla_due_at"`
+	SlaNotifiedTier    int16       `json:"sla_notified_tier"`
+	SlaLastNotifiedAt  *time.Time  `json:"sla_last_notified_at"`
 	QuarantinedAt      *time.Time  `json:"quarantined_at"`
 	ResolvedAt         *time.Time  `json:"resolved_at"`
 	RecoveryCycle      int32       `json:"recovery_cycle"`
@@ -353,6 +360,7 @@ type GetQuarantineNotificationContextRow struct {
 	CanonicalName      string      `json:"canonical_name"`
 	TestTitle          string      `json:"test_title"`
 	VariantKey         string      `json:"variant_key"`
+	OwnerTeam          string      `json:"owner_team"`
 	GithubFullName     string      `json:"github_full_name"`
 }
 
@@ -367,10 +375,13 @@ func (q *Queries) GetQuarantineNotificationContext(ctx context.Context, arg GetQ
 		&i.EnforcementMode,
 		&i.ReasonSummary,
 		&i.OwnerHandle,
+		&i.OwnerSource,
 		&i.CreatedByActor,
 		&i.ApprovedByUser,
 		&i.MaskedCiHits,
 		&i.SlaDueAt,
+		&i.SlaNotifiedTier,
+		&i.SlaLastNotifiedAt,
 		&i.QuarantinedAt,
 		&i.ResolvedAt,
 		&i.RecoveryCycle,
@@ -380,6 +391,7 @@ func (q *Queries) GetQuarantineNotificationContext(ctx context.Context, arg GetQ
 		&i.CanonicalName,
 		&i.TestTitle,
 		&i.VariantKey,
+		&i.OwnerTeam,
 		&i.GithubFullName,
 	)
 	return i, err

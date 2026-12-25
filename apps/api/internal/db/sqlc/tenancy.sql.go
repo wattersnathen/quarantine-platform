@@ -71,7 +71,7 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (Cre
 const createRepository = `-- name: CreateRepository :one
 INSERT INTO repositories (org_id, github_full_name, github_installation_id, policy_config)
 VALUES ($1, $2, $3, $4)
-RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 `
 
 type CreateRepositoryParams struct {
@@ -98,6 +98,9 @@ func (q *Queries) CreateRepository(ctx context.Context, arg CreateRepositoryPara
 		&i.CreatedAt,
 		&i.DefaultBranch,
 		&i.RerunWorkflowFile,
+		&i.QuarantineYamlSha,
+		&i.QuarantineYamlSyncedAt,
+		&i.QuarantineYamlError,
 	)
 	return i, err
 }
@@ -165,7 +168,7 @@ func (q *Queries) GetOrganizationByID(ctx context.Context, id uuid.UUID) (Organi
 }
 
 const getRepositoryByID = `-- name: GetRepositoryByID :one
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 FROM repositories
 WHERE org_id = $1 AND id = $2
 `
@@ -187,6 +190,9 @@ func (q *Queries) GetRepositoryByID(ctx context.Context, arg GetRepositoryByIDPa
 		&i.CreatedAt,
 		&i.DefaultBranch,
 		&i.RerunWorkflowFile,
+		&i.QuarantineYamlSha,
+		&i.QuarantineYamlSyncedAt,
+		&i.QuarantineYamlError,
 	)
 	return i, err
 }
@@ -276,7 +282,7 @@ func (q *Queries) ListOrgMemberships(ctx context.Context, orgID uuid.UUID) ([]Or
 }
 
 const listRepositories = `-- name: ListRepositories :many
-SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 FROM repositories
 WHERE org_id = $1
 ORDER BY created_at DESC
@@ -300,6 +306,9 @@ func (q *Queries) ListRepositories(ctx context.Context, orgID uuid.UUID) ([]Repo
 			&i.CreatedAt,
 			&i.DefaultBranch,
 			&i.RerunWorkflowFile,
+			&i.QuarantineYamlSha,
+			&i.QuarantineYamlSyncedAt,
+			&i.QuarantineYamlError,
 		); err != nil {
 			return nil, err
 		}
@@ -333,6 +342,38 @@ func (q *Queries) LookupAPIKeyByHash(ctx context.Context, pKeyHash string) (Look
 		&i.RepoID,
 		&i.ActorType,
 		&i.Scopes,
+	)
+	return i, err
+}
+
+const recordRepositoryYAMLSyncError = `-- name: RecordRepositoryYAMLSyncError :one
+UPDATE repositories
+SET quarantine_yaml_error = $3
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
+`
+
+type RecordRepositoryYAMLSyncErrorParams struct {
+	OrgID               uuid.UUID `json:"org_id"`
+	ID                  uuid.UUID `json:"id"`
+	QuarantineYamlError string    `json:"quarantine_yaml_error"`
+}
+
+func (q *Queries) RecordRepositoryYAMLSyncError(ctx context.Context, arg RecordRepositoryYAMLSyncErrorParams) (Repository, error) {
+	row := q.db.QueryRow(ctx, recordRepositoryYAMLSyncError, arg.OrgID, arg.ID, arg.QuarantineYamlError)
+	var i Repository
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.GithubFullName,
+		&i.GithubInstallationID,
+		&i.PolicyConfig,
+		&i.CreatedAt,
+		&i.DefaultBranch,
+		&i.RerunWorkflowFile,
+		&i.QuarantineYamlSha,
+		&i.QuarantineYamlSyncedAt,
+		&i.QuarantineYamlError,
 	)
 	return i, err
 }
@@ -439,6 +480,77 @@ func (q *Queries) UpdateOrganizationName(ctx context.Context, arg UpdateOrganiza
 		&i.ExternalAuthOrgID,
 		&i.PlanLimits,
 		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const updateOrganizationPolicy = `-- name: UpdateOrganizationPolicy :one
+UPDATE organizations
+SET plan_limits = $2
+WHERE id = $1
+RETURNING id, slug, name, external_auth_org_id, plan_limits, created_at
+`
+
+type UpdateOrganizationPolicyParams struct {
+	ID         uuid.UUID `json:"id"`
+	PlanLimits []byte    `json:"plan_limits"`
+}
+
+func (q *Queries) UpdateOrganizationPolicy(ctx context.Context, arg UpdateOrganizationPolicyParams) (Organization, error) {
+	row := q.db.QueryRow(ctx, updateOrganizationPolicy, arg.ID, arg.PlanLimits)
+	var i Organization
+	err := row.Scan(
+		&i.ID,
+		&i.Slug,
+		&i.Name,
+		&i.ExternalAuthOrgID,
+		&i.PlanLimits,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const updateRepositoryPolicy = `-- name: UpdateRepositoryPolicy :one
+UPDATE repositories
+SET policy_config = $3,
+    quarantine_yaml_sha = $4,
+    quarantine_yaml_synced_at = $5,
+    quarantine_yaml_error = $6
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
+`
+
+type UpdateRepositoryPolicyParams struct {
+	OrgID                  uuid.UUID  `json:"org_id"`
+	ID                     uuid.UUID  `json:"id"`
+	PolicyConfig           []byte     `json:"policy_config"`
+	QuarantineYamlSha      string     `json:"quarantine_yaml_sha"`
+	QuarantineYamlSyncedAt *time.Time `json:"quarantine_yaml_synced_at"`
+	QuarantineYamlError    string     `json:"quarantine_yaml_error"`
+}
+
+func (q *Queries) UpdateRepositoryPolicy(ctx context.Context, arg UpdateRepositoryPolicyParams) (Repository, error) {
+	row := q.db.QueryRow(ctx, updateRepositoryPolicy,
+		arg.OrgID,
+		arg.ID,
+		arg.PolicyConfig,
+		arg.QuarantineYamlSha,
+		arg.QuarantineYamlSyncedAt,
+		arg.QuarantineYamlError,
+	)
+	var i Repository
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.GithubFullName,
+		&i.GithubInstallationID,
+		&i.PolicyConfig,
+		&i.CreatedAt,
+		&i.DefaultBranch,
+		&i.RerunWorkflowFile,
+		&i.QuarantineYamlSha,
+		&i.QuarantineYamlSyncedAt,
+		&i.QuarantineYamlError,
 	)
 	return i, err
 }

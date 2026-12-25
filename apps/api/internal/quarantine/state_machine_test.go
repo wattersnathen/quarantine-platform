@@ -4,10 +4,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
 
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -134,5 +136,31 @@ func TestTruncateError_UTF8RuneBoundary(t *testing.T) {
 	exact := strings.Repeat("a", 997) + "€"
 	if gotExact := truncateError(exact, 1000); gotExact != exact {
 		t.Fatalf("expected exact 1000-byte valid UTF-8 string unchanged, got len=%d", len(gotExact))
+	}
+}
+
+func TestComputeSLATier(t *testing.T) {
+	eff := policy.PlatformDefaults()
+	eff.SLAEscalationTeamHours = 24
+	eff.SLAEscalationEMHours = 72
+	due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		now      time.Time
+		wantTier int16
+		wantRole string
+	}{
+		{due.Add(-1 * time.Minute), 0, ""},
+		{due, SLATierOwner, "Owner"},
+		{due.Add(23 * time.Hour), SLATierOwner, "Owner"},
+		{due.Add(24 * time.Hour), SLATierTeam, "Team"},
+		{due.Add(71 * time.Hour), SLATierTeam, "Team"},
+		{due.Add(72 * time.Hour), SLATierEM, "Engineering Manager"},
+	}
+	for _, tc := range cases {
+		tier, role := computeSLATier(due, tc.now, eff)
+		if tier != tc.wantTier || role != tc.wantRole {
+			t.Errorf("computeSLATier(overdue=%v) = (%d, %q), want (%d, %q)", tc.now.Sub(due), tier, role, tc.wantTier, tc.wantRole)
+		}
 	}
 }

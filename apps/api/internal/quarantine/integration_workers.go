@@ -42,6 +42,8 @@ type SlackNotifyArgs struct {
 	DriftIncidentID    *uuid.UUID `json:"drift_incident_id,omitempty"`
 	DriftVerdict       string     `json:"drift_verdict,omitempty"`
 	DriftSummary       string     `json:"drift_summary,omitempty"`
+	SLATier            int16      `json:"sla_tier,omitempty"`
+	SLATargetRole      string     `json:"sla_target_role,omitempty"`
 	IdempotencyKey     string     `json:"idempotency_key" river:"unique"`
 }
 
@@ -82,6 +84,8 @@ type integrationNotificationInput struct {
 	DriftIncidentID *uuid.UUID
 	DriftVerdict    string
 	DriftSummary    string
+	SLATier         int16
+	SLATargetRole   string
 	IdempotencyKey  string
 }
 
@@ -105,9 +109,9 @@ func enqueueIntegrationNotificationsTx(
 		idem = in.EventType + ":" + in.RecordID.String()
 	}
 
-	// Slack interactive Block Kit cards on proposal, drift detection, and burn-in approval.
+	// Slack interactive Block Kit cards on proposal, drift detection, burn-in approval, and SLA breach escalations.
 	switch in.EventType {
-	case "quarantine.proposed", "quarantine.drift.detected", "quarantine.burnin.passed":
+	case "quarantine.proposed", "quarantine.drift.detected", "quarantine.burnin.passed", "quarantine.sla.breached":
 		enabled, err := q.HasEnabledIntegrationConfig(ctx, sqlcdb.HasEnabledIntegrationConfigParams{
 			OrgID:    orgID,
 			Provider: IntegrationProviderSlack,
@@ -123,6 +127,8 @@ func enqueueIntegrationNotificationsTx(
 				DriftIncidentID:    in.DriftIncidentID,
 				DriftVerdict:       in.DriftVerdict,
 				DriftSummary:       in.DriftSummary,
+				SLATier:            in.SLATier,
+				SLATargetRole:      in.SLATargetRole,
 				IdempotencyKey:     idem,
 			}, nil); err != nil {
 				return fmt.Errorf("enqueue slack.notify job: %w", err)
@@ -157,6 +163,10 @@ func enqueueIntegrationNotificationsTx(
 		jiraAction = JiraActionAddComment
 		jiraComment = "Quarantine Platform: spec verified and returned to HEALTHY (unquarantined)."
 		jiraIdem = "unquarantined:" + idem
+	case "quarantine.spec.retired":
+		jiraAction = JiraActionAddComment
+		jiraComment = "Quarantine Platform: spec transitioned to RETIRED (quarantine history preserved)."
+		jiraIdem = "retired:" + idem
 	}
 
 	if jiraAction != "" {
@@ -324,6 +334,10 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 		EnforcementMode:    cardCtx.EnforcementMode,
 		ReasonSummary:      redactSensitiveText(cardCtx.ReasonSummary),
 		OwnerHandle:        redactSensitiveText(cardCtx.OwnerHandle),
+		OwnerTeam:          redactSensitiveText(cardCtx.OwnerTeam),
+		SLATier:            job.Args.SLATier,
+		SLATargetRole:      job.Args.SLATargetRole,
+		SLADueAt:           cardCtx.SlaDueAt,
 		DriftVerdict:       job.Args.DriftVerdict,
 		DriftSummary:       redactSensitiveText(job.Args.DriftSummary),
 		AppBaseURL:         settings.AppBaseURL,
@@ -340,6 +354,8 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 		fallbackText, blocks = slack.BuildDriftCard(c)
 	case "quarantine.burnin.passed":
 		fallbackText, blocks = slack.BuildBurnInPassedCard(c)
+	case "quarantine.sla.breached":
+		fallbackText, blocks = slack.BuildSLABreachCard(c)
 	default:
 		return nil
 	}

@@ -110,6 +110,12 @@ func ValidateAPIBaseURL(rawURL string, allowInsecureLoopback bool) error {
 	if err != nil {
 		return fmt.Errorf("invalid GITHUB_API_URL %q: %w", rawURL, err)
 	}
+	if parsed.User != nil {
+		return fmt.Errorf("GITHUB_API_URL %q must not contain userinfo", rawURL)
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("GITHUB_API_URL %q must not contain query parameters or fragments", rawURL)
+	}
 	host := strings.ToLower(parsed.Hostname())
 	if host == "" {
 		return fmt.Errorf("GITHUB_API_URL %q must include a host", rawURL)
@@ -257,10 +263,11 @@ func (p *StaticScopedTokenProvider) TokenForDispatch(_ context.Context, req Work
 // AppInstallationTokenProvider mints short-lived GitHub App installation tokens
 // scoped strictly to the target installation ID and single target repository.
 type AppInstallationTokenProvider struct {
-	AppID      string
-	PrivateKey *rsa.PrivateKey
-	BaseURL    string
-	Client     *http.Client
+	AppID                 string
+	PrivateKey            *rsa.PrivateKey
+	BaseURL               string
+	AllowInsecureLoopback bool
+	Client                *http.Client
 }
 
 // ParseRSAPrivateKeyPEM parses a PKCS#1 or PKCS#8 PEM-encoded RSA private key for a GitHub App.
@@ -284,6 +291,14 @@ func ParseRSAPrivateKeyPEM(pemBytes []byte) (*rsa.PrivateKey, error) {
 }
 
 func (p *AppInstallationTokenProvider) TokenForDispatch(ctx context.Context, req WorkflowDispatchRequest) (string, error) {
+	return p.TokenForPermissions(ctx, req, map[string]string{
+		"actions": "write",
+	})
+}
+
+// TokenForPermissions mints a short-lived GitHub App installation token scoped strictly
+// to the target installation ID, single target repository, and requested least-privilege permissions.
+func (p *AppInstallationTokenProvider) TokenForPermissions(ctx context.Context, req WorkflowDispatchRequest, permissions map[string]string) (string, error) {
 	if strings.TrimSpace(p.AppID) == "" || p.PrivateKey == nil {
 		return "", &DispatchError{Retryable: false, Message: "github app credentials are not configured"}
 	}
@@ -304,12 +319,13 @@ func (p *AppInstallationTokenProvider) TokenForDispatch(ctx context.Context, req
 	if baseURL == "" {
 		baseURL = DefaultAPIBaseURL
 	}
+	if err := ValidateAPIBaseURL(baseURL, p.AllowInsecureLoopback); err != nil {
+		return "", &DispatchError{Retryable: false, Message: err.Error()}
+	}
 	endpoint := fmt.Sprintf("%s/app/installations/%d/access_tokens", baseURL, req.InstallationID)
 	bodyBytes, err := json.Marshal(map[string]any{
 		"repositories": []string{repo},
-		"permissions": map[string]string{
-			"actions": "write",
-		},
+		"permissions":  permissions,
 	})
 	if err != nil {
 		return "", &DispatchError{Retryable: false, Message: fmt.Sprintf("marshal installation token request: %v", err)}
@@ -325,22 +341,31 @@ func (p *AppInstallationTokenProvider) TokenForDispatch(ctx context.Context, req
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	httpReq.Header.Set("User-Agent", "quarantine-platform-api")
 
-	client := newSafeHTTPClient(p.Client)
+	client := newStrictOwnershipHTTPClient(p.Client, p.AllowInsecureLoopback)
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return "", &DispatchError{Retryable: true, Message: err.Error()}
+		if errors.Is(err, errOwnershipRedirectBlocked) {
+			return "", &DispatchError{Retryable: false, Message: "github installation token outbound redirect blocked"}
+		}
+		if errors.Is(err, errOwnershipSSRFBlocked) {
+			return "", &DispatchError{Retryable: false, Message: "github installation token connection to non-public IP blocked"}
+		}
+		if errors.Is(err, context.Canceled) {
+			return "", &DispatchError{Retryable: false, Message: "github installation token request canceled"}
+		}
+		return "", &DispatchError{Retryable: true, Message: "github installation token transport request failed"}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		msg := strings.TrimSpace(string(rawBody))
-		if msg == "" {
-			msg = http.StatusText(resp.StatusCode)
-		}
 		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 ||
-			(resp.StatusCode == http.StatusForbidden && isRateLimited(resp, msg))
-		return "", &DispatchError{StatusCode: resp.StatusCode, Retryable: retryable, Message: msg}
+			(resp.StatusCode == http.StatusForbidden && isRateLimited(resp, string(rawBody)))
+		return "", &DispatchError{
+			StatusCode: resp.StatusCode,
+			Retryable:  retryable,
+			Message:    fmt.Sprintf("github installation token API returned HTTP %d", resp.StatusCode),
+		}
 	}
 
 	var tokenResp struct {
