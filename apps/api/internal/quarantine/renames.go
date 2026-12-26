@@ -44,10 +44,13 @@ type GitHubCredentials struct {
 
 // GitHubWebhookSettings holds non-secret per-org PR-merge automation preferences.
 // All toggles default to true when omitted so zero-config Day 1 works out of the box.
+// PathPrefixes optionally strips configured test-root prefixes (e.g. ["tests", "apps/web/e2e"])
+// when mapping repo-relative Git paths to runner-relative spec paths (such as Playwright testDir).
 type GitHubWebhookSettings struct {
-	AutoMigrateRenames       *bool `json:"auto_migrate_renames,omitempty"`
-	AutoBurnInOnPRMerge      *bool `json:"auto_burn_in_on_pr_merge,omitempty"`
-	TriggerBurnInOnSpecTouch *bool `json:"trigger_burn_in_on_spec_touch,omitempty"`
+	AutoMigrateRenames       *bool    `json:"auto_migrate_renames,omitempty"`
+	AutoBurnInOnPRMerge      *bool    `json:"auto_burn_in_on_pr_merge,omitempty"`
+	TriggerBurnInOnSpecTouch *bool    `json:"trigger_burn_in_on_spec_touch,omitempty"`
+	PathPrefixes             []string `json:"path_prefixes,omitempty"`
 }
 
 func (g GitHubWebhookSettings) autoMigrateRenames() bool {
@@ -70,11 +73,12 @@ type FileRenamePair struct {
 
 // MigrateRenamesInput captures POST /api/v1/repos/{id}/renames.
 type MigrateRenamesInput struct {
-	RepoID    uuid.UUID
-	Renames   []FileRenamePair
-	CommitSHA string
-	PRNumber  *int32
-	Source    string
+	RepoID       uuid.UUID
+	Renames      []FileRenamePair
+	PathPrefixes []string
+	CommitSHA    string
+	PRNumber     *int32
+	Source       string
 }
 
 // TestSpecRenameDTO is the API representation of a test_spec_renames audit row.
@@ -127,12 +131,14 @@ type BurnInEnqueuedDTO struct {
 
 // GitHubWebhookResult is returned by POST /api/v1/webhooks/github[/{external_tenant_id}].
 type GitHubWebhookResult struct {
-	Action         string              `json:"action"` // "processed" | "duplicate_ignored" | "ignored"
-	Reason         string              `json:"reason,omitempty"`
-	RepoID         *uuid.UUID          `json:"repo_id,omitempty"`
-	PRNumber       *int32              `json:"pr_number,omitempty"`
-	MigratedSpecs  int                 `json:"migrated_specs"`
-	BurnInEnqueued []BurnInEnqueuedDTO `json:"burn_in_enqueued"`
+	Action          string              `json:"action"` // "processed" | "duplicate_ignored" | "ignored"
+	Reason          string              `json:"reason,omitempty"`
+	RepoID          *uuid.UUID          `json:"repo_id,omitempty"`
+	PRNumber        *int32              `json:"pr_number,omitempty"`
+	MigratedSpecs   int                 `json:"migrated_specs"`
+	RenameSkipped   int                 `json:"rename_skipped,omitempty"`
+	RenameConflicts []ConflictRenameDTO `json:"rename_conflicts,omitempty"`
+	BurnInEnqueued  []BurnInEnqueuedDTO `json:"burn_in_enqueued"`
 }
 
 // SetPullRequestClient attaches the GitHub pull-request files client for PR-merge webhooks.
@@ -187,6 +193,13 @@ func (s *Service) MigrateRenames(ctx context.Context, in MigrateRenamesInput) (M
 	normalizedPairs, err := normalizeAndValidateRenamePairs(in.Renames)
 	if err != nil {
 		return MigrateRenamesResult{}, err
+	}
+	if len(in.PathPrefixes) > 0 {
+		expanded, err := expandRenamePairsWithPrefixes(normalizedPairs, in.PathPrefixes)
+		if err != nil {
+			return MigrateRenamesResult{}, err
+		}
+		normalizedPairs = expanded
 	}
 	commitSHA := strings.TrimSpace(in.CommitSHA)
 	if len(commitSHA) > 128 {
@@ -568,6 +581,12 @@ func (s *Service) HandleGitHubWebhook(
 				}
 			}
 			sort.Strings(touchedPaths)
+			if len(ghSettings.PathPrefixes) > 0 {
+				if expandedPairs, expErr := expandRenamePairsWithPrefixes(renamePairs, ghSettings.PathPrefixes); expErr == nil {
+					renamePairs = expandedPairs
+				}
+				touchedPaths = expandFilePathsWithPrefixes(touchedPaths, ghSettings.PathPrefixes)
+			}
 		}
 	}
 
@@ -603,30 +622,59 @@ func (s *Service) HandleGitHubWebhook(
 			return err
 		}
 
-		inserted, err := q.InsertProcessedWebhookEvent(tenantCtx, sqlcdb.InsertProcessedWebhookEventParams{
-			OrgID:              tc.OrgID,
-			Provider:           IntegrationProviderGitHub,
-			ExternalTenantID:   cfgRow.ExternalTenantID,
-			DedupeKey:          dedupeKey,
-			QuarantineRecordID: nil,
-		})
-		if err != nil {
-			return err
-		}
-		if inserted == 0 {
-			result.Action = "duplicate_ignored"
-			result.Reason = "delivery_already_processed"
-			return nil
+		// Skip committing the delivery dedupe row when PR-file fallback skipped rename/touch evaluation
+		// (so redelivery after configuring the PR client re-runs rename & touch matching cleanly;
+		// linked_fix_pr Burn-In creation is already idempotent via ErrActiveRerunExists).
+		if fallbackReason == "" {
+			inserted, err := q.InsertProcessedWebhookEvent(tenantCtx, sqlcdb.InsertProcessedWebhookEventParams{
+				OrgID:              tc.OrgID,
+				Provider:           IntegrationProviderGitHub,
+				ExternalTenantID:   cfgRow.ExternalTenantID,
+				DedupeKey:          dedupeKey,
+				QuarantineRecordID: nil,
+			})
+			if err != nil {
+				return err
+			}
+			if inserted == 0 {
+				result.Action = "duplicate_ignored"
+				result.Reason = "delivery_already_processed"
+				return nil
+			}
 		}
 
 		// Sub-step A: Rename resilience migration BEFORE Burn-In lookup so renamed specs
 		// are dispatched using their new post-rename file_path!
+		conflictedNewPaths := make(map[string]bool)
 		if ghSettings.autoMigrateRenames() && len(renamePairs) > 0 {
 			migRes, err := migrateRenamesTx(tenantCtx, q, tc, repoRow.ID, renamePairs, mergeSHA, &prNumber, RenameSourceGitHubWebhook)
 			if err != nil {
 				return err
 			}
 			result.MigratedSpecs = len(migRes.Migrated)
+			result.RenameSkipped = len(migRes.Skipped)
+			if len(migRes.Conflicts) > 0 {
+				result.RenameConflicts = migRes.Conflicts
+				for _, c := range migRes.Conflicts {
+					conflictedNewPaths[c.NewPath] = true
+				}
+				evPayload, _ := json.Marshal(map[string]any{
+					"repo_id":    repoRow.ID,
+					"pr_number":  prNumber,
+					"commit_sha": mergeSHA,
+					"conflicts":  migRes.Conflicts,
+				})
+				if _, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+					OrgID:       tc.OrgID,
+					EventType:   "github.webhook.rename_conflicts",
+					AggregateID: repoRow.ID,
+					ActorID:     tc.ActorID,
+					ActorType:   tc.ActorType,
+					Payload:     evPayload,
+				}); err != nil {
+					return err
+				}
+			}
 		}
 
 		if !ghSettings.autoBurnInOnPRMerge() {
@@ -657,11 +705,23 @@ func (s *Service) HandleGitHubWebhook(
 			}
 		}
 
-		if ghSettings.triggerBurnInOnSpecTouch() && len(touchedPaths) > 0 {
+		// Exclude any destination path whose rename was blocked by an active conflict so we
+		// never mistake an unrelated destination quarantine for the unmigrated source spec.
+		eligibleTouched := touchedPaths
+		if len(conflictedNewPaths) > 0 {
+			eligibleTouched = make([]string, 0, len(touchedPaths))
+			for _, tp := range touchedPaths {
+				if !conflictedNewPaths[tp] {
+					eligibleTouched = append(eligibleTouched, tp)
+				}
+			}
+		}
+
+		if ghSettings.triggerBurnInOnSpecTouch() && len(eligibleTouched) > 0 {
 			touchMatches, err := q.ListActiveQuarantinesByRepoFilePaths(tenantCtx, sqlcdb.ListActiveQuarantinesByRepoFilePathsParams{
 				OrgID:     tc.OrgID,
 				RepoID:    repoRow.ID,
-				FilePaths: touchedPaths,
+				FilePaths: eligibleTouched,
 			})
 			if err != nil {
 				return err
@@ -1050,23 +1110,34 @@ func migrateRenamesTx(
 		}
 	}
 
-	// Re-check planned targets in case a downstream node in a chain/swap was skipped or conflicted,
-	// which means its old slot is NOT being vacated after all!
-	filteredPlans := make([]migrationPlan, 0, len(plans))
-	for _, p := range plans {
-		if existing, exists := lockedByKey[p.newKey]; exists && existing.ID != p.spec.ID && p.supersedeTarget == nil {
-			if !movingIDs[existing.ID] {
-				res.Conflicts = append(res.Conflicts, ConflictRenameDTO{
-					OldPath:           p.oldPath,
-					NewPath:           p.newPath,
-					TestSpecID:        p.spec.ID,
-					ConflictingSpecID: existing.ID,
-					Reason:            "target_spec_did_not_vacate",
-				})
-				continue
+	// Prune dependent plans to a fixed point: if node C in a chain [A->B, B->C, C->D]
+	// is blocked by nonmoving D, C does not vacate, which blocks B, which blocks A.
+	// Iterating until zero plans are pruned keeps movingIDs consistent and prevents UNIQUE violations.
+	filteredPlans := plans
+	for {
+		nextPlans := make([]migrationPlan, 0, len(filteredPlans))
+		prunedAny := false
+		for _, p := range filteredPlans {
+			if existing, exists := lockedByKey[p.newKey]; exists && existing.ID != p.spec.ID && p.supersedeTarget == nil {
+				if !movingIDs[existing.ID] {
+					movingIDs[p.spec.ID] = false
+					prunedAny = true
+					res.Conflicts = append(res.Conflicts, ConflictRenameDTO{
+						OldPath:           p.oldPath,
+						NewPath:           p.newPath,
+						TestSpecID:        p.spec.ID,
+						ConflictingSpecID: existing.ID,
+						Reason:            "target_spec_did_not_vacate",
+					})
+					continue
+				}
 			}
+			nextPlans = append(nextPlans, p)
 		}
-		filteredPlans = append(filteredPlans, p)
+		filteredPlans = nextPlans
+		if !prunedAny {
+			break
+		}
 	}
 	if len(filteredPlans) == 0 {
 		return res, nil
@@ -1111,6 +1182,54 @@ func migrateRenamesTx(
 			TestKey:  p.newKey,
 		}); err != nil {
 			return MigrateRenamesResult{}, err
+		}
+
+		// Preserve Stage 1 known-failure matching across spec renames: when an active quarantine's
+		// stored failure_signatures include old_file_path in stack_anchor, attach a renamed alias
+		// signature with new_file_path so the next failure matches QUARANTINED_KNOWN immediately.
+		if activeRec, activeErr := q.GetActiveQuarantineBySpecID(ctx, sqlcdb.GetActiveQuarantineBySpecIDParams{
+			OrgID:      tc.OrgID,
+			TestSpecID: p.spec.ID,
+		}); activeErr == nil {
+			sigs, sigErr := q.ListFailureSignaturesByRecord(ctx, sqlcdb.ListFailureSignaturesByRecordParams{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: activeRec.ID,
+			})
+			if sigErr != nil {
+				return MigrateRenamesResult{}, sigErr
+			}
+			for _, sig := range sigs {
+				var anchor []string
+				if len(sig.StackAnchor) > 0 {
+					_ = json.Unmarshal(sig.StackAnchor, &anchor)
+				}
+				rewrittenAnchor, changed := fingerprint.RewriteStackAnchorPath(anchor, p.oldPath, p.newPath)
+				if !changed {
+					continue
+				}
+				newHash := fingerprint.ComputeStage1Hash(sig.ErrorType, sig.NormalizedMessage, rewrittenAnchor, sig.FailedLocator)
+				if newHash == sig.StructuralHash {
+					continue
+				}
+				anchorBytes, err := json.Marshal(rewrittenAnchor)
+				if err != nil {
+					return MigrateRenamesResult{}, err
+				}
+				if _, err := q.UpsertFailureSignature(ctx, sqlcdb.UpsertFailureSignatureParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: activeRec.ID,
+					StructuralHash:     newHash,
+					ErrorType:          sig.ErrorType,
+					NormalizedMessage:  sig.NormalizedMessage,
+					StackAnchor:        anchorBytes,
+					FailedLocator:      sig.FailedLocator,
+					IsPrimary:          false,
+				}); err != nil {
+					return MigrateRenamesResult{}, err
+				}
+			}
+		} else if !errors.Is(activeErr, pgx.ErrNoRows) {
+			return MigrateRenamesResult{}, activeErr
 		}
 
 		var supersededID *uuid.UUID
@@ -1204,6 +1323,104 @@ func normalizeAndValidateRenamePairs(raw []FileRenamePair) ([]FileRenamePair, er
 		return nil, fmt.Errorf("%w: renames contained no distinct old_path -> new_path pairs", ErrValidation)
 	}
 	return out, nil
+}
+
+// expandRenamePairsWithPrefixes maps repo-relative Git paths to runner-relative spec paths
+// using explicitly configured test-root prefixes (e.g. "tests" -> maps "tests/a.spec.ts" to
+// "a.spec.ts" alongside the repo-relative path). Never uses unsafe basename-only matching.
+func expandRenamePairsWithPrefixes(pairs []FileRenamePair, rawPrefixes []string) ([]FileRenamePair, error) {
+	prefixes := normalizePathPrefixes(rawPrefixes)
+	if len(prefixes) == 0 {
+		return pairs, nil
+	}
+	seenPair := make(map[string]struct{}, len(pairs)*2)
+	seenOld := make(map[string]struct{}, len(pairs)*2)
+	seenNew := make(map[string]struct{}, len(pairs)*2)
+	out := make([]FileRenamePair, 0, len(pairs)*2)
+
+	addIfUnique := func(oldP, newP string) {
+		if oldP == "" || newP == "" || oldP == newP {
+			return
+		}
+		pk := oldP + "\x00" + newP
+		if _, ok := seenPair[pk]; ok {
+			return
+		}
+		if _, ok := seenOld[oldP]; ok {
+			return
+		}
+		if _, ok := seenNew[newP]; ok {
+			return
+		}
+		seenPair[pk] = struct{}{}
+		seenOld[oldP] = struct{}{}
+		seenNew[newP] = struct{}{}
+		out = append(out, FileRenamePair{OldPath: oldP, NewPath: newP})
+	}
+
+	for _, p := range pairs {
+		addIfUnique(p.OldPath, p.NewPath)
+		for _, pref := range prefixes {
+			oldTrim, okOld := stripConfiguredPrefix(p.OldPath, pref)
+			newTrim, okNew := stripConfiguredPrefix(p.NewPath, pref)
+			if okOld && okNew {
+				addIfUnique(oldTrim, newTrim)
+			}
+		}
+	}
+	return out, nil
+}
+
+func expandFilePathsWithPrefixes(paths []string, rawPrefixes []string) []string {
+	prefixes := normalizePathPrefixes(rawPrefixes)
+	if len(prefixes) == 0 || len(paths) == 0 {
+		return paths
+	}
+	seen := make(map[string]struct{}, len(paths)*2)
+	out := make([]string, 0, len(paths)*2)
+	for _, p := range paths {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		for _, pref := range prefixes {
+			if stripped, ok := stripConfiguredPrefix(p, pref); ok {
+				if _, dup := seen[stripped]; !dup {
+					seen[stripped] = struct{}{}
+					out = append(out, stripped)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func normalizePathPrefixes(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		norm := strings.TrimRight(fingerprint.NormalizeFilePath(p), "/")
+		if norm == "" || strings.HasPrefix(norm, "..") {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
+}
+
+func stripConfiguredPrefix(filePath, prefix string) (string, bool) {
+	if strings.HasPrefix(filePath, prefix+"/") {
+		rest := strings.TrimPrefix(filePath, prefix+"/")
+		if rest != "" {
+			return rest, true
+		}
+	}
+	return "", false
 }
 
 func buildGitHubWebhookDedupeKey(deliveryID, repoFullName string, prNumber int32, rawBody []byte) string {

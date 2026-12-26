@@ -501,10 +501,18 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		}
 
 		// Re-merge unchanged secret fields under lock in case a concurrent update rotated another field.
+		// Verify the locked destination (base_url + external_tenant_id) has NOT changed concurrently
+		// before retaining any secret from the locked row (prevents pairing secret SY with destination X).
+		lockedDestChanged := lockedExisting != nil && (lockedExisting.BaseUrl != baseURL || lockedExisting.ExternalTenantID != verifiedTenantID)
 		var plaintextCreds []byte
 		switch provider {
 		case IntegrationProviderSlack:
 			if lockedExisting != nil && existing != nil && !lockedExisting.UpdatedAt.Equal(existing.UpdatedAt) {
+				if strings.TrimSpace(in.Credentials["bot_token"]) == "" || strings.TrimSpace(in.Credentials["signing_secret"]) == "" {
+					if lockedDestChanged {
+						return fmt.Errorf("%w: integration destination changed concurrently; re-supply full slack credentials", ErrValidation)
+					}
+				}
 				if strings.TrimSpace(in.Credentials["signing_secret"]) == "" {
 					if dec, dErr := cipher.Decrypt(aad, lockedExisting.EncryptedCredentials, lockedExisting.KeyVersion); dErr == nil {
 						var latest SlackCredentials
@@ -521,6 +529,11 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 			}
 		case IntegrationProviderJira:
 			if lockedExisting != nil && existing != nil && !lockedExisting.UpdatedAt.Equal(existing.UpdatedAt) {
+				if strings.TrimSpace(in.Credentials["api_token"]) == "" || strings.TrimSpace(in.Credentials["webhook_secret"]) == "" {
+					if lockedDestChanged {
+						return fmt.Errorf("%w: integration destination changed concurrently; re-supply full jira credentials", ErrValidation)
+					}
+				}
 				if strings.TrimSpace(in.Credentials["webhook_secret"]) == "" {
 					if dec, dErr := cipher.Decrypt(aad, lockedExisting.EncryptedCredentials, lockedExisting.KeyVersion); dErr == nil {
 						var latest JiraCredentials
@@ -538,6 +551,9 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		case IntegrationProviderGitHub:
 			if lockedExisting != nil && existing != nil && !lockedExisting.UpdatedAt.Equal(existing.UpdatedAt) {
 				if strings.TrimSpace(in.Credentials["webhook_secret"]) == "" {
+					if lockedDestChanged {
+						return fmt.Errorf("%w: github external_tenant_id or base_url changed concurrently; re-supply webhook_secret", ErrValidation)
+					}
 					if dec, dErr := cipher.Decrypt(aad, lockedExisting.EncryptedCredentials, lockedExisting.KeyVersion); dErr == nil {
 						var latest GitHubCredentials
 						if json.Unmarshal(dec, &latest) == nil && latest.WebhookSecret != "" {

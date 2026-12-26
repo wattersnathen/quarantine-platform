@@ -530,6 +530,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "ownership_unconfigured", err.Error())
 	case errors.Is(err, github.ErrPullRequestClientUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "pull_request_client_unconfigured", err.Error())
+	case errors.Is(err, github.ErrPRFileListTruncated):
+		writeError(w, http.StatusUnprocessableEntity, "pr_file_list_truncated", err.Error())
 	case isGitHubDispatchError(err):
 		var de *github.DispatchError
 		_ = errors.As(err, &de)

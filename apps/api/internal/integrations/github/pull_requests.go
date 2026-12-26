@@ -27,6 +27,10 @@ const (
 // ErrPullRequestClientUnconfigured is returned when no GitHub PR client credentials are configured.
 var ErrPullRequestClientUnconfigured = errors.New("github pull request client is not configured")
 
+// ErrPRFileListTruncated is returned when a pull request contains more changed files than
+// the client's bounded pagination ceiling (500 files), preventing incomplete rename/touch evaluation.
+var ErrPRFileListTruncated = errors.New("github pull request changed files exceed supported limit of 500")
+
 // VerifyWebhookSignature verifies GitHub's X-Hub-Signature-256 ("sha256=<64-hex>") header
 // against the exact raw HTTP request body bytes BEFORE any JSON parsing (Invariant #19).
 func VerifyWebhookSignature(secret, signatureHeader string, rawBody []byte) error {
@@ -181,6 +185,7 @@ func (c *HTTPPullRequestClient) ListPullRequestFiles(ctx context.Context, req Pu
 	}
 
 	out := make([]PullRequestFile, 0, 32)
+	fullLastPage := false
 	for page := 1; page <= maxPRFilesPages; page++ {
 		endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=%d&page=%d",
 			c.baseURL,
@@ -200,7 +205,34 @@ func (c *HTTPPullRequestClient) ListPullRequestFiles(ctx context.Context, req Pu
 		}
 		out = append(out, pageFiles...)
 		if len(pageFiles) < prFilesPerPage {
+			fullLastPage = false
 			break
+		}
+		if page == maxPRFilesPages {
+			fullLastPage = true
+		}
+	}
+
+	// Probe one extra item beyond maxPRFilesPages so PRs with exactly 500 files succeed
+	// while PRs with 501+ files fail explicitly instead of silently omitting unseen renames/touches.
+	if fullLastPage {
+		probeEndpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=1&page=%d",
+			c.baseURL,
+			url.PathEscape(owner),
+			url.PathEscape(repo),
+			req.PRNumber,
+			maxPRFilesPages*prFilesPerPage+1,
+		)
+		probeBody, err := c.doGET(ctx, token, probeEndpoint)
+		if err != nil {
+			return nil, err
+		}
+		var probeFiles []PullRequestFile
+		if err := json.Unmarshal(probeBody, &probeFiles); err != nil {
+			return nil, &DispatchError{Retryable: false, Message: "invalid JSON from GitHub pull request files probe API"}
+		}
+		if len(probeFiles) > 0 {
+			return nil, ErrPRFileListTruncated
 		}
 	}
 	return out, nil

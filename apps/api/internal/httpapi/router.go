@@ -105,7 +105,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope("repos:write")).Put("/{id}/policy", h.handleUpdateRepoPolicy)
 			r.With(tenant.RequireScope("repos:write")).Post("/{id}/policy/sync-yaml", h.handleSyncRepoPolicyYAML)
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/renames", h.handleListRepoRenames)
-			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeRunsIngest)).Post("/{id}/renames", h.handleMigrateRepoRenames)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeSpecsMigrate)).Post("/{id}/renames", h.handleMigrateRepoRenames)
 		})
 
 		r.Route("/ingest", func(r chi.Router) {

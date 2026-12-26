@@ -29,23 +29,29 @@ type goTestEvent struct {
 }
 
 type goTestCaseState struct {
-	pkg              string
-	testName         string
-	attempts         int
-	sawFail          bool
-	lastOutcome      RawOutcome
-	totalDurMs       int
-	outputLines      []string
-	hasOwnOutput     bool
-	hasSubtests      bool
-	hasFailedSubtest bool
+	pkg                  string
+	testName             string
+	attempts             int
+	sawFail              bool
+	lastOutcome          RawOutcome
+	totalDurMs           int
+	outputLines          []string
+	hasOwnOutput         bool
+	hasSubtests          bool
+	hasFailedSubtest     bool
+	hasSubtestCompleted  bool
+	hasPostSubtestOutput bool
+	hasPanicOrRaceOutput bool
 }
 
 type goTestPkgState struct {
 	pkg            string
+	started        bool
+	completed      bool
 	failed         bool
 	buildFailed    bool
 	hasTestFailure bool
+	hasCrashOutput bool
 	outputLines    []string
 }
 
@@ -135,18 +141,31 @@ func ParseGoTestJSON(data []byte, suite string) (*TestExecutionReport, error) {
 
 		if testName == "" {
 			switch action {
+			case "start":
+				pState.started = true
 			case "output", "build-output":
-				if out := strings.TrimRight(ev.Output, "\r\n"); strings.TrimSpace(out) != "" {
+				if out := strings.TrimRight(ansiStripRe.ReplaceAllString(ev.Output, ""), "\r\n"); strings.TrimSpace(out) != "" {
 					pState.outputLines = append(pState.outputLines, out)
+					if isGoPackageCrashLine(out) {
+						pState.hasCrashOutput = true
+					}
 				}
+			case "pass", "skip":
+				pState.started = true
+				pState.completed = true
 			case "fail":
+				pState.started = true
+				pState.completed = true
 				pState.failed = true
 			case "build-fail":
+				pState.started = true
+				pState.completed = true
 				pState.buildFailed = true
 			}
 			continue
 		}
 
+		pState.started = true
 		cState := ensureCase(pkg, testName)
 
 		// Mark any ancestor tests as having child subtests (e.g. "TestA/sub/leaf" -> "TestA", "TestA/sub").
@@ -172,41 +191,37 @@ func ParseGoTestJSON(data []byte, suite string) (*TestExecutionReport, error) {
 			}
 			if !isGoTestBoilerplate(trimmed) {
 				cState.hasOwnOutput = true
+				if cState.hasSubtestCompleted {
+					cState.hasPostSubtestOutput = true
+				}
+				if isGoPackageCrashLine(trimmed) {
+					cState.hasPanicOrRaceOutput = true
+				}
 				cState.outputLines = append(cState.outputLines, trimmed)
 			}
 		case "pass":
 			cState.attempts++
 			cState.totalDurMs += secondsToMillis(ev.Elapsed)
-			if cState.sawFail {
-				cState.lastOutcome = OutcomeFlaky
-			} else {
+			// Ordinary `go test -count=N` repetitions exit non-zero if ANY execution fails
+			// (even fail -> pass). Never downgrade a recorded failure to OutcomeFlaky.
+			if !cState.sawFail {
 				cState.lastOutcome = OutcomePassed
 			}
+			markGoAncestorsSubtestCompleted(cases, ensureCase, pkg, testName, false)
 		case "fail":
 			cState.attempts++
 			cState.totalDurMs += secondsToMillis(ev.Elapsed)
 			cState.sawFail = true
 			cState.lastOutcome = OutcomeFailed
 			pState.hasTestFailure = true
-			// Propagate failure flag to ancestor parent tests so parent setup logs (t.Log)
-			// do not cause a synthetic parent failure observation when a child subtest failed.
-			for idx := strings.IndexByte(testName, '/'); idx != -1; {
-				parentName := testName[:idx]
-				if parentName != "" {
-					ensureCase(pkg, parentName).hasFailedSubtest = true
-				}
-				next := strings.IndexByte(testName[idx+1:], '/')
-				if next == -1 {
-					break
-				}
-				idx += 1 + next
-			}
+			markGoAncestorsSubtestCompleted(cases, ensureCase, pkg, testName, true)
 		case "skip":
 			cState.attempts++
 			cState.totalDurMs += secondsToMillis(ev.Elapsed)
 			if !cState.sawFail {
 				cState.lastOutcome = OutcomeSkipped
 			}
+			markGoAncestorsSubtestCompleted(cases, ensureCase, pkg, testName, false)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -228,10 +243,22 @@ func ParseGoTestJSON(data []byte, suite string) (*TestExecutionReport, error) {
 			c.attempts = 1
 		}
 
-		// Omit parent rollup containers when subtests exist unless the parent itself failed
-		// independently (e.g. t.Cleanup/post-subtest assertion when zero subtests failed).
-		if c.hasSubtests && (!c.hasOwnOutput || c.hasFailedSubtest || c.lastOutcome == OutcomePassed || c.lastOutcome == OutcomeSkipped) {
-			continue
+		// Parent container filtering:
+		// - Omit passing/skipped parent containers (leaf subtests represent their outcomes).
+		// - ALWAYS retain a failing parent when zero subtests failed (even with no own output,
+		//   e.g. t.Cleanup(t.Fail)).
+		// - When a subtest failed AND the parent ALSO emitted post-subtest cleanup/assertion
+		//   output or panic/race diagnostics, retain the parent so a quarantined subtest cannot
+		//   mask an unquarantined parent cleanup failure.
+		// - Otherwise (subtest failed and parent had only pre-subtest t.Log or boilerplate),
+		//   omit the synthetic parent rollup so quarantining the failing subtest cleanly masks CI.
+		if c.hasSubtests {
+			if !c.lastOutcome.IsFailure() {
+				continue
+			}
+			if c.hasFailedSubtest && !c.hasPostSubtestOutput && !c.hasPanicOrRaceOutput {
+				continue
+			}
 		}
 
 		var hierarchy []string
@@ -279,19 +306,37 @@ func ParseGoTestJSON(data []byte, suite string) (*TestExecutionReport, error) {
 	var runErrors []RunError
 	for _, pkg := range pkgOrder {
 		p := pkgs[pkg]
-		if p.buildFailed || (p.failed && !p.hasTestFailure) {
-			msg := fmt.Sprintf("package %s failed", p.pkg)
-			if p.buildFailed {
-				msg = fmt.Sprintf("package %s build failed", p.pkg)
-			}
+		switch {
+		case p.buildFailed:
+			msg := fmt.Sprintf("package %s build failed", p.pkg)
 			stack := strings.Join(p.outputLines, "\n")
 			if len(p.outputLines) > 0 {
 				msg = msg + ": " + p.outputLines[0]
 			}
+			runErrors = append(runErrors, RunError{Message: msg, Stack: stack})
+		case p.hasCrashOutput:
+			msg := fmt.Sprintf("package %s crashed or panicked", p.pkg)
+			stack := strings.Join(p.outputLines, "\n")
+			for _, line := range p.outputLines {
+				if isGoPackageCrashLine(line) {
+					msg = fmt.Sprintf("package %s: %s", p.pkg, strings.TrimSpace(line))
+					break
+				}
+			}
+			runErrors = append(runErrors, RunError{Message: msg, Stack: stack})
+		case p.started && !p.completed:
+			msg := fmt.Sprintf("package %s did not emit a terminal pass/fail event (interrupted or timed out)", p.pkg)
 			runErrors = append(runErrors, RunError{
 				Message: msg,
-				Stack:   stack,
+				Stack:   strings.Join(p.outputLines, "\n"),
 			})
+		case p.failed && !p.hasTestFailure:
+			msg := fmt.Sprintf("package %s failed", p.pkg)
+			stack := strings.Join(p.outputLines, "\n")
+			if len(p.outputLines) > 0 {
+				msg = msg + ": " + p.outputLines[0]
+			}
+			runErrors = append(runErrors, RunError{Message: msg, Stack: stack})
 		}
 	}
 
@@ -310,6 +355,36 @@ func isGoTestBoilerplate(trimmed string) bool {
 		}
 	}
 	return false
+}
+
+func isGoPackageCrashLine(line string) bool {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	return strings.HasPrefix(lower, "panic:") ||
+		strings.Contains(lower, "panic: ") ||
+		strings.HasPrefix(lower, "fatal error:") ||
+		strings.Contains(lower, "warning: data race") ||
+		strings.Contains(lower, "test timed out after") ||
+		strings.Contains(lower, "signal: killed") ||
+		strings.Contains(lower, "signal: segmentation") ||
+		strings.Contains(lower, "signal: aborted")
+}
+
+func markGoAncestorsSubtestCompleted(_ map[string]*goTestCaseState, ensureCase func(pkg, testName string) *goTestCaseState, pkg, testName string, failed bool) {
+	for idx := strings.IndexByte(testName, '/'); idx != -1; {
+		parentName := testName[:idx]
+		if parentName != "" {
+			parent := ensureCase(pkg, parentName)
+			parent.hasSubtestCompleted = true
+			if failed {
+				parent.hasFailedSubtest = true
+			}
+		}
+		next := strings.IndexByte(testName[idx+1:], '/')
+		if next == -1 {
+			break
+		}
+		idx += 1 + next
+	}
 }
 
 func classifyGoTestErrorType(output string) string {

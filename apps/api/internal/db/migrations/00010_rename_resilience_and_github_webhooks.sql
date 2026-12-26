@@ -22,9 +22,16 @@ CREATE INDEX idx_quarantine_records_org_fix_pr
     ON quarantine_records (org_id, fix_pr_url)
     WHERE resolved_at IS NULL AND fix_pr_url <> '';
 
--- Backfill fix_pr_url on active quarantine records from their latest resolved link_fix_pr drift incident.
+-- Backfill fix_pr_url on active quarantine records from their latest resolved link_fix_pr drift incident,
+-- canonicalizing trailing slashes and leading zeros on PR numbers (e.g. /pull/0042/ -> /pull/42)
+-- so webhook lookups match consistently.
 UPDATE quarantine_records qr
-SET fix_pr_url = sub.fix_pr_url
+SET fix_pr_url = regexp_replace(
+    RTRIM(sub.fix_pr_url, '/'),
+    '/pull/0+([1-9][0-9]*)$',
+    '/pull/\1',
+    'i'
+)
 FROM (
     SELECT DISTINCT ON (org_id, quarantine_record_id)
         org_id,
@@ -87,6 +94,20 @@ GRANT SELECT, INSERT ON TABLE test_spec_renames TO app_user;
 
 -- +goose Down
 -- +goose StatementBegin
+-- Explicit rollback boundary: once GitHub integration/webhook deliveries or test_spec_renames
+-- audit rows exist, downgrading 00010 is NOT state-preserving because test_specs.file_path /
+-- test_key mutations remain in effect and dropping test_spec_renames would erase audit history.
+-- Fail loudly with an explicit reconciliation guard if accepted data is present.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM integration_configs WHERE provider = 'github')
+       OR EXISTS (SELECT 1 FROM processed_webhook_events WHERE provider = 'github')
+       OR EXISTS (SELECT 1 FROM test_spec_renames) THEN
+        RAISE EXCEPTION 'migration 00010 cannot be downgraded while github integration/webhook rows or test_spec_renames audit history exist; reconcile and archive data first';
+    END IF;
+END
+$$;
+
 DROP TABLE IF EXISTS test_spec_renames;
 DROP INDEX IF EXISTS idx_test_specs_org_repo_file_path;
 DROP INDEX IF EXISTS idx_quarantine_records_org_fix_pr;

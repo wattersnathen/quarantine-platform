@@ -188,6 +188,89 @@ func TestParseGoTestJSON_SubtestsBuildFailAndKeyStability(t *testing.T) {
 	if len(cleanupRep.Observations) != 2 {
 		t.Fatalf("expected both passing subtest and independently failing parent, got %+v", cleanupRep.Observations)
 	}
+
+	// Regression Inline #11: `go test -count=2` fail -> pass MUST stay OutcomeFailed (never OutcomeFlaky).
+	countRepetition := []byte(strings.Join([]string{
+		`{"Action":"start","Package":"github.com/acme/svc/pay"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestRepeat"}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Test":"TestRepeat","Elapsed":0.01}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestRepeat"}`,
+		`{"Action":"pass","Package":"github.com/acme/svc/pay","Test":"TestRepeat","Elapsed":0.01}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Elapsed":0.03}`,
+	}, "\n"))
+	repCount, err := Parse("go-test-json", countRepetition, "go-unit")
+	if err != nil {
+		t.Fatalf("Parse countRepetition: %v", err)
+	}
+	if len(repCount.Observations) != 1 || repCount.Observations[0].RawOutcome != OutcomeFailed {
+		t.Fatalf("expected fail->pass go -count repetition to remain OutcomeFailed, got %+v", repCount.Observations)
+	}
+
+	// Regression Inline #12: Started package missing terminal pass/fail event MUST emit RunError.
+	incompletePkg := []byte(strings.Join([]string{
+		`{"Action":"start","Package":"github.com/acme/svc/hung"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/hung","Test":"TestOK"}`,
+		`{"Action":"pass","Package":"github.com/acme/svc/hung","Test":"TestOK","Elapsed":0.01}`,
+	}, "\n"))
+	incRep, err := Parse("go-test-json", incompletePkg, "go-unit")
+	if err != nil {
+		t.Fatalf("Parse incompletePkg: %v", err)
+	}
+	if len(incRep.RunErrors) != 1 {
+		t.Fatalf("expected 1 RunError for package missing terminal event, got %+v", incRep.RunErrors)
+	}
+
+	// Regression Inline #13: Silent parent-only failure (t.Cleanup(t.Fail)) with all passing subtests MUST be retained.
+	silentParentFail := []byte(strings.Join([]string{
+		`{"Action":"start","Package":"github.com/acme/svc/pay"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestSilentCleanup"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestSilentCleanup/child"}`,
+		`{"Action":"pass","Package":"github.com/acme/svc/pay","Test":"TestSilentCleanup/child","Elapsed":0.01}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Test":"TestSilentCleanup","Elapsed":0.02}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Elapsed":0.03}`,
+	}, "\n"))
+	silentRep, err := Parse("go-test-json", silentParentFail, "go-unit")
+	if err != nil {
+		t.Fatalf("Parse silentParentFail: %v", err)
+	}
+	if len(silentRep.Observations) != 2 {
+		t.Fatalf("expected silent parent failure retained alongside passing child, got %+v", silentRep.Observations)
+	}
+
+	// Regression Arch Major #3: Failing subtest + parent post-subtest cleanup failure MUST retain BOTH.
+	bothFail := []byte(strings.Join([]string{
+		`{"Action":"start","Package":"github.com/acme/svc/pay"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestBoth"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestBoth/child"}`,
+		`{"Action":"output","Package":"github.com/acme/svc/pay","Test":"TestBoth/child","Output":"    pay_test.go:11: child flake\n"}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Test":"TestBoth/child","Elapsed":0.01}`,
+		`{"Action":"output","Package":"github.com/acme/svc/pay","Test":"TestBoth","Output":"    pay_test.go:30: cleanup assertion failed\n"}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Test":"TestBoth","Elapsed":0.02}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Elapsed":0.03}`,
+	}, "\n"))
+	bothRep, err := Parse("go-test-json", bothFail, "go-unit")
+	if err != nil {
+		t.Fatalf("Parse bothFail: %v", err)
+	}
+	if len(bothRep.Observations) != 2 {
+		t.Fatalf("expected both child failure and parent post-subtest cleanup failure retained, got %+v", bothRep.Observations)
+	}
+
+	// Regression Inline #14: Package-level TestMain teardown panic AFTER a test failure MUST still emit RunError.
+	pkgPanicAfterTestFail := []byte(strings.Join([]string{
+		`{"Action":"start","Package":"github.com/acme/svc/pay"}`,
+		`{"Action":"run","Package":"github.com/acme/svc/pay","Test":"TestKnownFlake"}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Test":"TestKnownFlake","Elapsed":0.01}`,
+		`{"Action":"output","Package":"github.com/acme/svc/pay","Output":"panic: TestMain teardown crash\n"}`,
+		`{"Action":"fail","Package":"github.com/acme/svc/pay","Elapsed":0.05}`,
+	}, "\n"))
+	panicRep, err := Parse("go-test-json", pkgPanicAfterTestFail, "go-unit")
+	if err != nil {
+		t.Fatalf("Parse pkgPanicAfterTestFail: %v", err)
+	}
+	if len(panicRep.RunErrors) != 1 {
+		t.Fatalf("expected RunError for package-level TestMain panic even when a test failed, got %+v", panicRep.RunErrors)
+	}
 }
 
 func TestParseXCResultJSON_ModernAndLegacyAndKeyStability(t *testing.T) {

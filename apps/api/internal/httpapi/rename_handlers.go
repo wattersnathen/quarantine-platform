@@ -24,10 +24,11 @@ func (h *handler) handleMigrateRepoRenames(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req struct {
-		Renames   []quarantine.FileRenamePair `json:"renames"`
-		CommitSHA string                      `json:"commit_sha"`
-		PRNumber  *int32                      `json:"pr_number"`
-		Source    string                      `json:"source"`
+		Renames      []quarantine.FileRenamePair `json:"renames"`
+		PathPrefixes []string                    `json:"path_prefixes"`
+		CommitSHA    string                      `json:"commit_sha"`
+		PRNumber     *int32                      `json:"pr_number"`
+		Source       string                      `json:"source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeDecodeError(w, err)
@@ -35,11 +36,12 @@ func (h *handler) handleMigrateRepoRenames(w http.ResponseWriter, r *http.Reques
 	}
 
 	res, err := h.qSvc.MigrateRenames(r.Context(), quarantine.MigrateRenamesInput{
-		RepoID:    repoID,
-		Renames:   req.Renames,
-		CommitSHA: req.CommitSHA,
-		PRNumber:  req.PRNumber,
-		Source:    req.Source,
+		RepoID:       repoID,
+		Renames:      req.Renames,
+		PathPrefixes: req.PathPrefixes,
+		CommitSHA:    req.CommitSHA,
+		PRNumber:     req.PRNumber,
+		Source:       req.Source,
 	})
 	if err != nil {
 		writeDomainError(w, err)

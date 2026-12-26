@@ -1317,6 +1317,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/BadRequest"
+        "422":
+          description: Pull request changed files exceed the supported pagination limit (500 files)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: Upstream GitHub pull request files API request failed
           content:
@@ -1351,6 +1357,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/BadRequest"
+        "422":
+          description: Pull request changed files exceed the supported pagination limit (500 files)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: Upstream GitHub pull request files API request failed
           content:
@@ -2712,7 +2724,7 @@ components:
           format: uuid
         provider:
           type: string
-          enum: [slack, jira]
+          enum: [slack, jira, github]
         external_tenant_id:
           type: string
         base_url:
@@ -2975,6 +2987,11 @@ components:
           type: string
           enum: [api, git_diff_cli]
           default: api
+        path_prefixes:
+          type: array
+          items:
+            type: string
+          description: Optional test-root prefixes (e.g. ["tests"]) stripped when mapping repo-relative Git paths to runner-relative spec paths
 
     TestSpecRenameRecord:
       type: object
@@ -3072,6 +3089,26 @@ components:
           type: [integer, "null"]
         migrated_specs:
           type: integer
+        rename_skipped:
+          type: integer
+        rename_conflicts:
+          type: array
+          items:
+            type: object
+            required: [old_path, new_path, test_spec_id, conflicting_spec_id, reason]
+            properties:
+              old_path:
+                type: string
+              new_path:
+                type: string
+              test_spec_id:
+                type: string
+                format: uuid
+              conflicting_spec_id:
+                type: string
+                format: uuid
+              reason:
+                type: string
         burn_in_enqueued:
           type: array
           items:

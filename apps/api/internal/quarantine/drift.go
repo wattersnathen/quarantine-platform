@@ -613,13 +613,15 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 				return err
 			}
 			if in.Action == DriftActionLinkFixPR && fixPRURL != "" {
-				if _, err := q.UpdateQuarantineFixPRURL(ctx, sqlcdb.UpdateQuarantineFixPRURLParams{
+				updatedRec, err := q.UpdateQuarantineFixPRURL(ctx, sqlcdb.UpdateQuarantineFixPRURLParams{
 					OrgID:    tc.OrgID,
 					ID:       rec.ID,
 					FixPrUrl: fixPRURL,
-				}); err != nil {
+				})
+				if err != nil {
 					return err
 				}
+				rec = updatedRec
 			}
 		}
 

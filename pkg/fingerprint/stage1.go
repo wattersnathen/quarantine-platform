@@ -76,21 +76,64 @@ func ComputeStage1(in FailureInput) Stage1Fingerprint {
 	normMsg := NormalizeMessage(cleanMsg)
 	stackAnchor := NormalizeStackAnchor(cleanStack, maxStackFrames)
 
+	return Stage1Fingerprint{
+		StructuralHash:    ComputeStage1Hash(errType, normMsg, stackAnchor, normLocator),
+		ErrorType:         errType,
+		NormalizedMessage: normMsg,
+		StackAnchor:       stackAnchor,
+		FailedLocator:     normLocator,
+	}
+}
+
+// ComputeStage1Hash computes the canonical SHA-256 structural hash from already-normalized
+// Stage 1 fingerprint components.
+func ComputeStage1Hash(errType, normMsg string, stackAnchor []string, normLocator string) string {
 	canonical := strings.Join([]string{
 		errType,
 		normMsg,
 		strings.Join(stackAnchor, "\n"),
 		normLocator,
 	}, "\n---\n")
-
 	sum := sha256.Sum256([]byte(canonical))
-	return Stage1Fingerprint{
-		StructuralHash:    hex.EncodeToString(sum[:]),
-		ErrorType:         errType,
-		NormalizedMessage: normMsg,
-		StackAnchor:       stackAnchor,
-		FailedLocator:     normLocator,
+	return hex.EncodeToString(sum[:])
+}
+
+// RewriteStackAnchorPath rewrites any stack anchor frame referencing oldPath (with optional
+// "#funcName" suffix or normalized workspace prefix) to newPath so renamed spec files
+// preserve exact Stage 1 structural_hash matching without spurious DRIFT_DETECTED alerts.
+func RewriteStackAnchorPath(anchor []string, oldPath, newPath string) ([]string, bool) {
+	normOld := NormalizeFilePath(oldPath)
+	normNew := NormalizeFilePath(newPath)
+	if normOld == "" || normNew == "" || normOld == normNew || len(anchor) == 0 {
+		return nil, false
 	}
+
+	rewritten := make([]string, len(anchor))
+	changed := false
+	for i, frame := range anchor {
+		pathPart := frame
+		fnSuffix := ""
+		if idx := strings.IndexByte(frame, '#'); idx >= 0 {
+			pathPart = frame[:idx]
+			fnSuffix = frame[idx:]
+		}
+		normFramePath := NormalizeFilePath(pathPart)
+		switch {
+		case normFramePath == normOld:
+			rewritten[i] = normNew + fnSuffix
+			changed = true
+		case strings.HasSuffix(normFramePath, "/"+normOld):
+			prefix := normFramePath[:len(normFramePath)-len(normOld)]
+			rewritten[i] = prefix + normNew + fnSuffix
+			changed = true
+		default:
+			rewritten[i] = frame
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+	return rewritten, true
 }
 
 // NormalizeMessage strips ANSI codes and replaces volatile runtime values

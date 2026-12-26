@@ -233,8 +233,11 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 	_, userKeyA := seedAPIKey(t, orgA.ID, nil, "user-a", "user", []string{
 		"repos:read", "repos:write", "runs:ingest", "quarantine:read", "quarantine:propose", "quarantine:approve",
 	})
-	_, repoScopedKeyA2 := seedAPIKey(t, orgA.ID, &repoA2, "ci-a2", "ci", []string{
+	_, ingestOnlyKeyA := seedAPIKey(t, orgA.ID, &repoA, "ci-ingest-only-a", "ci", []string{
 		"runs:ingest", "quarantine:read",
+	})
+	_, repoScopedKeyA2 := seedAPIKey(t, orgA.ID, &repoA2, "ci-a2", "ci", []string{
+		"specs:migrate", "runs:ingest", "quarantine:read",
 	})
 	_, userKeyB := seedAPIKey(t, orgB.ID, nil, "user-b", "user", []string{
 		"repos:read", "repos:write", "runs:ingest", "quarantine:read", "quarantine:propose", "quarantine:approve",
@@ -256,6 +259,7 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 		"failure": map[string]any{
 			"error_type":     "TimeoutError",
 			"error_message":  "locator.click: Timeout 30000ms exceeded on [data-testid='pay-btn']",
+			"stack_trace":    "TimeoutError: locator.click\n    at CheckoutPage.pay (tests/old/checkout.spec.ts:42:11)",
 			"failed_locator": "[data-testid='pay-btn']",
 		},
 	})
@@ -291,7 +295,16 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 		t.Fatalf("ingest colliding healthy spec status=%d body=%s", resp.StatusCode, string(raw))
 	}
 
-	// 3. Negative Cross-Tenant RLS & Repo-Scope checks BEFORE migration.
+	// 3. Negative Cross-Tenant RLS, Scope Separation (Arch Major #4), & Repo-Scope checks BEFORE migration.
+	resp, _ = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/renames", repoA), ingestOnlyKeyA, map[string]any{
+		"renames": []map[string]string{
+			{"old_path": "tests/old/checkout.spec.ts", "new_path": "tests/new/checkout.spec.ts"},
+		},
+		"source": "git_diff_cli",
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected runs:ingest-only CI key to be denied rename migration with 403, got %d", resp.StatusCode)
+	}
 	resp, _ = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/renames", repoA), userKeyB, map[string]any{
 		"renames": []map[string]string{
 			{"old_path": "tests/old/checkout.spec.ts", "new_path": "tests/new/checkout.spec.ts"},
@@ -370,7 +383,8 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 		t.Fatalf("expected Org B GET renames to fail with 404, got %d", resp.StatusCode)
 	}
 
-	// 5. Subsequent failing CI run at the NEW path is masked as QUARANTINED_KNOWN (ci_verdict=pass)!
+	// 5. Subsequent failing CI run at the NEW path (with stack_trace now pointing to tests/new/checkout.spec.ts!)
+	// MUST STILL be masked as QUARANTINED_KNOWN (ci_verdict=pass) via renamed alias signature (Regression Inline #7)!
 	resp, raw = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", userKeyA, map[string]any{
 		"repo_id": repoA,
 		"branch":  "main",
@@ -385,6 +399,7 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 				"duration_ms":        500,
 				"error_type":         "TimeoutError",
 				"error_message":      "locator.click: Timeout 30000ms exceeded on [data-testid='pay-btn']",
+				"stack_trace":        "TimeoutError: locator.click\n    at CheckoutPage.pay (tests/new/checkout.spec.ts:42:11)",
 				"failed_locator":     "[data-testid='pay-btn']",
 			},
 		},
@@ -469,8 +484,10 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 		_ = json.Unmarshal(b, &d)
 		return d.ID
 	}
-	qChainA := createQ("tests/chain/a.spec.ts", "spec A")
-	qChainB := createQ("tests/chain/b.spec.ts", "spec B")
+	// Use identical test_title/suite/variant across chain & swap fixtures (Regression Inline #8)
+	// so destination test_keys genuinely collide and exercise two-phase key staging!
+	qChainA := createQ("tests/chain/a.spec.ts", "shared chain title")
+	qChainB := createQ("tests/chain/b.spec.ts", "shared chain title")
 
 	// Chain: a -> b, b -> c (simultaneous)
 	resp, raw = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/renames", repoA), userKeyA, map[string]any{
@@ -506,7 +523,7 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 	checkPath(qChainA, "tests/chain/b.spec.ts")
 	checkPath(qChainB, "tests/chain/c.spec.ts")
 
-	// Swap: b <-> c (simultaneous)
+	// Swap: b <-> c (simultaneous, colliding keys)
 	resp, raw = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/renames", repoA), userKeyA, map[string]any{
 		"renames": []map[string]string{
 			{"old_path": "tests/chain/b.spec.ts", "new_path": "tests/chain/c.spec.ts"},
@@ -518,6 +535,40 @@ func TestRenameMigrationPreservesQuarantineCollisionSafetyAndCrossTenantRLS(t *t
 	}
 	checkPath(qChainA, "tests/chain/c.spec.ts")
 	checkPath(qChainB, "tests/chain/b.spec.ts")
+
+	// Regression Inline #6: Fixed-point pruning on 3-hop blocked chain [b1->b2, b2->b3, b3->b4]
+	// where b4 is active and nonmoving MUST prune all 3 without rolling back on UNIQUE violation.
+	_ = createQ("tests/blocked/b1.spec.ts", "blocked chain title")
+	_ = createQ("tests/blocked/b2.spec.ts", "blocked chain title")
+	_ = createQ("tests/blocked/b3.spec.ts", "blocked chain title")
+	_ = createQ("tests/blocked/b4.spec.ts", "blocked chain title")
+	resp, raw = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/renames", repoA), userKeyA, map[string]any{
+		"renames": []map[string]string{
+			{"old_path": "tests/blocked/b1.spec.ts", "new_path": "tests/blocked/b2.spec.ts"},
+			{"old_path": "tests/blocked/b2.spec.ts", "new_path": "tests/blocked/b3.spec.ts"},
+			{"old_path": "tests/blocked/b3.spec.ts", "new_path": "tests/blocked/b4.spec.ts"},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("blocked 3-hop chain status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	_ = json.Unmarshal(raw, &chainResp)
+	if len(chainResp.Migrated) != 0 || len(chainResp.Conflicts) != 3 {
+		t.Fatalf("expected 0 migrated and 3 conflicts on blocked 3-hop chain, got %+v body=%s", chainResp, string(raw))
+	}
+
+	// Regression Inline #9: path_prefixes strips Playwright testDir prefix ("tests") cleanly.
+	qPlaywrightRel := createQ("pw-old.spec.ts", "playwright testDir relative")
+	resp, raw = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/renames", repoA), userKeyA, map[string]any{
+		"renames": []map[string]string{
+			{"old_path": "tests/pw-old.spec.ts", "new_path": "tests/pw-new.spec.ts"},
+		},
+		"path_prefixes": []string{"tests"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("path_prefixes rename status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	checkPath(qPlaywrightRel, "pw-new.spec.ts")
 
 	// Regression H3: Renaming an active quarantined spec onto a previously RETIRED target supersedes the RETIRED row cleanly.
 	qRet := createQ("tests/retired/target.spec.ts", "same title")
@@ -865,6 +916,128 @@ func TestGitHubPRMergeWebhook_RenamesBurnInAndCrossTenantSecurity(t *testing.T) 
 	if q1After.Status != "PROPOSED_UNQUARANTINE" {
 		t.Fatalf("expected q1 to reach PROPOSED_UNQUARANTINE after 2/2 burn-in passes, got %s", q1After.Status)
 	}
+
+	// Regression Inline #3 (Arch Major #1): Drift link_fix_pr with trigger_burn_in=false MUST persist
+	// fix_pr_url on quarantine_records across transitionRecordSystemTx so PR merge triggers Burn-In
+	// even when the merged PR does NOT modify the spec file itself.
+	resp, raw = h.doJSON(t, http.MethodPost, "/api/v1/quarantines", userKeyA, map[string]any{
+		"action":           "quarantine",
+		"repo_id":          repoA,
+		"enforcement_mode": "soft_fail",
+		"reason_summary":   "Drift fix PR test",
+		"identity": map[string]any{
+			"suite":      "web-e2e",
+			"file_path":  "tests/drift/fixpr.spec.ts",
+			"test_title": "handles drift fix PR",
+			"variant":    "chromium",
+		},
+		"failure": map[string]any{
+			"error_type":    "Error",
+			"error_message": "original drift baseline error",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create drift quarantine status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var qDrift struct {
+		ID uuid.UUID `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &qDrift)
+
+	// Ingest a new failure signature to create a Stage 2 drift incident (unconfigured LLM flags UNCERTAIN -> OPEN incident).
+	resp, raw = h.doJSON(t, http.MethodPost, "/api/v1/ingest/runs", userKeyA, map[string]any{
+		"repo_id": repoA,
+		"branch":  "main",
+		"observations": []map[string]any{
+			{
+				"suite":         "web-e2e",
+				"file_path":     "tests/drift/fixpr.spec.ts",
+				"test_title":    "handles drift fix PR",
+				"variant":       "chromium",
+				"raw_outcome":   "failed",
+				"duration_ms":   200,
+				"error_type":    "TypeError",
+				"error_message": "completely different failure signature",
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("ingest drift failure status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var driftIncID uuid.UUID
+	waitForCondition(t, 10*time.Second, "drift incident created for qDrift", func() bool {
+		r, b := h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/drift", qDrift.ID), userKeyA, nil)
+		if r.StatusCode != http.StatusOK {
+			return false
+		}
+		var list struct {
+			Items []struct {
+				ID uuid.UUID `json:"id"`
+			} `json:"items"`
+		}
+		_ = json.Unmarshal(b, &list)
+		if len(list.Items) > 0 {
+			driftIncID = list.Items[0].ID
+			return true
+		}
+		return false
+	})
+
+	// Resolve drift via link_fix_pr with trigger_burn_in=false (PR #99 touches only app code, not spec file).
+	triggerFalse := false
+	resp, raw = h.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/drift/%s/resolve", qDrift.ID, driftIncID), userKeyA, map[string]any{
+		"action":          "link_fix_pr",
+		"notes":           "Fixed in app handler PR #99",
+		"fix_pr_url":      "https://github.com/acme/web-e2e/pull/99",
+		"trigger_burn_in": triggerFalse,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolve drift link_fix_pr status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	// Verify quarantine_records.fix_pr_url was NOT overwritten back to "" by transitionRecordSystemTx!
+	resp, raw = h.doJSON(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s", qDrift.ID), userKeyA, nil)
+	var qDriftAfter struct {
+		Status   string `json:"status"`
+		FixPRURL string `json:"fix_pr_url"`
+	}
+	_ = json.Unmarshal(raw, &qDriftAfter)
+	if qDriftAfter.Status != "CANDIDATE_RECOVERY" || qDriftAfter.FixPRURL != "https://github.com/acme/web-e2e/pull/99" {
+		t.Fatalf("expected CANDIDATE_RECOVERY with preserved fix_pr_url, got %+v", qDriftAfter)
+	}
+
+	// Merge PR #99 touching ONLY src/app.ts (not tests/drift/fixpr.spec.ts) -> MUST trigger linked_fix_pr Burn-In!
+	h.ghStub.setPRFiles("acme/web-e2e", 99, []map[string]any{
+		{"status": "modified", "filename": "src/app.ts"},
+	})
+	pr99Payload := map[string]any{
+		"action":       "closed",
+		"number":       99,
+		"installation": map[string]any{"id": installA},
+		"repository":   map[string]any{"full_name": "acme/web-e2e"},
+		"pull_request": map[string]any{
+			"number":           99,
+			"merged":           true,
+			"merge_commit_sha": "def9999",
+			"html_url":         "https://github.com/acme/web-e2e/pull/99",
+			"base":             map[string]any{"ref": "main"},
+		},
+	}
+	resp, raw = postWebhook("/api/v1/webhooks/github/"+extTenantA, secretA, "pull_request", "deliv-99", pr99Payload)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PR #99 webhook status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var pr99Resp struct {
+		Action         string `json:"action"`
+		BurnInEnqueued []struct {
+			QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+			MatchReason        string    `json:"match_reason"`
+		} `json:"burn_in_enqueued"`
+	}
+	_ = json.Unmarshal(raw, &pr99Resp)
+	if pr99Resp.Action != "processed" || len(pr99Resp.BurnInEnqueued) != 1 || pr99Resp.BurnInEnqueued[0].QuarantineRecordID != qDrift.ID || pr99Resp.BurnInEnqueued[0].MatchReason != "linked_fix_pr" {
+		t.Fatalf("expected PR #99 merge to enqueue linked_fix_pr Burn-In for qDrift, got %+v body=%s", pr99Resp, string(raw))
+	}
 }
 
 func TestMultiRunnerParsersAndQCTLMigrateRenames(t *testing.T) {
@@ -876,7 +1049,7 @@ func TestMultiRunnerParsersAndQCTLMigrateRenames(t *testing.T) {
 		"repos:read", "repos:write", "runs:ingest", "quarantine:read", "quarantine:propose", "quarantine:approve",
 	})
 	_, ciKeyA := seedAPIKey(t, orgA.ID, &repoA, "ci-a", "ci", []string{
-		"runs:ingest", "quarantine:read",
+		"runs:ingest", "quarantine:read", "specs:migrate",
 	})
 
 	// 1. CTRF ingestion + quarantine masking + pass identity stability.

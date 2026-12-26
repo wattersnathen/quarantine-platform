@@ -24,10 +24,11 @@ type FileRenamePair struct {
 
 // MigrateRenamesRequest is the POST /api/v1/repos/{id}/renames request body.
 type MigrateRenamesRequest struct {
-	Renames   []FileRenamePair `json:"renames"`
-	CommitSHA string           `json:"commit_sha,omitempty"`
-	PRNumber  *int32           `json:"pr_number,omitempty"`
-	Source    string           `json:"source,omitempty"`
+	Renames      []FileRenamePair `json:"renames"`
+	PathPrefixes []string         `json:"path_prefixes,omitempty"`
+	CommitSHA    string           `json:"commit_sha,omitempty"`
+	PRNumber     *int32           `json:"pr_number,omitempty"`
+	Source       string           `json:"source,omitempty"`
 }
 
 // MigratedRenameItem represents one migrated test_specs row returned by the API.
@@ -51,23 +52,27 @@ type MigrateRenamesResponse struct {
 
 // MigrateRenamesConfig configures runner.MigrateRenames.
 type MigrateRenamesConfig struct {
-	APIURL     string
-	APIKey     string
-	RepoID     uuid.UUID
-	WorkDir    string
-	BaseRef    string
-	HeadRef    string
-	CommitSHA  string
-	PRNumber   *int32
-	APITimeout time.Duration
-	HTTPClient *http.Client
+	APIURL       string
+	APIKey       string
+	RepoID       uuid.UUID
+	WorkDir      string
+	BaseRef      string
+	HeadRef      string
+	PathPrefixes []string
+	CommitSHA    string
+	PRNumber     *int32
+	APITimeout   time.Duration
+	HTTPClient   *http.Client
 }
 
-// MigrateRenamesResult summarizes local git rename detection and the server migration response.
+// MigrateRenamesResult summarizes local git rename detection and the server migration response,
+// including per-batch commit receipts when a multi-batch upload fails midway.
 type MigrateRenamesResult struct {
-	DetectedRenames []FileRenamePair
-	CommitSHA       string
-	Response        *MigrateRenamesResponse
+	DetectedRenames  []FileRenamePair
+	CommitSHA        string
+	CompletedBatches int
+	TotalBatches     int
+	Response         *MigrateRenamesResponse
 }
 
 // DetectGitRenames executes `git diff --name-status -M --find-renames -z <baseRef> <headRef> --`
@@ -238,26 +243,31 @@ func MigrateRenames(ctx context.Context, cfg MigrateRenamesConfig) (MigrateRenam
 		Skipped:   []map[string]any{},
 		Conflicts: []map[string]any{},
 	}
+	res.Response = agg
+	res.TotalBatches = (len(renames) + maxPairsPerBatch - 1) / maxPairsPerBatch
 	for start := 0; start < len(renames); start += maxPairsPerBatch {
 		end := start + maxPairsPerBatch
 		if end > len(renames) {
 			end = len(renames)
 		}
 		apiResp, err := client.MigrateRenames(ctx, cfg.RepoID, MigrateRenamesRequest{
-			Renames:   renames[start:end],
-			CommitSHA: commitSHA,
-			PRNumber:  cfg.PRNumber,
-			Source:    "git_diff_cli",
+			Renames:      renames[start:end],
+			PathPrefixes: cfg.PathPrefixes,
+			CommitSHA:    commitSHA,
+			PRNumber:     cfg.PRNumber,
+			Source:       "git_diff_cli",
 		})
 		if err != nil {
-			return res, err
+			// Preserve partial receipts committed by earlier batches in res.Response + res.CompletedBatches.
+			return res, fmt.Errorf("batch %d/%d failed (%d earlier batch(es) already committed with %d migrated spec(s)): %w",
+				res.CompletedBatches+1, res.TotalBatches, res.CompletedBatches, len(agg.Migrated), err)
 		}
+		res.CompletedBatches++
 		if apiResp != nil {
 			agg.Migrated = append(agg.Migrated, apiResp.Migrated...)
 			agg.Skipped = append(agg.Skipped, apiResp.Skipped...)
 			agg.Conflicts = append(agg.Conflicts, apiResp.Conflicts...)
 		}
 	}
-	res.Response = agg
 	return res, nil
 }

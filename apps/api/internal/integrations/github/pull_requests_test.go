@@ -6,8 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -92,5 +95,72 @@ func TestHTTPPullRequestClient_ListsFilesAndBlocksRedirects(t *testing.T) {
 		PRNumber:     1,
 	}); err == nil {
 		t.Fatalf("expected outbound redirect to be blocked")
+	}
+}
+
+func TestHTTPPullRequestClient_Exact500SucceedsAnd501ReturnsTruncatedError(t *testing.T) {
+	orgID := uuid.New()
+	totalFiles := 500
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+		if page <= 0 {
+			page = 1
+		}
+		if perPage <= 0 {
+			perPage = 100
+		}
+		start := (page - 1) * perPage
+		end := start + perPage
+		if start >= totalFiles {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		if end > totalFiles {
+			end = totalFiles
+		}
+		batch := make([]PullRequestFile, 0, end-start)
+		for i := start; i < end; i++ {
+			batch = append(batch, PullRequestFile{
+				Status:   "modified",
+				Filename: fmt.Sprintf("tests/spec_%d.spec.ts", i),
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(batch)
+	}))
+	defer srv.Close()
+
+	client := NewHTTPPullRequestClient(PullRequestClientConfig{
+		BaseURL:               srv.URL,
+		Token:                 "tok-pr-page",
+		AllowedOrgID:          orgID,
+		AllowInsecureLoopback: true,
+	})
+
+	// Exactly 500 files MUST succeed cleanly.
+	files, err := client.ListPullRequestFiles(context.Background(), PullRequestFilesRequest{
+		OrgID:        orgID,
+		RepoFullName: "acme/big",
+		PRNumber:     10,
+	})
+	if err != nil {
+		t.Fatalf("expected exact 500 files to succeed, got %v", err)
+	}
+	if len(files) != 500 {
+		t.Fatalf("expected 500 files, got %d", len(files))
+	}
+
+	// 501 files MUST fail explicitly with ErrPRFileListTruncated.
+	totalFiles = 501
+	_, err = client.ListPullRequestFiles(context.Background(), PullRequestFilesRequest{
+		OrgID:        orgID,
+		RepoFullName: "acme/big",
+		PRNumber:     11,
+	})
+	if !errors.Is(err, ErrPRFileListTruncated) {
+		t.Fatalf("expected ErrPRFileListTruncated for 501 files, got %v", err)
 	}
 }

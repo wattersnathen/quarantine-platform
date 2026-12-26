@@ -208,6 +208,8 @@ func migrateRenamesCmd(args []string) int {
 	repoIDStr := fs.String("repo-id", envOrDefault("QUARANTINE_REPO_ID", ""), "Repository UUID (env: QUARANTINE_REPO_ID)")
 	baseRef := fs.String("base-ref", envOrDefault("QUARANTINE_BASE_REF", "HEAD~1"), "Git base ref for git diff --find-renames")
 	headRef := fs.String("head-ref", envOrDefault("QUARANTINE_HEAD_REF", "HEAD"), "Git head ref for git diff --find-renames")
+	pathPrefixesStr := fs.String("path-prefixes", envOrDefault("QUARANTINE_PATH_PREFIXES", ""), "Optional comma-separated test-root prefixes to strip (e.g. tests,apps/web/e2e)")
+	allowConflicts := fs.Bool("allow-conflicts", envBoolOrDefault("QUARANTINE_ALLOW_RENAME_CONFLICTS", false), "Exit 0 even when active-on-active rename conflicts are reported")
 	commitSHA := fs.String("commit-sha", envOrDefault("QUARANTINE_COMMIT_SHA", os.Getenv("GITHUB_SHA")), "Optional git commit SHA to record on rename audit entries")
 	prNumberStr := fs.String("pr-number", detectPRNumber(), "Optional pull request number")
 	workDir := fs.String("dir", "", "Git repository working directory (defaults to current directory)")
@@ -238,19 +240,29 @@ func migrateRenamesCmd(args []string) int {
 		prNum = &v
 	}
 
+	var pathPrefixes []string
+	if strings.TrimSpace(*pathPrefixesStr) != "" {
+		for _, part := range strings.Split(*pathPrefixesStr, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				pathPrefixes = append(pathPrefixes, trimmed)
+			}
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	res, err := runner.MigrateRenames(ctx, runner.MigrateRenamesConfig{
-		APIURL:     *apiURL,
-		APIKey:     resolvedAPIKey,
-		RepoID:     repoID,
-		WorkDir:    *workDir,
-		BaseRef:    *baseRef,
-		HeadRef:    *headRef,
-		CommitSHA:  *commitSHA,
-		PRNumber:   prNum,
-		APITimeout: *apiTimeout,
+		APIURL:       *apiURL,
+		APIKey:       resolvedAPIKey,
+		RepoID:       repoID,
+		WorkDir:      *workDir,
+		BaseRef:      *baseRef,
+		HeadRef:      *headRef,
+		PathPrefixes: pathPrefixes,
+		CommitSHA:    *commitSHA,
+		PRNumber:     prNum,
+		APITimeout:   *apiTimeout,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "qctl migrate-renames: %v\n", err)
@@ -266,8 +278,12 @@ func migrateRenamesCmd(args []string) int {
 		migratedCount = len(res.Response.Migrated)
 		conflictCount = len(res.Response.Conflicts)
 	}
-	fmt.Printf("[qctl] detected %d file rename(s); migrated %d spec(s), %d conflict(s)\n",
-		len(res.DetectedRenames), migratedCount, conflictCount)
+	fmt.Printf("[qctl] detected %d file rename(s) (%d/%d batch(es)); migrated %d spec(s), %d conflict(s)\n",
+		len(res.DetectedRenames), res.CompletedBatches, res.TotalBatches, migratedCount, conflictCount)
+	if conflictCount > 0 && !*allowConflicts {
+		fmt.Fprintf(os.Stderr, "qctl migrate-renames: %d active rename conflict(s) require manual resolution\n", conflictCount)
+		return 1
+	}
 	return 0
 }
 

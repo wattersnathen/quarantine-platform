@@ -27,6 +27,7 @@ const (
 	ScopeQuarantinePropose = "quarantine:propose"
 	ScopeQuarantineApprove = tenant.ScopeQuarantineApprove
 	ScopeRunsIngest        = "runs:ingest"
+	ScopeSpecsMigrate      = "specs:migrate"
 )
 
 var (
