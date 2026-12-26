@@ -525,13 +525,17 @@ func TestAnalyticsOverview_CINoiseSaved_MTTU_Budgets_And_TeamHeatmap(t *testing.
 	if ov.Summary.TotalBudgetCapacity != expectedBudgetCap {
 		t.Errorf("total_budget_capacity = %d, want %d", ov.Summary.TotalBudgetCapacity, expectedBudgetCap)
 	}
-	// Invariant #10: verify the retired spec's quarantine_records row was preserved (never deleted).
+	// Invariant #2 & #10: verify the retired spec's quarantine_records row was preserved (never deleted)
+	// via non-superuser app_user inside WithTenantTx under Org A's RLS context.
+	ctxA := tenant.WithContext(ctx, tenant.Context{OrgID: orgA.ID, ActorID: "user:org-a", ActorType: tenant.ActorTypeUser})
 	var retiredRowStatus string
-	if err := sharedEnv.adminPool.QueryRow(ctx,
-		`SELECT status FROM quarantine_records WHERE org_id = $1 AND id = $2`,
-		orgA.ID, recRetire.ID,
-	).Scan(&retiredRowStatus); err != nil || retiredRowStatus != "RETIRED" {
-		t.Errorf("expected preserved RETIRED quarantine_records row, got status=%q err=%v", retiredRowStatus, err)
+	if err := tenant.WithTenantTx(ctxA, sharedEnv.appPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctxA,
+			`SELECT status FROM quarantine_records WHERE org_id = $1 AND id = $2`,
+			orgA.ID, recRetire.ID,
+		).Scan(&retiredRowStatus)
+	}); err != nil || retiredRowStatus != "RETIRED" {
+		t.Errorf("expected preserved RETIRED quarantine_records row under app_user RLS, got status=%q err=%v", retiredRowStatus, err)
 	}
 	if len(ov.StateBreakdown) != 1 || ov.StateBreakdown[0].Status != "QUARANTINED" || ov.StateBreakdown[0].Count != 3 {
 		t.Errorf("state_breakdown = %+v, want [{Status:QUARANTINED Count:3}]", ov.StateBreakdown)
@@ -589,14 +593,22 @@ func TestAnalyticsOverview_CINoiseSaved_MTTU_Budgets_And_TeamHeatmap(t *testing.
 		}
 		teamMap[row.Team] = idx
 	}
-	checkoutRow := ov.TeamSLAHeatmap[teamMap["@acme/checkout"]]
+	checkoutIdx, ok := teamMap["@acme/checkout"]
+	if !ok {
+		t.Fatalf("expected @acme/checkout in team_sla_heatmap, got %+v", ov.TeamSLAHeatmap)
+	}
+	checkoutRow := ov.TeamSLAHeatmap[checkoutIdx]
 	if checkoutRow.ActiveTotal != 2 || checkoutRow.WithinSLA != 1 || checkoutRow.BreachedTier3 != 1 || checkoutRow.BreachedTotal != 1 {
 		t.Errorf("@acme/checkout heatmap row = %+v, want active=2 within=1 tier3=1 breached=1", checkoutRow)
 	}
 	if checkoutRow.OldestOverdueHours == nil || math.Abs(*checkoutRow.OldestOverdueHours-130.0) > 0.5 {
 		t.Errorf("@acme/checkout oldest_overdue_hours = %v, want ~130.0", checkoutRow.OldestOverdueHours)
 	}
-	aliceRow := ov.TeamSLAHeatmap[teamMap["@alice"]]
+	aliceIdx, ok := teamMap["@alice"]
+	if !ok {
+		t.Fatalf("expected @alice in team_sla_heatmap, got %+v", ov.TeamSLAHeatmap)
+	}
+	aliceRow := ov.TeamSLAHeatmap[aliceIdx]
 	if aliceRow.ActiveTotal != 1 || aliceRow.WithinSLA != 0 || aliceRow.BreachedTier1 != 1 || aliceRow.BreachedTotal != 1 {
 		t.Errorf("@alice heatmap row = %+v, want active=1 within=0 tier1=1 breached=1", aliceRow)
 	}
@@ -726,6 +738,57 @@ func TestAnalyticsOverview_CrossTenantRLSAndRepoKeyIsolation(t *testing.T) {
 		if respBad.StatusCode != http.StatusBadRequest {
 			t.Errorf("GET /api/v1/analytics/overview%s status = %d, want 400", badQuery, respBad.StatusCode)
 		}
+	}
+}
+
+func TestAnalyticsRollupReconcile_IdempotentAndRequiresBypassRLS(t *testing.T) {
+	ctx := context.Background()
+	org := seedOrg(t, "analytics-reconcile")
+	repo := seedRepo(t, org.ID, "acme/reconcile-app")
+	_, key := seedAPIKey(t, org.ID, nil, "reconcile-read", "user", []string{quarantine.ScopeQuarantineRead})
+
+	// 1. Non-superuser app_user MUST NOT be allowed to execute reconcile_analytics_daily_repo_metrics.
+	ctxOrg := tenant.WithContext(ctx, tenant.Context{OrgID: org.ID, ActorID: "user:reconcile", ActorType: tenant.ActorTypeUser})
+	err := tenant.WithTenantTx(ctxOrg, sharedEnv.appPool, func(tx pgx.Tx) error {
+		var rows int64
+		return tx.QueryRow(ctxOrg, `SELECT reconcile_analytics_daily_repo_metrics(NULL, NULL)`).Scan(&rows)
+	})
+	if err == nil {
+		t.Fatalf("expected app_user to be denied EXECUTE on reconcile_analytics_daily_repo_metrics")
+	}
+
+	// 2. Simulate a pre-3C rolling-deploy writer committing a raw organic CI run without updating
+	// analytics_daily_repo_metrics, then reconcile idempotently as admin role (with BYPASSRLS).
+	if _, err := sharedEnv.adminPool.Exec(ctx,
+		`INSERT INTO test_runs (org_id, repo_id, run_type, branch, ci_verdict, resolved_policy)
+		 VALUES ($1, $2, 'ci', 'main', 'pass', '{}'::jsonb)`,
+		org.ID, repo,
+	); err != nil {
+		t.Fatalf("seed raw pre-3C test_run: %v", err)
+	}
+
+	today := time.Now().UTC().Format("2006-01-02")
+	for pass := 1; pass <= 2; pass++ {
+		var reconciled int64
+		if err := sharedEnv.adminPool.QueryRow(ctx,
+			`SELECT reconcile_analytics_daily_repo_metrics($1::date, $1::date)`,
+			today,
+		).Scan(&reconciled); err != nil {
+			t.Fatalf("reconcile pass %d failed: %v", pass, err)
+		}
+	}
+
+	resp, body := doJSONRequest(t, http.MethodGet, "/api/v1/analytics/overview?days=7&repo_id="+repo.String(), key, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET analytics after reconcile: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var ov analyticsOverviewResp
+	if err := json.Unmarshal(body, &ov); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+	// Running reconcile twice must produce exact count 1 (zero double-counting).
+	if ov.Summary.CIRunsTotal != 1 {
+		t.Errorf("ci_runs_total after 2x reconcile = %d, want 1", ov.Summary.CIRunsTotal)
 	}
 }
 

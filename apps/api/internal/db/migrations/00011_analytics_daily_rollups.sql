@@ -45,120 +45,208 @@ CREATE POLICY tenant_isolation ON analytics_daily_repo_metrics
 -- Least-privilege grants for non-superuser app_user (no DELETE to preserve analytics auditability).
 GRANT SELECT, INSERT, UPDATE ON TABLE analytics_daily_repo_metrics TO app_user;
 
--- Backfill 1: Historical CI runs (run_type = 'ci') and per-run effective outcomes.
-WITH run_outcomes AS (
+-- Idempotent cross-tenant backfill & post-cutover reconciliation function.
+-- Because source tables enforce FORCE ROW LEVEL SECURITY, this function fails loudly unless
+-- invoked by a migration/admin role with rolsuper or rolbypassrls (preventing silent 0-row
+-- backfills) and replaces each bucket with exact canonical totals so re-running after a
+-- rolling API cutover or application rollback never double-counts.
+CREATE OR REPLACE FUNCTION reconcile_analytics_daily_repo_metrics(
+    p_from_date DATE DEFAULT NULL,
+    p_to_date DATE DEFAULT NULL
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_can_bypass_rls BOOLEAN;
+    v_rows BIGINT;
+BEGIN
+    SELECT (r.rolsuper OR r.rolbypassrls)
+    INTO v_can_bypass_rls
+    FROM pg_roles r
+    WHERE r.rolname = current_user;
+
+    IF NOT COALESCE(v_can_bypass_rls, false) THEN
+        RAISE EXCEPTION 'reconcile_analytics_daily_repo_metrics requires a role with BYPASSRLS or superuser because source tables enforce FORCE ROW LEVEL SECURITY (current_user=%)', current_user;
+    END IF;
+
+    WITH run_outcomes AS (
+        SELECT
+            tr.org_id,
+            tr.repo_id,
+            (tr.created_at AT TIME ZONE 'UTC')::date AS bucket_date,
+            tr.id AS run_id,
+            tr.ci_verdict,
+            COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome = 'QUARANTINED_KNOWN'), 0)::integer AS masked_known,
+            COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome = 'SKIPPED_BY_MANIFEST'), 0)::integer AS skipped_manifest,
+            COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome = 'QUARANTINED_DRIFT'), 0)::integer AS drift_cnt,
+            COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome IN ('UNQUARANTINED_FAILURE', 'REGRESSION_ESCALATED_FAILURE')), 0)::integer AS unquarantined_fail
+        FROM test_runs tr
+        LEFT JOIN test_run_results r
+          ON r.org_id = tr.org_id AND r.test_run_id = tr.id
+        WHERE tr.run_type = 'ci'
+          AND tr.rerun_job_id IS NULL
+          AND (p_from_date IS NULL OR (tr.created_at AT TIME ZONE 'UTC')::date >= p_from_date)
+          AND (p_to_date IS NULL OR (tr.created_at AT TIME ZONE 'UTC')::date <= p_to_date)
+        GROUP BY tr.org_id, tr.repo_id, (tr.created_at AT TIME ZONE 'UTC')::date, tr.id, tr.ci_verdict
+    ),
+    ci_daily AS (
+        SELECT
+            org_id,
+            repo_id,
+            bucket_date,
+            COUNT(*)::integer AS ci_runs_total,
+            COUNT(*) FILTER (WHERE ci_verdict = 'pass' AND (masked_known + skipped_manifest + drift_cnt) > 0)::integer AS ci_runs_unblocked,
+            COALESCE(SUM(masked_known), 0)::integer AS masked_known_failures,
+            COALESCE(SUM(skipped_manifest), 0)::integer AS skipped_by_manifest_count,
+            COALESCE(SUM(drift_cnt), 0)::integer AS drift_detected_count,
+            COALESCE(SUM(unquarantined_fail), 0)::integer AS unquarantined_failures_count,
+            0::integer AS quarantines_activated,
+            0::integer AS quarantines_unquarantined,
+            0::integer AS quarantines_retired,
+            0::bigint AS unquarantine_duration_seconds_sum
+        FROM run_outcomes
+        GROUP BY org_id, repo_id, bucket_date
+    ),
+    act_daily AS (
+        SELECT
+            qr.org_id,
+            ts.repo_id,
+            (qr.quarantined_at AT TIME ZONE 'UTC')::date AS bucket_date,
+            0::integer AS ci_runs_total,
+            0::integer AS ci_runs_unblocked,
+            0::integer AS masked_known_failures,
+            0::integer AS skipped_by_manifest_count,
+            0::integer AS drift_detected_count,
+            0::integer AS unquarantined_failures_count,
+            COUNT(*)::integer AS quarantines_activated,
+            0::integer AS quarantines_unquarantined,
+            0::integer AS quarantines_retired,
+            0::bigint AS unquarantine_duration_seconds_sum
+        FROM quarantine_records qr
+        JOIN test_specs ts
+          ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+        WHERE qr.quarantined_at IS NOT NULL
+          AND (p_from_date IS NULL OR (qr.quarantined_at AT TIME ZONE 'UTC')::date >= p_from_date)
+          AND (p_to_date IS NULL OR (qr.quarantined_at AT TIME ZONE 'UTC')::date <= p_to_date)
+        GROUP BY qr.org_id, ts.repo_id, (qr.quarantined_at AT TIME ZONE 'UTC')::date
+    ),
+    res_daily AS (
+        SELECT
+            qr.org_id,
+            ts.repo_id,
+            (qr.resolved_at AT TIME ZONE 'UTC')::date AS bucket_date,
+            0::integer AS ci_runs_total,
+            0::integer AS ci_runs_unblocked,
+            0::integer AS masked_known_failures,
+            0::integer AS skipped_by_manifest_count,
+            0::integer AS drift_detected_count,
+            0::integer AS unquarantined_failures_count,
+            0::integer AS quarantines_activated,
+            COUNT(*) FILTER (WHERE qr.status = 'HEALTHY' AND qr.quarantined_at IS NOT NULL)::integer AS quarantines_unquarantined,
+            COUNT(*) FILTER (WHERE qr.status = 'RETIRED')::integer AS quarantines_retired,
+            COALESCE(
+                SUM(
+                    GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (qr.resolved_at - qr.quarantined_at)))::bigint)
+                ) FILTER (WHERE qr.status = 'HEALTHY' AND qr.quarantined_at IS NOT NULL),
+                0
+            )::bigint AS unquarantine_duration_seconds_sum
+        FROM quarantine_records qr
+        JOIN test_specs ts
+          ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+        WHERE qr.resolved_at IS NOT NULL
+          AND (
+              (qr.status = 'HEALTHY' AND qr.quarantined_at IS NOT NULL)
+              OR qr.status = 'RETIRED'
+          )
+          AND (p_from_date IS NULL OR (qr.resolved_at AT TIME ZONE 'UTC')::date >= p_from_date)
+          AND (p_to_date IS NULL OR (qr.resolved_at AT TIME ZONE 'UTC')::date <= p_to_date)
+        GROUP BY qr.org_id, ts.repo_id, (qr.resolved_at AT TIME ZONE 'UTC')::date
+    ),
+    combined AS (
+        SELECT
+            org_id,
+            repo_id,
+            bucket_date,
+            SUM(ci_runs_total)::integer AS ci_runs_total,
+            SUM(ci_runs_unblocked)::integer AS ci_runs_unblocked,
+            SUM(masked_known_failures)::integer AS masked_known_failures,
+            SUM(skipped_by_manifest_count)::integer AS skipped_by_manifest_count,
+            SUM(drift_detected_count)::integer AS drift_detected_count,
+            SUM(unquarantined_failures_count)::integer AS unquarantined_failures_count,
+            SUM(quarantines_activated)::integer AS quarantines_activated,
+            SUM(quarantines_unquarantined)::integer AS quarantines_unquarantined,
+            SUM(quarantines_retired)::integer AS quarantines_retired,
+            SUM(unquarantine_duration_seconds_sum)::bigint AS unquarantine_duration_seconds_sum
+        FROM (
+            SELECT * FROM ci_daily
+            UNION ALL
+            SELECT * FROM act_daily
+            UNION ALL
+            SELECT * FROM res_daily
+        ) all_sources
+        GROUP BY org_id, repo_id, bucket_date
+    )
+    INSERT INTO analytics_daily_repo_metrics (
+        org_id,
+        repo_id,
+        bucket_date,
+        ci_runs_total,
+        ci_runs_unblocked,
+        masked_known_failures,
+        skipped_by_manifest_count,
+        drift_detected_count,
+        unquarantined_failures_count,
+        quarantines_activated,
+        quarantines_unquarantined,
+        quarantines_retired,
+        unquarantine_duration_seconds_sum
+    )
     SELECT
-        tr.org_id,
-        tr.repo_id,
-        (tr.created_at AT TIME ZONE 'UTC')::date AS bucket_date,
-        tr.id AS run_id,
-        tr.ci_verdict,
-        COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome = 'QUARANTINED_KNOWN'), 0)::integer AS masked_known,
-        COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome = 'SKIPPED_BY_MANIFEST'), 0)::integer AS skipped_manifest,
-        COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome = 'QUARANTINED_DRIFT'), 0)::integer AS drift_cnt,
-        COALESCE(COUNT(*) FILTER (WHERE r.effective_outcome IN ('UNQUARANTINED_FAILURE', 'REGRESSION_ESCALATED_FAILURE')), 0)::integer AS unquarantined_fail
-    FROM test_runs tr
-    LEFT JOIN test_run_results r
-      ON r.org_id = tr.org_id AND r.test_run_id = tr.id
-    WHERE tr.run_type = 'ci'
-      AND tr.rerun_job_id IS NULL
-    GROUP BY tr.org_id, tr.repo_id, (tr.created_at AT TIME ZONE 'UTC')::date, tr.id, tr.ci_verdict
-)
-INSERT INTO analytics_daily_repo_metrics (
-    org_id,
-    repo_id,
-    bucket_date,
-    ci_runs_total,
-    ci_runs_unblocked,
-    masked_known_failures,
-    skipped_by_manifest_count,
-    drift_detected_count,
-    unquarantined_failures_count
-)
-SELECT
-    org_id,
-    repo_id,
-    bucket_date,
-    COUNT(*)::integer AS ci_runs_total,
-    COUNT(*) FILTER (WHERE ci_verdict = 'pass' AND (masked_known + skipped_manifest + drift_cnt) > 0)::integer AS ci_runs_unblocked,
-    COALESCE(SUM(masked_known), 0)::integer AS masked_known_failures,
-    COALESCE(SUM(skipped_manifest), 0)::integer AS skipped_by_manifest_count,
-    COALESCE(SUM(drift_cnt), 0)::integer AS drift_detected_count,
-    COALESCE(SUM(unquarantined_fail), 0)::integer AS unquarantined_failures_count
-FROM run_outcomes
-GROUP BY org_id, repo_id, bucket_date
-ON CONFLICT (org_id, repo_id, bucket_date) DO UPDATE SET
-    ci_runs_total = analytics_daily_repo_metrics.ci_runs_total + EXCLUDED.ci_runs_total,
-    ci_runs_unblocked = analytics_daily_repo_metrics.ci_runs_unblocked + EXCLUDED.ci_runs_unblocked,
-    masked_known_failures = analytics_daily_repo_metrics.masked_known_failures + EXCLUDED.masked_known_failures,
-    skipped_by_manifest_count = analytics_daily_repo_metrics.skipped_by_manifest_count + EXCLUDED.skipped_by_manifest_count,
-    drift_detected_count = analytics_daily_repo_metrics.drift_detected_count + EXCLUDED.drift_detected_count,
-    unquarantined_failures_count = analytics_daily_repo_metrics.unquarantined_failures_count + EXCLUDED.unquarantined_failures_count,
-    updated_at = now();
+        org_id,
+        repo_id,
+        bucket_date,
+        ci_runs_total,
+        ci_runs_unblocked,
+        masked_known_failures,
+        skipped_by_manifest_count,
+        drift_detected_count,
+        unquarantined_failures_count,
+        quarantines_activated,
+        quarantines_unquarantined,
+        quarantines_retired,
+        unquarantine_duration_seconds_sum
+    FROM combined
+    ON CONFLICT (org_id, repo_id, bucket_date) DO UPDATE SET
+        ci_runs_total = EXCLUDED.ci_runs_total,
+        ci_runs_unblocked = EXCLUDED.ci_runs_unblocked,
+        masked_known_failures = EXCLUDED.masked_known_failures,
+        skipped_by_manifest_count = EXCLUDED.skipped_by_manifest_count,
+        drift_detected_count = EXCLUDED.drift_detected_count,
+        unquarantined_failures_count = EXCLUDED.unquarantined_failures_count,
+        quarantines_activated = EXCLUDED.quarantines_activated,
+        quarantines_unquarantined = EXCLUDED.quarantines_unquarantined,
+        quarantines_retired = EXCLUDED.quarantines_retired,
+        unquarantine_duration_seconds_sum = EXCLUDED.unquarantine_duration_seconds_sum,
+        updated_at = now();
 
--- Backfill 2: Historical quarantine activations (quarantined_at IS NOT NULL).
-INSERT INTO analytics_daily_repo_metrics (
-    org_id,
-    repo_id,
-    bucket_date,
-    quarantines_activated
-)
-SELECT
-    qr.org_id,
-    ts.repo_id,
-    (qr.quarantined_at AT TIME ZONE 'UTC')::date AS bucket_date,
-    COUNT(*)::integer AS quarantines_activated
-FROM quarantine_records qr
-JOIN test_specs ts
-  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
-WHERE qr.quarantined_at IS NOT NULL
-GROUP BY qr.org_id, ts.repo_id, (qr.quarantined_at AT TIME ZONE 'UTC')::date
-ON CONFLICT (org_id, repo_id, bucket_date) DO UPDATE SET
-    quarantines_activated = analytics_daily_repo_metrics.quarantines_activated + EXCLUDED.quarantines_activated,
-    updated_at = now();
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    RETURN v_rows;
+END;
+$$;
 
--- Backfill 3: Historical quarantine resolutions (HEALTHY unquarantines + RETIRED records).
--- Rejected proposals (status = 'HEALTHY' with quarantined_at IS NULL) are intentionally excluded
--- from unquarantine counts and MTTU duration sums.
-INSERT INTO analytics_daily_repo_metrics (
-    org_id,
-    repo_id,
-    bucket_date,
-    quarantines_unquarantined,
-    quarantines_retired,
-    unquarantine_duration_seconds_sum
-)
-SELECT
-    qr.org_id,
-    ts.repo_id,
-    (qr.resolved_at AT TIME ZONE 'UTC')::date AS bucket_date,
-    COUNT(*) FILTER (WHERE qr.status = 'HEALTHY' AND qr.quarantined_at IS NOT NULL)::integer AS quarantines_unquarantined,
-    COUNT(*) FILTER (WHERE qr.status = 'RETIRED')::integer AS quarantines_retired,
-    COALESCE(
-        SUM(
-            GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (qr.resolved_at - qr.quarantined_at)))::bigint)
-        ) FILTER (WHERE qr.status = 'HEALTHY' AND qr.quarantined_at IS NOT NULL),
-        0
-    )::bigint AS unquarantine_duration_seconds_sum
-FROM quarantine_records qr
-JOIN test_specs ts
-  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
-WHERE qr.resolved_at IS NOT NULL
-  AND (
-      (qr.status = 'HEALTHY' AND qr.quarantined_at IS NOT NULL)
-      OR qr.status = 'RETIRED'
-  )
-GROUP BY qr.org_id, ts.repo_id, (qr.resolved_at AT TIME ZONE 'UTC')::date
-ON CONFLICT (org_id, repo_id, bucket_date) DO UPDATE SET
-    quarantines_unquarantined = analytics_daily_repo_metrics.quarantines_unquarantined + EXCLUDED.quarantines_unquarantined,
-    quarantines_retired = analytics_daily_repo_metrics.quarantines_retired + EXCLUDED.quarantines_retired,
-    unquarantine_duration_seconds_sum = analytics_daily_repo_metrics.unquarantine_duration_seconds_sum + EXCLUDED.unquarantine_duration_seconds_sum,
-    updated_at = now();
+REVOKE ALL ON FUNCTION reconcile_analytics_daily_repo_metrics(DATE, DATE) FROM PUBLIC;
+
+-- Execute initial cross-tenant historical backfill (fails closed if migration role lacks BYPASSRLS).
+SELECT reconcile_analytics_daily_repo_metrics(NULL, NULL);
 
 -- +goose StatementEnd
 
 -- +goose Down
 -- +goose StatementBegin
+DROP FUNCTION IF EXISTS reconcile_analytics_daily_repo_metrics(DATE, DATE);
 DROP INDEX IF EXISTS idx_quarantine_records_org_resolved;
 DROP TABLE IF EXISTS analytics_daily_repo_metrics;
 -- +goose StatementEnd

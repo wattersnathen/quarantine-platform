@@ -207,12 +207,14 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('quarantine-table')).toContainText('Checkout > completes payment');
 
     // 8c. Executive & Team Health Analytics Dashboard E2E:
-    // Verify pre-computed CI noise-saved rollup reflects the masked Run #2 (1 unblocked CI run,
-    // 1 masked failure), repo budget row for our newly registered repo, and active team debt row.
+    // Verify pre-computed CI noise-saved rollup reflects both unblocked runs (Run #2 masked known
+    // flake + Run #3 non-blocking drift under default drift_blocks_ci=false => 2 unblocked CI runs,
+    // 1 masked known failure), repo budget row for our newly registered repo, and active team debt row.
     await page.getByRole('link', { name: 'Analytics', exact: true }).click();
     await expect(page.getByTestId('analytics-dashboard')).toBeVisible();
-    await expect(page.getByTestId('kpi-ci-unblocked')).toContainText('1');
-    await expect(page.getByTestId('kpi-ci-unblocked')).toContainText('1 masked');
+    await expect(page.getByTestId('kpi-ci-unblocked-count')).toHaveText('2');
+    await expect(page.getByTestId('kpi-ci-noise-saved-count')).toHaveText('1');
+    await expect(page.getByTestId('kpi-ci-masked-count')).toHaveText('1');
     await expect(page.getByTestId('repo-budgets-table')).toContainText(repoName);
     await expect(page.getByTestId('team-sla-heatmap')).toContainText('Unassigned');
 
@@ -222,8 +224,9 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     expect(globexOption).toBeTruthy();
     await switcher.selectOption(globexOption!);
 
-    await expect(page.getByTestId('kpi-ci-unblocked')).toContainText('0 noise events saved');
-    await expect(page.getByTestId('kpi-ci-unblocked')).toContainText('0 masked');
+    await expect(page.getByTestId('kpi-ci-unblocked-count')).toHaveText('0');
+    await expect(page.getByTestId('kpi-ci-noise-saved-count')).toHaveText('0');
+    await expect(page.getByTestId('kpi-ci-masked-count')).toHaveText('0');
     await expect(page.getByTestId('repo-budgets-table')).toBeVisible();
     await expect(page.getByTestId('repo-budgets-table')).not.toContainText(repoName);
 

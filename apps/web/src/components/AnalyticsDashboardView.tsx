@@ -78,6 +78,7 @@ export function AnalyticsDashboardView() {
   const [days, setDays] = useState<number>(30);
   const [selectedRepo, setSelectedRepo] = useState<string>('');
   const [chartMode, setChartMode] = useState<ChartMode>('noise');
+  const [activeDayDate, setActiveDayDate] = useState<string | null>(null);
 
   const { data: reposData, refetch: refetchRepos } = useQuery({
     queryKey: ['repos'],
@@ -122,6 +123,16 @@ export function AnalyticsDashboardView() {
     }
     return maxVal;
   }, [overview?.daily_series, chartMode]);
+
+  const activeDayPoint = useMemo(() => {
+    const series = overview?.daily_series ?? [];
+    if (series.length === 0) return null;
+    if (activeDayDate) {
+      const found = series.find((pt) => pt.date === activeDayDate);
+      if (found) return found;
+    }
+    return series[series.length - 1];
+  }, [overview?.daily_series, activeDayDate]);
 
   const labelStep = days <= 14 ? 1 : days <= 30 ? 5 : 15;
 
@@ -214,7 +225,10 @@ export function AnalyticsDashboardView() {
                 <ShieldCheck className="h-4 w-4 text-emerald-400" />
               </div>
               <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-semibold text-white">
+                <span
+                  data-testid="kpi-ci-unblocked-count"
+                  className="text-2xl font-semibold text-white"
+                >
                   {overview.summary.ci_runs_unblocked.toLocaleString()}
                 </span>
                 <span className="text-xs font-medium text-emerald-300">
@@ -223,11 +237,17 @@ export function AnalyticsDashboardView() {
                 </span>
               </div>
               <div className="mt-2 text-xs text-slate-400">
-                <span className="font-medium text-slate-200">
+                <span
+                  data-testid="kpi-ci-noise-saved-count"
+                  className="font-medium text-slate-200"
+                >
                   {overview.summary.total_noise_events_saved.toLocaleString()}
                 </span>{' '}
-                noise events saved ({overview.summary.masked_known_failures} masked,{' '}
-                {overview.summary.skipped_by_manifest_count} skipped)
+                noise events saved (
+                <span data-testid="kpi-ci-masked-count">
+                  {overview.summary.masked_known_failures}
+                </span>{' '}
+                masked, {overview.summary.skipped_by_manifest_count} skipped)
               </div>
             </div>
 
@@ -400,6 +420,30 @@ export function AnalyticsDashboardView() {
               )}
             </div>
 
+            {activeDayPoint && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="analytics-daily-active-readout"
+                className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-1.5 text-xs text-slate-300"
+              >
+                <span className="font-mono font-medium text-slate-100">{activeDayPoint.date} UTC</span>
+                {chartMode === 'noise' ? (
+                  <span>
+                    {activeDayPoint.ci_runs_unblocked}/{activeDayPoint.ci_runs_total} CI runs
+                    unblocked · {activeDayPoint.masked_known_failures} masked ·{' '}
+                    {activeDayPoint.skipped_by_manifest_count} skipped
+                  </span>
+                ) : (
+                  <span>
+                    {activeDayPoint.quarantines_activated} activated ·{' '}
+                    {activeDayPoint.quarantines_unquarantined} unquarantined ·{' '}
+                    {activeDayPoint.quarantines_retired} retired
+                  </span>
+                )}
+              </div>
+            )}
+
             <div className="mt-4 flex h-44 items-end gap-1 border-b border-slate-800/80 pb-2">
               {overview.daily_series.map((pt: AnalyticsDailyPoint, idx: number) => {
                 const primaryVal =
@@ -423,27 +467,35 @@ export function AnalyticsDashboardView() {
 
                 const showLabel =
                   idx === 0 || idx === overview.daily_series.length - 1 || idx % labelStep === 0;
+                const isSelected = activeDayPoint?.date === pt.date;
 
                 return (
-                  <div
+                  <button
                     key={pt.date}
+                    type="button"
+                    aria-label={tooltip}
                     title={tooltip}
-                    className="group relative flex h-full flex-1 flex-col items-center justify-end"
+                    onMouseEnter={() => setActiveDayDate(pt.date)}
+                    onFocus={() => setActiveDayDate(pt.date)}
+                    onClick={() => setActiveDayDate(pt.date)}
+                    className={`group relative flex h-full flex-1 flex-col items-center justify-end rounded-t transition focus:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400 ${
+                      isSelected ? 'bg-slate-800/40' : 'hover:bg-slate-800/25'
+                    }`}
                   >
                     <div className="flex min-h-0 w-full flex-1 items-end justify-center gap-0.5 px-0.5">
                       <div
                         className={`w-1/2 max-w-[14px] rounded-t transition-all ${
                           chartMode === 'noise'
-                            ? 'bg-emerald-400/85 group-hover:bg-emerald-300'
-                            : 'bg-amber-400/85 group-hover:bg-amber-300'
+                            ? 'bg-emerald-400/85 group-hover:bg-emerald-300 group-focus-visible:bg-emerald-300'
+                            : 'bg-amber-400/85 group-hover:bg-amber-300 group-focus-visible:bg-amber-300'
                         }`}
                         style={{ height: `${primaryPct}%` }}
                       />
                       <div
                         className={`w-1/2 max-w-[14px] rounded-t transition-all ${
                           chartMode === 'noise'
-                            ? 'bg-indigo-400/80 group-hover:bg-indigo-300'
-                            : 'bg-emerald-400/80 group-hover:bg-emerald-300'
+                            ? 'bg-indigo-400/80 group-hover:bg-indigo-300 group-focus-visible:bg-indigo-300'
+                            : 'bg-emerald-400/80 group-hover:bg-emerald-300 group-focus-visible:bg-emerald-300'
                         }`}
                         style={{ height: `${secondaryPct}%` }}
                       />
@@ -451,10 +503,48 @@ export function AnalyticsDashboardView() {
                     <span className="mt-1.5 h-3 text-[10px] text-slate-500">
                       {showLabel ? shortDateLabel(pt.date) : ''}
                     </span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
+
+            <details className="mt-3 text-xs text-slate-400">
+              <summary className="cursor-pointer select-none font-medium text-slate-300 hover:text-white focus:outline-none focus-visible:underline">
+                View daily numeric breakdown ({overview.daily_series.length} days)
+              </summary>
+              <div className="mt-2 max-h-56 overflow-auto rounded-lg border border-slate-800/80">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="sticky top-0 bg-slate-950/95 text-[11px] uppercase tracking-wider text-slate-400">
+                    <tr className="border-b border-slate-800">
+                      <th className="px-3 py-2 font-medium">Date (UTC)</th>
+                      <th className="px-2 py-2 text-right font-medium">CI Runs</th>
+                      <th className="px-2 py-2 text-right font-medium">Unblocked</th>
+                      <th className="px-2 py-2 text-right font-medium">Masked</th>
+                      <th className="px-2 py-2 text-right font-medium">Skipped</th>
+                      <th className="px-2 py-2 text-right font-medium">Activated</th>
+                      <th className="px-2 py-2 text-right font-medium">Unquarantined</th>
+                      <th className="px-3 py-2 text-right font-medium">Retired</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60 font-mono text-slate-300">
+                    {overview.daily_series.map((pt) => (
+                      <tr key={pt.date} className="hover:bg-slate-800/30">
+                        <td className="px-3 py-1.5 text-slate-200">{pt.date}</td>
+                        <td className="px-2 py-1.5 text-right">{pt.ci_runs_total}</td>
+                        <td className="px-2 py-1.5 text-right text-emerald-300">
+                          {pt.ci_runs_unblocked}
+                        </td>
+                        <td className="px-2 py-1.5 text-right">{pt.masked_known_failures}</td>
+                        <td className="px-2 py-1.5 text-right">{pt.skipped_by_manifest_count}</td>
+                        <td className="px-2 py-1.5 text-right">{pt.quarantines_activated}</td>
+                        <td className="px-2 py-1.5 text-right">{pt.quarantines_unquarantined}</td>
+                        <td className="px-3 py-1.5 text-right">{pt.quarantines_retired}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
           </section>
 
           {/* Bottom Grid: Repo Budgets + Team SLA Heatmap */}
