@@ -25,7 +25,9 @@ type Config struct {
 	IntegrationCipher                secrets.Cipher
 	AllowInsecureIntegrationLoopback bool
 	SlackGlobalSigningSecret         string
+	GitHubGlobalWebhookSecret        string
 	OwnershipClient                  github.OwnershipClient
+	PullRequestClient                github.PullRequestClient
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -58,10 +60,14 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	if cfg.OwnershipClient != nil {
 		qSvc.SetOwnershipClient(cfg.OwnershipClient)
 	}
+	if cfg.PullRequestClient != nil {
+		qSvc.SetPullRequestClient(cfg.PullRequestClient)
+	}
 	h := &handler{
-		pool:                     pool,
-		qSvc:                     qSvc,
-		slackGlobalSigningSecret: strings.TrimSpace(cfg.SlackGlobalSigningSecret),
+		pool:                      pool,
+		qSvc:                      qSvc,
+		slackGlobalSigningSecret:  strings.TrimSpace(cfg.SlackGlobalSigningSecret),
+		githubGlobalWebhookSecret: strings.TrimSpace(cfg.GitHubGlobalWebhookSecret),
 	}
 
 	r.Get("/healthz", h.handleHealthz)
@@ -73,6 +79,8 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 		r.Post("/slack/interactions/{team_id}", h.handleSlackInteractionWebhook)
 		r.Post("/jira", h.handleJiraWebhook)
 		r.Post("/jira/{external_tenant_id}", h.handleJiraWebhook)
+		r.Post("/github", h.handleGitHubWebhook)
+		r.Post("/github/{external_tenant_id}", h.handleGitHubWebhook)
 	})
 
 	r.Route("/api/v1", func(r chi.Router) {
@@ -96,6 +104,8 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/effective-policy", h.handleGetEffectivePolicy)
 			r.With(tenant.RequireScope("repos:write")).Put("/{id}/policy", h.handleUpdateRepoPolicy)
 			r.With(tenant.RequireScope("repos:write")).Post("/{id}/policy/sync-yaml", h.handleSyncRepoPolicyYAML)
+			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/renames", h.handleListRepoRenames)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeSpecsMigrate)).Post("/{id}/renames", h.handleMigrateRepoRenames)
 		})
 
 		r.Route("/ingest", func(r chi.Router) {

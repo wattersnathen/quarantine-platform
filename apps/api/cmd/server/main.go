@@ -78,6 +78,7 @@ func main() {
 	// be explicitly bound to a single allowed org UUID (GITHUB_DISPATCH_ALLOWED_ORG_ID).
 	var dispatcher github.WorkflowDispatcher = github.UnconfiguredWorkflowDispatcher{Logger: logger}
 	var ownershipClient github.OwnershipClient = github.UnconfiguredOwnershipClient{Logger: logger}
+	var prClient github.PullRequestClient = github.UnconfiguredPullRequestClient{Logger: logger}
 	if appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID")); appID != "" {
 		pemStr := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
 		if pemStr == "" {
@@ -102,7 +103,11 @@ func main() {
 			BaseURL:       ghAPIURL,
 			TokenProvider: appTP,
 		})
-		logger.Info("github app per-installation workflow_dispatch & ownership clients enabled", "app_id", appID)
+		prClient = github.NewHTTPPullRequestClient(github.PullRequestClientConfig{
+			BaseURL:       ghAPIURL,
+			TokenProvider: appTP,
+		})
+		logger.Info("github app per-installation workflow_dispatch, ownership & PR clients enabled", "app_id", appID)
 	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
 		rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_ALLOWED_ORG_ID"))
 		allowedOrgID, err := uuid.Parse(rawOrgID)
@@ -145,6 +150,34 @@ func main() {
 				AllowedRepos: allowedRepos,
 			})
 			logger.Info("github single-org ownership client enabled", "allowed_org_id", allowedOrgID, "allowed_repo_count", len(allowedRepos))
+		}
+	}
+
+	// Dedicated static pull-request files token (never silently expands GITHUB_OWNERSHIP_TOKEN
+	// from contents:read to pull_requests:read; CWE-862 least privilege).
+	if !github.PullRequestClientConfigured(prClient) {
+		if prToken := strings.TrimSpace(os.Getenv("GITHUB_PR_TOKEN")); prToken != "" {
+			rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_PR_ALLOWED_ORG_ID"))
+			allowedOrgID, err := uuid.Parse(rawOrgID)
+			if err != nil || allowedOrgID == uuid.Nil {
+				logger.Error("GITHUB_PR_TOKEN requires a valid GITHUB_PR_ALLOWED_ORG_ID UUID")
+				os.Exit(1)
+			}
+			var allowedRepos []string
+			if rawRepos := strings.TrimSpace(os.Getenv("GITHUB_PR_ALLOWED_REPOS")); rawRepos != "" {
+				for _, part := range strings.Split(rawRepos, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						allowedRepos = append(allowedRepos, trimmed)
+					}
+				}
+			}
+			prClient = github.NewHTTPPullRequestClient(github.PullRequestClientConfig{
+				BaseURL:      ghAPIURL,
+				Token:        prToken,
+				AllowedOrgID: allowedOrgID,
+				AllowedRepos: allowedRepos,
+			})
+			logger.Info("github single-org pull request files client enabled", "allowed_org_id", allowedOrgID, "allowed_repo_count", len(allowedRepos))
 		}
 	}
 
@@ -255,11 +288,13 @@ func main() {
 	}
 
 	routerCfg := httpapi.Config{
-		JobInserter:              riverClient,
-		ArtifactPresigner:        artifactPresigner,
-		IntegrationCipher:        integrationCipher,
-		SlackGlobalSigningSecret: strings.TrimSpace(os.Getenv("SLACK_SIGNING_SECRET")),
-		OwnershipClient:          ownershipClient,
+		JobInserter:               riverClient,
+		ArtifactPresigner:         artifactPresigner,
+		IntegrationCipher:         integrationCipher,
+		SlackGlobalSigningSecret:  strings.TrimSpace(os.Getenv("SLACK_SIGNING_SECRET")),
+		GitHubGlobalWebhookSecret: strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET")),
+		OwnershipClient:           ownershipClient,
+		PullRequestClient:         prClient,
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string

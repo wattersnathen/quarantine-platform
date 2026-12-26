@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,29 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
+
+const maxCapturedStdoutReportBytes = 32 << 20 // 32 MiB bounded stdout capture for go-test-json
+
+type boundedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.overflow = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		b.overflow = true
+		_, _ = b.buf.Write(p[:rem])
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
 
 // childRedactedEnvKeys lists qctl-specific secret environment variables that MUST NOT
 // be inherited by the wrapped test runner child process.
@@ -85,18 +109,29 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 	}
 
 	// 2. Prepare report path hygiene so a runner crash can NEVER ingest a stale report.
-	if dir := filepath.Dir(cfg.ReportPath); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
-	}
+	// Skip when ReportPath is empty (permitted for go-test-json stdout capture mode).
 	staleReportUnclean := false
-	if rmErr := os.Remove(cfg.ReportPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		staleReportUnclean = true
-		fmt.Fprintf(stderr, "[qctl] warning: failed to remove stale report %q (%v); will skip report ingestion and preserve runner exit code\n",
-			cfg.ReportPath, rmErr)
+	if cfg.ReportPath != "" {
+		if dir := filepath.Dir(cfg.ReportPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		if rmErr := removeStaleReportPath(cfg.ReportFormat, cfg.ReportPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			staleReportUnclean = true
+			fmt.Fprintf(stderr, "[qctl] warning: failed to remove stale report %q (%v); will skip report ingestion and preserve runner exit code\n",
+				cfg.ReportPath, rmErr)
+		}
 	}
 
 	// 3. Execute wrapped test command transparently, streaming stdout/stderr live.
-	nativeExitCode, execErr := runChildCommand(ctx, skipPlan.Command, cfg, stdout, stderr)
+	// For go-test-json, also tee stdout into a bounded buffer so `qctl run --report-format go-test-json -- go test -json ./...`
+	// works without requiring shell redirection when the command doesn't write ReportPath directly.
+	var capturedGoTestStdout *boundedBuffer
+	childStdout := stdout
+	if cfg.ReportFormat == "go-test-json" {
+		capturedGoTestStdout = &boundedBuffer{limit: maxCapturedStdoutReportBytes}
+		childStdout = io.MultiWriter(stdout, capturedGoTestStdout)
+	}
+	nativeExitCode, execErr := runChildCommand(ctx, skipPlan.Command, cfg, childStdout, stderr)
 	if execErr != nil {
 		return RunOutcome{
 			ExitCode:       1,
@@ -117,7 +152,7 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 	}
 
 	// 4. Read and parse raw test report via shared pkg/report.
-	rawReportBytes, readErr := os.ReadFile(cfg.ReportPath)
+	rawReportBytes, readErr := readReportBytes(ctx, cfg.ReportFormat, cfg.ReportPath, capturedGoTestStdout)
 	if readErr != nil {
 		outcome.FailOpen = true
 		outcome.FailOpenReason = fmt.Sprintf("report file %q not produced (%v)", cfg.ReportPath, readErr)
@@ -275,12 +310,11 @@ func validateConfig(cfg *Config) error {
 		return errors.New("repo-id is required")
 	}
 	cfg.ReportFormat = strings.TrimSpace(cfg.ReportFormat)
-	switch cfg.ReportFormat {
-	case "playwright-json", "junit":
-	default:
-		return fmt.Errorf("unsupported report-format %q (supported: playwright-json, junit)", cfg.ReportFormat)
+	if !report.SupportedFormat(cfg.ReportFormat) {
+		return fmt.Errorf("unsupported report-format %q (supported: playwright-json, junit, ctrf, go-test-json, xcresult)", cfg.ReportFormat)
 	}
-	if strings.TrimSpace(cfg.ReportPath) == "" {
+	cfg.ReportPath = strings.TrimSpace(cfg.ReportPath)
+	if cfg.ReportPath == "" && cfg.ReportFormat != "go-test-json" {
 		return errors.New("report-path is required")
 	}
 	if len(cfg.Command) == 0 || strings.TrimSpace(cfg.Command[0]) == "" {
@@ -365,4 +399,70 @@ func appendToFile(filePath, content string) error {
 	defer f.Close()
 	_, err = f.WriteString(content)
 	return err
+}
+
+func removeStaleReportPath(format, reportPath string) error {
+	info, err := os.Stat(reportPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		// Xcode .xcresult bundles are directories; remove recursively ONLY when explicitly
+		// an .xcresult bundle path (never removing root/dot/arbitrary directories).
+		cleaned := filepath.Clean(reportPath)
+		if format == "xcresult" && strings.HasSuffix(strings.ToLower(cleaned), ".xcresult") && cleaned != ".xcresult" {
+			return os.RemoveAll(cleaned)
+		}
+		return fmt.Errorf("refusing to remove non-xcresult directory %q", reportPath)
+	}
+	return os.Remove(reportPath)
+}
+
+func readReportBytes(ctx context.Context, format, reportPath string, capturedStdout *boundedBuffer) ([]byte, error) {
+	if reportPath == "" {
+		if format == "go-test-json" && capturedStdout != nil && capturedStdout.buf.Len() > 0 {
+			if capturedStdout.overflow {
+				return nil, fmt.Errorf("captured go-test-json stdout exceeded %d bytes; redirect output to --report-path", capturedStdout.limit)
+			}
+			return capturedStdout.buf.Bytes(), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	info, statErr := os.Stat(reportPath)
+	if statErr == nil {
+		if info.IsDir() {
+			if format == "xcresult" {
+				absPath, err := filepath.Abs(reportPath)
+				if err != nil {
+					return nil, fmt.Errorf("resolve xcresult bundle path: %w", err)
+				}
+				if strings.HasPrefix(absPath, "-") {
+					return nil, fmt.Errorf("invalid xcresult bundle path %q", reportPath)
+				}
+				// Export Xcode .xcresult directory bundle to modern JSON via xcrun xcresulttool
+				// with bounded stdout to guard against unbounded memory growth (CWE-400).
+				cmd := exec.CommandContext(ctx, "xcrun", "xcresulttool", "get", "test-results", "tests", "--path", absPath)
+				outBuf := &boundedBuffer{limit: maxCapturedStdoutReportBytes}
+				errBuf := &boundedBuffer{limit: 64 << 10}
+				cmd.Stdout = outBuf
+				cmd.Stderr = errBuf
+				if err := cmd.Run(); err != nil {
+					return nil, fmt.Errorf("export xcresult bundle via xcrun xcresulttool: %w (%s)", err, strings.TrimSpace(errBuf.buf.String()))
+				}
+				if outBuf.overflow {
+					return nil, fmt.Errorf("exported xcresult JSON exceeded %d bytes", outBuf.limit)
+				}
+				return outBuf.buf.Bytes(), nil
+			}
+			return nil, fmt.Errorf("report path %q is a directory", reportPath)
+		}
+		return os.ReadFile(reportPath)
+	}
+	if format == "go-test-json" && errors.Is(statErr, os.ErrNotExist) && capturedStdout != nil && capturedStdout.buf.Len() > 0 {
+		if capturedStdout.overflow {
+			return nil, fmt.Errorf("captured go-test-json stdout exceeded %d bytes; redirect output to --report-path", capturedStdout.limit)
+		}
+		return capturedStdout.buf.Bytes(), nil
+	}
+	return nil, statErr
 }

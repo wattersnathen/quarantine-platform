@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.8.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 3A — Ownership, Budgets & SLA Sweeps).
+  version: 0.9.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 3B — Rename Resilience & Multi-Runner Parsers).
 servers:
   - url: http://localhost:8080
 security:
@@ -346,6 +346,82 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/repos/{id}/renames:
+    get:
+      summary: List recent server-authoritative test_spec file_path & test_key rename migrations for a repository
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Recent spec rename migrations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TestSpecRenameRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      summary: Migrate test_specs file_path and recompute server-authoritative test_key for renamed spec files
+      description: >
+        Accepts file rename pairs (e.g. detected via git diff --find-renames by qctl migrate-renames)
+        and migrates matching non-retired test_specs rows atomically inside WithTenantTx so active
+        quarantines, signatures, and audit history survive file moves without deleting rows.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MigrateRenamesRequest"
+      responses:
+        "200":
+          description: Rename migration summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MigrateRenamesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+
   /api/v1/quarantines/{id}/resolve-owner:
     post:
       summary: Resolve or refresh spec/quarantine ownership via CODEOWNERS and git blame fallback
@@ -401,7 +477,7 @@ paths:
     post:
       summary: Ingest test run observations and receive server-authoritative CI verdict
       description: >
-        Accepts raw normalized observations OR a raw playwright-json / junit report.
+        Accepts raw normalized observations OR a raw playwright-json / junit / ctrf / go-test-json / xcresult report.
         The platform authoritatively computes test_key and Stage 1 structural_hash server-side,
         resolves policy with provenance, evaluates each spec, and returns ci_verdict (pass|fail).
       requestBody:
@@ -1005,7 +1081,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [slack, jira]
+            enum: [slack, jira, github]
       responses:
         "200":
           description: Sanitized integration configuration metadata
@@ -1030,7 +1106,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [slack, jira]
+            enum: [slack, jira, github]
       requestBody:
         required: true
         content:
@@ -1065,7 +1141,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [slack, jira]
+            enum: [slack, jira, github]
       responses:
         "204":
           description: Integration configuration removed
@@ -1213,6 +1289,86 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "413":
           $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/webhooks/github:
+    post:
+      summary: Inbound GitHub pull_request webhook (raw-body HMAC-SHA256 verified; PR merges migrate renames & enqueue Burn-In)
+      security: []
+      description: >
+        Verifies X-Hub-Signature-256 against raw request bytes BEFORE parsing JSON (Invariant #19).
+        On merged pull_request events targeting the repository's default_branch, migrates renamed spec
+        files via server-authoritative test_key recomputation and transitions matching quarantined specs
+        (linked fix PR or modified spec file) to CANDIDATE_RECOVERY with an atomic BURN_IN rerun job.
+        Never transitions specs directly to HEALTHY.
+      responses:
+        "200":
+          description: Webhook processed or ignored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubWebhookResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          description: Pull request changed files exceed the supported pagination limit (500 files)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Upstream GitHub pull request files API request failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/webhooks/github/{external_tenant_id}:
+    post:
+      summary: Inbound per-tenant GitHub webhook bound to external_tenant_id (e.g. GitHub App installation ID)
+      security: []
+      parameters:
+        - name: external_tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Webhook processed or ignored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubWebhookResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          description: Pull request changed files exceed the supported pagination limit (500 files)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Upstream GitHub pull request files API request failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1646,10 +1802,10 @@ components:
           description: Suite name when supplying raw_report
         report_format:
           type: string
-          enum: [playwright-json, junit]
+          enum: [playwright-json, junit, ctrf, go-test-json, xcresult]
         raw_report:
           type: string
-          description: Raw Playwright JSON or JUnit XML payload parsed server-side via pkg/report
+          description: Raw test report payload matching report_format (playwright-json, junit, ctrf, go-test-json, or xcresult) parsed server-side via pkg/report
         observations:
           type: array
           items:
@@ -1875,6 +2031,8 @@ components:
           format: date-time
         consecutive_passes:
           type: integer
+        fix_pr_url:
+          type: string
         signatures:
           type: array
           items:
@@ -1926,6 +2084,9 @@ components:
           type: string
         owner_handle:
           type: string
+        fix_pr_url:
+          type: string
+          description: Optional GitHub pull request URL bound to this repository (https://github.com/{owner}/{repo}/pull/{number})
         append_failure:
           $ref: "#/components/schemas/FailureInput"
 
@@ -2563,7 +2724,7 @@ components:
           format: uuid
         provider:
           type: string
-          enum: [slack, jira]
+          enum: [slack, jira, github]
         external_tenant_id:
           type: string
         base_url:
@@ -2797,3 +2958,169 @@ components:
           enum: ["", manual, codeowners, git_blame]
         detail:
           $ref: "#/components/schemas/QuarantineDetail"
+
+    FileRenamePair:
+      type: object
+      required: [old_path, new_path]
+      properties:
+        old_path:
+          type: string
+        new_path:
+          type: string
+
+    MigrateRenamesRequest:
+      type: object
+      required: [renames]
+      properties:
+        renames:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/FileRenamePair"
+        commit_sha:
+          type: string
+        pr_number:
+          type: [integer, "null"]
+          minimum: 1
+        source:
+          type: string
+          enum: [api, git_diff_cli]
+          default: api
+        path_prefixes:
+          type: array
+          items:
+            type: string
+          description: Optional test-root prefixes (e.g. ["tests"]) stripped when mapping repo-relative Git paths to runner-relative spec paths
+
+    TestSpecRenameRecord:
+      type: object
+      required: [id, org_id, repo_id, test_spec_id, old_file_path, new_file_path, old_test_key, new_test_key, commit_sha, source, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        superseded_spec_id:
+          type: [string, "null"]
+          format: uuid
+        old_file_path:
+          type: string
+        new_file_path:
+          type: string
+        old_test_key:
+          type: string
+        new_test_key:
+          type: string
+        commit_sha:
+          type: string
+        pr_number:
+          type: [integer, "null"]
+        source:
+          type: string
+          enum: [github_webhook, git_diff_cli, api]
+        created_at:
+          type: string
+          format: date-time
+
+    MigrateRenamesResponse:
+      type: object
+      required: [migrated, skipped, conflicts]
+      properties:
+        migrated:
+          type: array
+          items:
+            $ref: "#/components/schemas/TestSpecRenameRecord"
+        skipped:
+          type: array
+          items:
+            type: object
+            required: [old_path, new_path, reason]
+            properties:
+              old_path:
+                type: string
+              new_path:
+                type: string
+              test_spec_id:
+                type: [string, "null"]
+                format: uuid
+              reason:
+                type: string
+        conflicts:
+          type: array
+          items:
+            type: object
+            required: [old_path, new_path, test_spec_id, conflicting_spec_id, reason]
+            properties:
+              old_path:
+                type: string
+              new_path:
+                type: string
+              test_spec_id:
+                type: string
+                format: uuid
+              conflicting_spec_id:
+                type: string
+                format: uuid
+              reason:
+                type: string
+
+    GitHubWebhookResponse:
+      type: object
+      required: [action, migrated_specs, burn_in_enqueued]
+      properties:
+        action:
+          type: string
+          enum: [processed, duplicate_ignored, ignored]
+        reason:
+          type: string
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        pr_number:
+          type: [integer, "null"]
+        migrated_specs:
+          type: integer
+        rename_skipped:
+          type: integer
+        rename_conflicts:
+          type: array
+          items:
+            type: object
+            required: [old_path, new_path, test_spec_id, conflicting_spec_id, reason]
+            properties:
+              old_path:
+                type: string
+              new_path:
+                type: string
+              test_spec_id:
+                type: string
+                format: uuid
+              conflicting_spec_id:
+                type: string
+                format: uuid
+              reason:
+                type: string
+        burn_in_enqueued:
+          type: array
+          items:
+            type: object
+            required: [quarantine_record_id, rerun_job_id, match_reason]
+            properties:
+              quarantine_record_id:
+                type: string
+                format: uuid
+              rerun_job_id:
+                type: string
+                format: uuid
+              match_reason:
+                type: string
+                enum: [linked_fix_pr, spec_file_modified]

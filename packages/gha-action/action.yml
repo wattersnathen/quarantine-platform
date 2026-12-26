@@ -1,5 +1,5 @@
 name: "Quarantine Guard (qctl)"
-description: "Zero-friction CI wrapper for Playwright and JUnit suites backed by the Quarantine Platform (soft_fail masking, discovery-time skip exclusion, fail-open safety, and GitHub Check Run annotations)."
+description: "Zero-friction CI wrapper for Playwright, JUnit, CTRF, Go test JSON, and Xcode xcresult suites backed by the Quarantine Platform (soft_fail masking, discovery-time skip exclusion, fail-open safety, and GitHub Check Run annotations)."
 
 inputs:
   quarantine-api-url:
@@ -15,7 +15,7 @@ inputs:
     description: "Test runner command to execute (e.g. npx playwright test --reporter=json)"
     required: true
   report-format:
-    description: "Test report format: playwright-json | junit"
+    description: "Test report format: playwright-json | junit | ctrf | go-test-json | xcresult"
     required: false
     default: "playwright-json"
   report-path:

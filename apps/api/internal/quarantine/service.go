@@ -51,6 +51,8 @@ type Service struct {
 	jobs                             JobInserter
 	ownerMu                          sync.RWMutex
 	ownerClient                      github.OwnershipClient
+	prClientMu                       sync.RWMutex
+	prClient                         github.PullRequestClient
 	artifactPresigner                artifacts.Presigner
 	integrationCipher                secrets.Cipher
 	allowInsecureIntegrationLoopback bool
@@ -136,6 +138,7 @@ type QuarantineDetailDTO struct {
 	ResolvedAt        *time.Time            `json:"resolved_at"`
 	LastConfirmedAt   *time.Time            `json:"last_confirmed_at"`
 	ConsecutivePasses int32                 `json:"consecutive_passes"`
+	FixPRURL          string                `json:"fix_pr_url"`
 	Signatures        []FailureSignatureDTO `json:"signatures"`
 	Events            []DomainEventDTO      `json:"events,omitempty"`
 	CreatedAt         time.Time             `json:"created_at"`
@@ -187,6 +190,7 @@ type TransitionQuarantineInput struct {
 	EnforcementMode       *string
 	ReasonSummary         *string
 	OwnerHandle           *string
+	FixPRURL              *string
 	AppendFailure         *fingerprint.FailureInput
 }
 
@@ -751,13 +755,28 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			}
 		}
 
-		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
+		resolvedPolicy, repoRow, err := resolveSpecPolicyWithRepoTx(ctx, q, tc.OrgID, spec.RepoID, &policy.SpecMatchContext{
 			FilePath: spec.FilePath,
 			Suite:    spec.Suite,
 			Variant:  spec.VariantKey,
 		})
 		if err != nil {
 			return err
+		}
+
+		// Validate & canonicalize optional fix_pr_url strictly against this repository's GitHub pull request path.
+		nextFixPRURL := rec.FixPrUrl
+		if in.FixPRURL != nil {
+			trimmedPR := strings.TrimSpace(*in.FixPRURL)
+			if trimmedPR != "" {
+				canonicalPR, err := normalizeRepoFixPRURL(trimmedPR, repoRow.GithubFullName)
+				if err != nil {
+					return fmt.Errorf("%w: fix_pr_url %v", ErrValidation, err)
+				}
+				nextFixPRURL = canonicalPR
+			} else {
+				nextFixPRURL = ""
+			}
 		}
 
 		// Slice 2A verification gate: CANDIDATE_RECOVERY -> PROPOSED_UNQUARANTINE requires a
@@ -849,6 +868,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			ResolvedAt:      resolvedAt,
 			RecoveryCycle:   nextRecoveryCycle,
 			OwnerSource:     nextOwnerSource,
+			FixPrUrl:        nextFixPRURL,
 		})
 		if err != nil {
 			return err
@@ -914,6 +934,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			"to_state":                toState,
 			"enforcement_mode":        nextMode,
 			"owner_handle":            nextOwner,
+			"fix_pr_url":              nextFixPRURL,
 			"appended_signature_hash": appendedHash,
 			"resolved_policy":         resolvedPolicy,
 		})
@@ -1017,7 +1038,7 @@ func (s *Service) ListQuarantines(ctx context.Context, f ListQuarantinesFilter) 
 				r.CanonicalName, r.VariantKey, r.Status, r.SpecCurrentState,
 				r.EnforcementMode, r.ReasonSummary, r.OwnerHandle, r.OwnerTeam, r.OwnerSource, r.CreatedByActor,
 				r.ApprovedByUser, r.MaskedCiHits, r.SlaDueAt, r.SlaNotifiedTier, r.SlaLastNotifiedAt,
-				r.QuarantinedAt, r.ResolvedAt, r.LastConfirmedAt, r.ConsecutivePasses,
+				r.QuarantinedAt, r.ResolvedAt, r.LastConfirmedAt, r.ConsecutivePasses, r.FixPrUrl,
 				r.CreatedAt, r.UpdatedAt, sigs, nil,
 			))
 		}
@@ -1967,7 +1988,7 @@ func loadQuarantineDetailTx(ctx context.Context, q *sqlcdb.Queries, orgID, recor
 		row.CanonicalName, row.VariantKey, row.Status, row.SpecCurrentState,
 		row.EnforcementMode, row.ReasonSummary, row.OwnerHandle, row.OwnerTeam, row.OwnerSource, row.CreatedByActor,
 		row.ApprovedByUser, row.MaskedCiHits, row.SlaDueAt, row.SlaNotifiedTier, row.SlaLastNotifiedAt,
-		row.QuarantinedAt, row.ResolvedAt, row.LastConfirmedAt, row.ConsecutivePasses,
+		row.QuarantinedAt, row.ResolvedAt, row.LastConfirmedAt, row.ConsecutivePasses, row.FixPrUrl,
 		row.CreatedAt, row.UpdatedAt, sigs, events,
 	), nil
 }
@@ -2010,6 +2031,7 @@ func toQuarantineDetailDTO(
 	slaLastNotifiedAt *time.Time,
 	quarantinedAt, resolvedAt, lastConfirmedAt *time.Time,
 	consecutivePasses int32,
+	fixPRURL string,
 	createdAt, updatedAt time.Time,
 	sigs []FailureSignatureDTO,
 	events []DomainEventDTO,
@@ -2049,6 +2071,7 @@ func toQuarantineDetailDTO(
 		ResolvedAt:        resolvedAt,
 		LastConfirmedAt:   lastConfirmedAt,
 		ConsecutivePasses: consecutivePasses,
+		FixPRURL:          fixPRURL,
 		Signatures:        sigs,
 		Events:            events,
 		CreatedAt:         createdAt,

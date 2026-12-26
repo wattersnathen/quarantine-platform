@@ -33,7 +33,7 @@ WHERE org_id = $1
       'CANDIDATE_RECOVERY',
       'PROPOSED_UNQUARANTINE'
   )
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
 `
 
 type AdvanceSLANotifiedTierParams struct {
@@ -76,6 +76,7 @@ func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANoti
 		&i.SlaNotifiedTier,
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
+		&i.FixPrUrl,
 	)
 	return i, err
 }
@@ -400,7 +401,7 @@ WHERE org_id = $1
   AND id = $2
   AND resolved_at IS NULL
   AND ($5::boolean OR owner_source <> 'manual')
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
 `
 
 type UpdateQuarantineOwnershipParams struct {
@@ -443,6 +444,7 @@ func (q *Queries) UpdateQuarantineOwnership(ctx context.Context, arg UpdateQuara
 		&i.SlaNotifiedTier,
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
+		&i.FixPrUrl,
 	)
 	return i, err
 }

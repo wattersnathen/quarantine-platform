@@ -493,6 +493,7 @@ func transitionRecordSystemTx(
 		ResolvedAt:      resolvedAt,
 		RecoveryCycle:   nextCycle,
 		OwnerSource:     rec.OwnerSource,
+		FixPrUrl:        rec.FixPrUrl,
 	})
 	if err != nil {
 		return rec, spec, err
