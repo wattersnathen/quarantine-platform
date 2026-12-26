@@ -592,11 +592,39 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			}
 		}
 
+		// 5b. Create unified PENDING approval_requests row when entering PROPOSED_QUARANTINE.
+		var approvalReqID *uuid.UUID
+		if targetState == StateProposedQuarantine {
+			expiresAt := now.Add(time.Duration(resolvedPolicy.Effective.ProposalTTLHours) * time.Hour)
+			arRow, arErr := createApprovalRequestTx(
+				ctx, q, tx,
+				tc.OrgID, spec.RepoID, rec.ID, spec.ID,
+				ApprovalTypeQuarantineProposal,
+				tc.ActorID, tc.ActorType,
+				rec.RecoveryCycle,
+				map[string]any{
+					"source":                  "api_proposal",
+					"reason_summary":          reason,
+					"primary_structural_hash": primaryHash,
+					"resolved_policy":         resolvedPolicy,
+				},
+				&expiresAt,
+			)
+			if arErr != nil {
+				return arErr
+			}
+			if arRow.ID != uuid.Nil {
+				idCopy := arRow.ID
+				approvalReqID = &idCopy
+			}
+		}
+
 		// 6. Atomic domain_events audit row with full resolved_policy provenance (Invariants #7 & #9).
 		eventPayload, err := json.Marshal(map[string]any{
 			"quarantine_record_id":    rec.ID,
 			"test_spec_id":            spec.ID,
 			"repo_id":                 spec.RepoID,
+			"approval_request_id":     approvalReqID,
 			"from_state":              fromState,
 			"to_state":                targetState,
 			"enforcement_mode":        enforcementMode,
@@ -802,6 +830,23 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			}
 		}
 
+		// Enforce approval_requests TTL on PATCH / Slack approval paths as well so expired
+		// proposals cannot bypass proposal_ttl_hours before ProposalExpireSweepWorker runs.
+		if stateChanged && fromState == StateProposedQuarantine && toState == StateQuarantined {
+			pendingApproval, aErr := q.GetPendingApprovalByRecordAndTypeForUpdate(ctx, sqlcdb.GetPendingApprovalByRecordAndTypeForUpdateParams{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: rec.ID,
+				RequestType:        ApprovalTypeQuarantineProposal,
+			})
+			if aErr == nil {
+				if pendingApproval.ExpiresAt != nil && !time.Now().UTC().Before(*pendingApproval.ExpiresAt) {
+					return ErrApprovalRequestExpired
+				}
+			} else if !errors.Is(aErr, pgx.ErrNoRows) {
+				return aErr
+			}
+		}
+
 		// Budget check if moving from PROPOSED_QUARANTINE / REGRESSION_ESCALATED into QUARANTINED.
 		if stateChanged && toState == StateQuarantined && !IsActiveQuarantineState(fromState) {
 			activeCount, err := q.CountActiveQuarantinesByRepo(ctx, sqlcdb.CountActiveQuarantinesByRepoParams{
@@ -897,6 +942,87 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 					return err
 				}
 			}
+			// Keep unified approval_requests consistent when transitions resolve or create proposals via PATCH/Slack.
+			decisionSurface := "api"
+			if strings.HasPrefix(tc.ActorID, "slack:") {
+				decisionSurface = "slack"
+			}
+			switch {
+			case fromState == StateProposedQuarantine && toState == StateQuarantined:
+				if err := q.ResolvePendingApprovalByRecordAndType(ctx, sqlcdb.ResolvePendingApprovalByRecordAndTypeParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					RequestType:        ApprovalTypeQuarantineProposal,
+					Decision:           ApprovalDecisionApproved,
+					DecidedByUser:      pgtype.Text{String: tc.ActorID, Valid: true},
+					DecisionSurface:    decisionSurface,
+					DecisionNotes:      fmt.Sprintf("Approved via %s transition", decisionSurface),
+				}); err != nil {
+					return err
+				}
+			case fromState == StateProposedQuarantine && toState == StateHealthy:
+				if err := q.ResolvePendingApprovalByRecordAndType(ctx, sqlcdb.ResolvePendingApprovalByRecordAndTypeParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					RequestType:        ApprovalTypeQuarantineProposal,
+					Decision:           ApprovalDecisionRejected,
+					DecidedByUser:      pgtype.Text{String: tc.ActorID, Valid: true},
+					DecisionSurface:    decisionSurface,
+					DecisionNotes:      fmt.Sprintf("Rejected via %s transition", decisionSurface),
+				}); err != nil {
+					return err
+				}
+			case fromState == StateProposedUnquarantine && toState == StateHealthy:
+				if err := q.ResolvePendingApprovalByRecordAndType(ctx, sqlcdb.ResolvePendingApprovalByRecordAndTypeParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					RequestType:        ApprovalTypeUnquarantineProposal,
+					Decision:           ApprovalDecisionApproved,
+					DecidedByUser:      pgtype.Text{String: tc.ActorID, Valid: true},
+					DecisionSurface:    decisionSurface,
+					DecisionNotes:      fmt.Sprintf("Approved unquarantine via %s transition", decisionSurface),
+				}); err != nil {
+					return err
+				}
+			case fromState == StateProposedUnquarantine && toState == StateQuarantined:
+				if err := q.ResolvePendingApprovalByRecordAndType(ctx, sqlcdb.ResolvePendingApprovalByRecordAndTypeParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					RequestType:        ApprovalTypeUnquarantineProposal,
+					Decision:           ApprovalDecisionRejected,
+					DecidedByUser:      pgtype.Text{String: tc.ActorID, Valid: true},
+					DecisionSurface:    decisionSurface,
+					DecisionNotes:      fmt.Sprintf("Rejected unquarantine via %s transition", decisionSurface),
+				}); err != nil {
+					return err
+				}
+			case fromState == StateProposedUnquarantine && toState == StateDriftDetected:
+				if err := q.ExpirePendingApprovalsByRecord(ctx, sqlcdb.ExpirePendingApprovalsByRecordParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					DecisionSurface:    "system_ttl",
+					DecisionNotes:      "Superseded by drift detection",
+				}); err != nil {
+					return err
+				}
+			case fromState == StateCandidateRecovery && toState == StateProposedUnquarantine:
+				if _, err := createApprovalRequestTx(
+					ctx, q, tx,
+					tc.OrgID, spec.RepoID, rec.ID, spec.ID,
+					ApprovalTypeUnquarantineProposal,
+					tc.ActorID, tc.ActorType,
+					nextRecoveryCycle,
+					map[string]any{
+						"source":          "manual_burn_in_proposal",
+						"recovery_cycle":  nextRecoveryCycle,
+						"resolved_policy": resolvedPolicy,
+					},
+					nil,
+				); err != nil {
+					return err
+				}
+			}
+
 			// If exiting DIAGNOSING via manual PATCH transition, close any active drift incidents
 			// on this record so none are left stranded in an un-actionable OPEN/DIAGNOSING state.
 			if fromState == StateDiagnosing && toState != StateDiagnosing {
@@ -1673,6 +1799,41 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 						OriginRecoveryCycle: &originCycle,
 					}, nil); err != nil {
 						return fmt.Errorf("enqueue drift classify job: %w", err)
+					}
+				}
+
+				// Built-in Agent Quarantine Proposal trigger (Invariants #9, #12, #17):
+				// On organic PR CI unquarantined failures for a HEALTHY spec, check via the
+				// org_id-leading partial index whether distinct failing PRs with the same Stage 1
+				// structural_hash reached resolved_policy.auto_propose_min_distinct_prs, and
+				// atomically enqueue ProposalEvaluateArgs (zero sync GitHub/LLM calls in ingestion).
+				if boundRerun == nil &&
+					runType == "ci" &&
+					in.PRNumber != nil && *in.PRNumber > 0 &&
+					ev.effectiveOutcome == EffectiveUnquarantinedFailure &&
+					State(ev.spec.CurrentState) == StateHealthy &&
+					ev.specPolicy.Effective.AutoProposeEnabled &&
+					ev.structuralHash.Valid && strings.TrimSpace(ev.structuralHash.String) != "" &&
+					s.hasJobInserter() &&
+					github.PullRequestClientConfigured(s.getPullRequestClient()) {
+					windowStart := time.Now().UTC().Add(-time.Duration(ev.specPolicy.Effective.AutoProposeWindowHours) * time.Hour)
+					distinctPRs, cErr := q.CountDistinctFailingPRsForSpecHash(ctx, sqlcdb.CountDistinctFailingPRsForSpecHashParams{
+						OrgID:          tc.OrgID,
+						TestSpecID:     ev.spec.ID,
+						StructuralHash: ev.structuralHash,
+						CreatedAt:      windowStart,
+					})
+					if cErr != nil {
+						return cErr
+					}
+					if int(distinctPRs) >= ev.specPolicy.Effective.AutoProposeMinDistinctPRs {
+						if err := s.enqueueTx(ctx, tx, ProposalEvaluateArgs{
+							OrgID:           tc.OrgID,
+							TestSpecID:      ev.spec.ID,
+							TestRunResultID: resRow.ID,
+						}, nil); err != nil {
+							return fmt.Errorf("enqueue proposal evaluate job: %w", err)
+						}
 					}
 				}
 			}

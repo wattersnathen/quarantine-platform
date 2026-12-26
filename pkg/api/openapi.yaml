@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.10.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 3C — Analytics Dashboard & Phase 3 Checkpoint).
+  version: 0.11.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 4A — PR-Diff Relevance & Built-In Proposal Worker).
 servers:
   - url: http://localhost:8080
 security:
@@ -1372,6 +1372,130 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/approvals:
+    get:
+      summary: List HITL approval requests across the organization (Approvals Inbox)
+      parameters:
+        - name: repo_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: decision
+          in: query
+          description: Filter by decision (PENDING, APPROVED, REJECTED, EXPIRED, or all)
+          schema:
+            type: string
+            enum: [PENDING, APPROVED, REJECTED, EXPIRED, all]
+        - name: request_type
+          in: query
+          schema:
+            $ref: "#/components/schemas/ApprovalRequestType"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Tenant-scoped approval requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ApprovalRequest"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/quarantines/{id}/approvals:
+    get:
+      summary: List approval requests for a single quarantine record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Approval requests for this quarantine record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ApprovalRequest"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/approvals/{approval_id}:
+    post:
+      summary: Approve or reject a pending HITL approval request (human actor_type=user with quarantine:approve only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: approval_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecideApprovalRequest"
+      responses:
+        "200":
+          description: Approval decision applied atomically with state machine transition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecideApprovalResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
   /api/v1/analytics/overview:
     get:
       summary: Multi-tenant executive & team health analytics (CI noise saved, MTTU, repo budgets, SLA breach heatmap, daily trends)
@@ -1658,6 +1782,14 @@ components:
         drift_blocks_ci:
           type: boolean
         max_quarantined_specs:
+          type: integer
+        auto_propose_enabled:
+          type: boolean
+        auto_propose_min_distinct_prs:
+          type: integer
+        auto_propose_window_hours:
+          type: integer
+        proposal_ttl_hours:
           type: integer
         agents_cannot_self_approve:
           type: boolean
@@ -2882,6 +3014,14 @@ components:
           type: boolean
         stale_spec_retire_days:
           type: integer
+        auto_propose_enabled:
+          type: boolean
+        auto_propose_min_distinct_prs:
+          type: integer
+        auto_propose_window_hours:
+          type: integer
+        proposal_ttl_hours:
+          type: integer
 
     PolicyOverridesInput:
       type: object
@@ -2909,6 +3049,14 @@ components:
         drift_blocks_ci:
           type: boolean
         max_quarantined_specs:
+          type: integer
+        auto_propose_enabled:
+          type: boolean
+        auto_propose_min_distinct_prs:
+          type: integer
+        auto_propose_window_hours:
+          type: integer
+        proposal_ttl_hours:
           type: integer
         agents_cannot_self_approve:
           type: boolean
@@ -3371,3 +3519,137 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/StateBreakdownItem"
+
+    ApprovalRequestType:
+      type: string
+      enum: [QUARANTINE_PROPOSAL, UNQUARANTINE_PROPOSAL]
+
+    ApprovalDecision:
+      type: string
+      enum: [PENDING, APPROVED, REJECTED, EXPIRED]
+
+    ApprovalRequest:
+      type: object
+      required:
+        - id
+        - org_id
+        - repo_id
+        - repo_github_full_name
+        - quarantine_record_id
+        - test_spec_id
+        - request_type
+        - proposed_by_actor
+        - proposed_by_actor_type
+        - recovery_cycle
+        - evidence_payload
+        - decision
+        - decision_surface
+        - decision_notes
+        - quarantine_status
+        - enforcement_mode
+        - reason_summary
+        - owner_handle
+        - owner_team
+        - test_key
+        - suite
+        - file_path
+        - canonical_name
+        - variant_key
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        repo_github_full_name:
+          type: string
+        quarantine_record_id:
+          type: string
+          format: uuid
+        test_spec_id:
+          type: string
+          format: uuid
+        request_type:
+          $ref: "#/components/schemas/ApprovalRequestType"
+        proposed_by_actor:
+          type: string
+        proposed_by_actor_type:
+          type: string
+          enum: [user, ci, agent, system]
+        recovery_cycle:
+          type: integer
+        evidence_payload:
+          type: object
+          additionalProperties: true
+        decision:
+          $ref: "#/components/schemas/ApprovalDecision"
+        decided_by_user:
+          type: [string, "null"]
+        decision_surface:
+          type: string
+          enum: ["", web, api, slack, system_ttl, auto_burnin]
+        decision_notes:
+          type: string
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        decided_at:
+          type: [string, "null"]
+          format: date-time
+        quarantine_status:
+          $ref: "#/components/schemas/SpecState"
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+        reason_summary:
+          type: string
+        owner_handle:
+          type: string
+        owner_team:
+          type: string
+        test_key:
+          type: string
+        suite:
+          type: string
+        file_path:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DecideApprovalRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, reject]
+        enforcement_mode:
+          $ref: "#/components/schemas/EnforcementMode"
+          description: Optional override when approving a QUARANTINE_PROPOSAL
+        notes:
+          type: string
+        surface:
+          type: string
+          enum: [api, web]
+
+    DecideApprovalResponse:
+      type: object
+      required: [approval, detail]
+      properties:
+        approval:
+          $ref: "#/components/schemas/ApprovalRequest"
+        detail:
+          $ref: "#/components/schemas/QuarantineDetail"

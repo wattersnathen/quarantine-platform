@@ -129,6 +129,12 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/drift/{incident_id}/resolve", h.handleResolveDriftIncident)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/tickets", h.handleListExternalTicketsByQuarantine)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/resolve-owner", h.handleResolveQuarantineOwner)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/approvals", h.handleListApprovalsByQuarantine)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/approvals/{approval_id}", h.handleDecideApprovalRequest)
+		})
+
+		r.Route("/approvals", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListApprovals)
 		})
 
 		r.Route("/drift-incidents", func(r chi.Router) {

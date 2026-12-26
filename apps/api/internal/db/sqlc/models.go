@@ -44,6 +44,27 @@ type ApiKey struct {
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
+type ApprovalRequest struct {
+	ID                  uuid.UUID   `json:"id"`
+	OrgID               uuid.UUID   `json:"org_id"`
+	RepoID              uuid.UUID   `json:"repo_id"`
+	QuarantineRecordID  uuid.UUID   `json:"quarantine_record_id"`
+	TestSpecID          uuid.UUID   `json:"test_spec_id"`
+	RequestType         string      `json:"request_type"`
+	ProposedByActor     string      `json:"proposed_by_actor"`
+	ProposedByActorType string      `json:"proposed_by_actor_type"`
+	RecoveryCycle       int32       `json:"recovery_cycle"`
+	EvidencePayload     []byte      `json:"evidence_payload"`
+	Decision            string      `json:"decision"`
+	DecidedByUser       pgtype.Text `json:"decided_by_user"`
+	DecisionSurface     string      `json:"decision_surface"`
+	DecisionNotes       string      `json:"decision_notes"`
+	ExpiresAt           *time.Time  `json:"expires_at"`
+	DecidedAt           *time.Time  `json:"decided_at"`
+	CreatedAt           time.Time   `json:"created_at"`
+	UpdatedAt           time.Time   `json:"updated_at"`
+}
+
 type Artifact struct {
 	ID              uuid.UUID  `json:"id"`
 	OrgID           uuid.UUID  `json:"org_id"`

@@ -518,6 +518,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "duplicate_rerun_execution", err.Error())
 	case errors.Is(err, quarantine.ErrDriftIncidentAlreadyResolved):
 		writeError(w, http.StatusConflict, "drift_incident_already_resolved", err.Error())
+	case errors.Is(err, quarantine.ErrApprovalRequestAlreadyDecided):
+		writeError(w, http.StatusConflict, "approval_request_already_decided", err.Error())
+	case errors.Is(err, quarantine.ErrApprovalRequestExpired):
+		writeError(w, http.StatusConflict, "approval_request_expired", err.Error())
 	case errors.Is(err, quarantine.ErrExternalTenantAlreadyBound):
 		writeError(w, http.StatusConflict, "external_tenant_already_bound", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):
@@ -545,7 +549,9 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		errors.Is(err, quarantine.ErrInvalidEnforcementMode),
 		errors.Is(err, quarantine.ErrInvalidRerunMode),
 		errors.Is(err, quarantine.ErrInvalidDriftAction),
-		errors.Is(err, quarantine.ErrInvalidDriftStatus):
+		errors.Is(err, quarantine.ErrInvalidDriftStatus),
+		errors.Is(err, quarantine.ErrInvalidApprovalDecision),
+		errors.Is(err, quarantine.ErrInvalidApprovalRequestType):
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 	default:
 		slog.Error("unhandled domain error", "error", err)

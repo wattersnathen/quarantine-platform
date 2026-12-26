@@ -17,22 +17,28 @@ const (
 	ModeSkip     = "skip"
 
 	// Non-overridable platform hard bounds.
-	MinSLADays                = 1
-	MaxSLADays                = 90
-	MinSLAEscalationTeamHours = 1
-	MaxSLAEscalationTeamHours = 720
-	MinSLAEscalationEMHours   = 2
-	MaxSLAEscalationEMHours   = 1440
-	MinStaleSpecRetireDays    = 7
-	MaxStaleSpecRetireDays    = 365
-	MinBurnInRuns             = 1
-	MaxBurnInRuns             = 50
-	MinRecoveryPassThreshold  = 1
-	MaxRecoveryPassThreshold  = 20
-	MinHeartbeatIntervalHours = 1
-	MaxHeartbeatIntervalHours = 168
-	MinMaxQuarantinedSpecs    = 1
-	MaxMaxQuarantinedSpecs    = 500
+	MinSLADays                   = 1
+	MaxSLADays                   = 90
+	MinSLAEscalationTeamHours    = 1
+	MaxSLAEscalationTeamHours    = 720
+	MinSLAEscalationEMHours      = 2
+	MaxSLAEscalationEMHours      = 1440
+	MinStaleSpecRetireDays       = 7
+	MaxStaleSpecRetireDays       = 365
+	MinBurnInRuns                = 1
+	MaxBurnInRuns                = 50
+	MinRecoveryPassThreshold     = 1
+	MaxRecoveryPassThreshold     = 20
+	MinHeartbeatIntervalHours    = 1
+	MaxHeartbeatIntervalHours    = 168
+	MinMaxQuarantinedSpecs       = 1
+	MaxMaxQuarantinedSpecs       = 500
+	MinAutoProposeMinDistinctPRs = 2
+	MaxAutoProposeMinDistinctPRs = 20
+	MinAutoProposeWindowHours    = 1
+	MaxAutoProposeWindowHours    = 336
+	MinProposalTTLHours          = 1
+	MaxProposalTTLHours          = 336
 )
 
 // EffectivePolicy holds the resolved runtime policy values applied to a repository, spec, or run.
@@ -48,6 +54,10 @@ type EffectivePolicy struct {
 	AutoUnquarantineAfterBurnIn bool   `json:"auto_unquarantine_after_burnin"`
 	DriftBlocksCI               bool   `json:"drift_blocks_ci"`
 	MaxQuarantinedSpecs         int    `json:"max_quarantined_specs"`
+	AutoProposeEnabled          bool   `json:"auto_propose_enabled"`
+	AutoProposeMinDistinctPRs   int    `json:"auto_propose_min_distinct_prs"`
+	AutoProposeWindowHours      int    `json:"auto_propose_window_hours"`
+	ProposalTTLHours            int    `json:"proposal_ttl_hours"`
 	AgentsCannotSelfApprove     bool   `json:"agents_cannot_self_approve"`
 	JiraDoneRequiresBurnIn      bool   `json:"jira_done_requires_burnin"`
 }
@@ -114,6 +124,10 @@ type SpecOverrideRule struct {
 	HeartbeatIntervalHours      *int    `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
 	AutoUnquarantineAfterBurnIn *bool   `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
 	DriftBlocksCI               *bool   `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
+	AutoProposeEnabled          *bool   `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
+	AutoProposeMinDistinctPRs   *int    `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
+	AutoProposeWindowHours      *int    `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
+	ProposalTTLHours            *int    `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
 }
 
 // Overrides represents an optional sparse policy layer (org, repo, or spec).
@@ -130,6 +144,10 @@ type Overrides struct {
 	AutoUnquarantineAfterBurnIn *bool              `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
 	DriftBlocksCI               *bool              `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
 	MaxQuarantinedSpecs         *int               `json:"max_quarantined_specs,omitempty" yaml:"max_quarantined_specs,omitempty"`
+	AutoProposeEnabled          *bool              `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
+	AutoProposeMinDistinctPRs   *int               `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
+	AutoProposeWindowHours      *int               `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
+	ProposalTTLHours            *int               `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
 	AgentsCannotSelfApprove     *bool              `json:"agents_cannot_self_approve,omitempty" yaml:"agents_cannot_self_approve,omitempty"`
 	JiraDoneRequiresBurnIn      *bool              `json:"jira_done_requires_burnin,omitempty" yaml:"jira_done_requires_burnin,omitempty"`
 	SpecOverrides               []SpecOverrideRule `json:"spec_overrides,omitempty" yaml:"spec_overrides,omitempty"`
@@ -161,6 +179,10 @@ func PlatformDefaults() EffectivePolicy {
 		AutoUnquarantineAfterBurnIn: false,
 		DriftBlocksCI:               false,
 		MaxQuarantinedSpecs:         25,
+		AutoProposeEnabled:          true,
+		AutoProposeMinDistinctPRs:   2,
+		AutoProposeWindowHours:      72,
+		ProposalTTLHours:            72,
 		AgentsCannotSelfApprove:     true,
 		JiraDoneRequiresBurnIn:      true,
 	}
@@ -248,6 +270,10 @@ func (r SpecOverrideRule) toOverrides() Overrides {
 		HeartbeatIntervalHours:      r.HeartbeatIntervalHours,
 		AutoUnquarantineAfterBurnIn: r.AutoUnquarantineAfterBurnIn,
 		DriftBlocksCI:               r.DriftBlocksCI,
+		AutoProposeEnabled:          r.AutoProposeEnabled,
+		AutoProposeMinDistinctPRs:   r.AutoProposeMinDistinctPRs,
+		AutoProposeWindowHours:      r.AutoProposeWindowHours,
+		ProposalTTLHours:            r.ProposalTTLHours,
 	}
 }
 
@@ -291,6 +317,10 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 		"auto_unquarantine_after_burnin": {Source: SourcePlatformDefault},
 		"drift_blocks_ci":                {Source: SourcePlatformDefault},
 		"max_quarantined_specs":          {Source: SourcePlatformDefault},
+		"auto_propose_enabled":           {Source: SourcePlatformDefault},
+		"auto_propose_min_distinct_prs":  {Source: SourcePlatformDefault},
+		"auto_propose_window_hours":      {Source: SourcePlatformDefault},
+		"proposal_ttl_hours":             {Source: SourcePlatformDefault},
 		"agents_cannot_self_approve":     {Source: SourcePlatformDefault},
 		"jira_done_requires_burnin":      {Source: SourcePlatformDefault},
 	}
@@ -400,6 +430,33 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 			applied, clampedBy := clampInt("max_quarantined_specs", req, MinMaxQuarantinedSpecs, maxSpecs, maxSpecsSource, &clamped)
 			eff.MaxQuarantinedSpecs = applied
 			prov["max_quarantined_specs"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.MaxQuarantinedSpecs, clampedBy)
+		}
+
+		if ov.AutoProposeEnabled != nil {
+			v := *ov.AutoProposeEnabled
+			eff.AutoProposeEnabled = v
+			prov["auto_propose_enabled"] = buildProvenance(layer.Source, layer.Ref, v, defaults.AutoProposeEnabled, "")
+		}
+
+		if ov.AutoProposeMinDistinctPRs != nil {
+			req := *ov.AutoProposeMinDistinctPRs
+			applied, clampedBy := clampInt("auto_propose_min_distinct_prs", req, MinAutoProposeMinDistinctPRs, MaxAutoProposeMinDistinctPRs, "platform_hard_limit", &clamped)
+			eff.AutoProposeMinDistinctPRs = applied
+			prov["auto_propose_min_distinct_prs"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AutoProposeMinDistinctPRs, clampedBy)
+		}
+
+		if ov.AutoProposeWindowHours != nil {
+			req := *ov.AutoProposeWindowHours
+			applied, clampedBy := clampInt("auto_propose_window_hours", req, MinAutoProposeWindowHours, MaxAutoProposeWindowHours, "platform_hard_limit", &clamped)
+			eff.AutoProposeWindowHours = applied
+			prov["auto_propose_window_hours"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AutoProposeWindowHours, clampedBy)
+		}
+
+		if ov.ProposalTTLHours != nil {
+			req := *ov.ProposalTTLHours
+			applied, clampedBy := clampInt("proposal_ttl_hours", req, MinProposalTTLHours, MaxProposalTTLHours, "platform_hard_limit", &clamped)
+			eff.ProposalTTLHours = applied
+			prov["proposal_ttl_hours"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.ProposalTTLHours, clampedBy)
 		}
 
 		// Hard non-overridable safety invariants (#14 & #15):
@@ -528,6 +585,18 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	}
 	if eff.MaxQuarantinedSpecs != defaults.MaxQuarantinedSpecs {
 		nonDefault = append(nonDefault, "max_quarantined_specs")
+	}
+	if eff.AutoProposeEnabled != defaults.AutoProposeEnabled {
+		nonDefault = append(nonDefault, "auto_propose_enabled")
+	}
+	if eff.AutoProposeMinDistinctPRs != defaults.AutoProposeMinDistinctPRs {
+		nonDefault = append(nonDefault, "auto_propose_min_distinct_prs")
+	}
+	if eff.AutoProposeWindowHours != defaults.AutoProposeWindowHours {
+		nonDefault = append(nonDefault, "auto_propose_window_hours")
+	}
+	if eff.ProposalTTLHours != defaults.ProposalTTLHours {
+		nonDefault = append(nonDefault, "proposal_ttl_hours")
 	}
 	sort.Strings(nonDefault)
 

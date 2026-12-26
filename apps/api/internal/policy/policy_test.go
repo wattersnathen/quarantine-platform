@@ -212,3 +212,30 @@ func TestMatchGlob_StarAndDoubleStar(t *testing.T) {
 		}
 	}
 }
+
+func TestResolve_AutoProposePolicyBoundsAndProvenance(t *testing.T) {
+	orgRaw := []byte(`{"auto_propose_enabled": true, "auto_propose_min_distinct_prs": 1, "auto_propose_window_hours": 500, "proposal_ttl_hours": 0}`)
+	repoRaw := []byte(`{"spec_overrides": [{"file_pattern": "tests/critical/**", "auto_propose_enabled": false, "proposal_ttl_hours": 24}]}`)
+
+	snap := ResolveForSpec(orgRaw, "org", repoRaw, "repo", &SpecMatchContext{
+		FilePath: "tests/critical/checkout.spec.ts",
+		Suite:    "e2e",
+		Variant:  "chromium",
+	})
+
+	if snap.Effective.AutoProposeEnabled {
+		t.Fatalf("expected spec_override to disable auto_propose_enabled")
+	}
+	if snap.Effective.AutoProposeMinDistinctPRs != MinAutoProposeMinDistinctPRs {
+		t.Fatalf("expected auto_propose_min_distinct_prs clamped to %d, got %d", MinAutoProposeMinDistinctPRs, snap.Effective.AutoProposeMinDistinctPRs)
+	}
+	if snap.Effective.AutoProposeWindowHours != MaxAutoProposeWindowHours {
+		t.Fatalf("expected auto_propose_window_hours clamped to %d, got %d", MaxAutoProposeWindowHours, snap.Effective.AutoProposeWindowHours)
+	}
+	if snap.Effective.ProposalTTLHours != 24 {
+		t.Fatalf("expected spec_override proposal_ttl_hours=24, got %d", snap.Effective.ProposalTTLHours)
+	}
+	if snap.Provenance["auto_propose_enabled"].Source != SourceSpecOverride {
+		t.Fatalf("expected provenance=spec_override for auto_propose_enabled, got %+v", snap.Provenance["auto_propose_enabled"])
+	}
+}
