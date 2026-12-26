@@ -4,6 +4,7 @@ import { OrganizationSwitcher, useOrganization, UserButton } from '@clerk/nextjs
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  BarChart3,
   Building2,
   FlaskConical,
   GitCompareArrows,
@@ -127,6 +128,7 @@ export function AppShell({
 
   const navItems = [
     { href: '/', label: 'Quarantine Queue', icon: ShieldAlert },
+    { href: '/analytics', label: 'Analytics', icon: BarChart3 },
     { href: '/drift', label: 'Drift Workbench', icon: GitCompareArrows },
     { href: '/specs', label: 'Specs Explorer', icon: FlaskConical },
     { href: '/settings', label: 'Setup & API Keys', icon: KeyRound },

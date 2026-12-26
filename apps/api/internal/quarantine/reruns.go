@@ -540,6 +540,10 @@ func transitionRecordSystemTx(
 		return rec, spec, err
 	}
 
+	if err := recordAnalyticsLifecycleTransitionTx(ctx, q, tc.OrgID, spec.RepoID, toState, rec.QuarantinedAt, rec.QuarantinedAt, resolvedAt); err != nil {
+		return rec, spec, err
+	}
+
 	skipSlack, _ := extra["skip_slack_notify"].(bool)
 	if !skipSlack || evType == "quarantine.unquarantined" {
 		notif := integrationNotificationInput{

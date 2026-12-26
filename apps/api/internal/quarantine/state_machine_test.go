@@ -40,32 +40,56 @@ func TestValidateTransition_AllowedAndForbiddenGraphEdges(t *testing.T) {
 		{StateCandidateRecovery, StateDriftDetected},
 		{StateProposedUnquarantine, StateHealthy},
 		{StateProposedUnquarantine, StateQuarantined},
+		{StateProposedUnquarantine, StateDriftDetected},
 		{StateRetired, StateHealthy},
 	}
 
+	allowedSet := make(map[[2]State]bool, len(allowed))
 	for _, pair := range allowed {
+		allowedSet[pair] = true
 		if err := ValidateTransition(pair[0], pair[1], humanApprover); err != nil {
 			t.Errorf("expected transition %s -> %s to be allowed for human approver, got: %v", pair[0], pair[1], err)
 		}
 	}
 
-	forbidden := [][2]State{
-		// Invariant #14: QUARANTINED cannot skip Burn-In and jump straight to HEALTHY!
-		{StateQuarantined, StateHealthy},
-		{StateHealthy, StateDriftDetected},
-		{StateHealthy, StateDiagnosing},
-		{StateHealthy, StateCandidateRecovery},
-		{StateDriftDetected, StateHealthy},
-		{StateDriftDetected, StateQuarantined},
-		{StateProposedQuarantine, StateDriftDetected},
-		{StateRetired, StateQuarantined},
+	// Exhaustive 9x9 = 81-pair state-machine matrix (Phase 3 Checkpoint Verification Ritual):
+	// Every pair not in the 20 explicit allowed edges (all 61 invalid transitions, including
+	// HEALTHY -> PROPOSED_UNQUARANTINE, QUARANTINED -> HEALTHY, and self-transitions)
+	// MUST return ErrInvalidTransition.
+	allStates := []State{
+		StateHealthy,
+		StateProposedQuarantine,
+		StateQuarantined,
+		StateDriftDetected,
+		StateDiagnosing,
+		StateRegressionEscalated,
+		StateCandidateRecovery,
+		StateProposedUnquarantine,
+		StateRetired,
+	}
+	invalidCount := 0
+	for _, from := range allStates {
+		for _, to := range allStates {
+			if allowedSet[[2]State{from, to}] {
+				continue
+			}
+			invalidCount++
+			err := ValidateTransition(from, to, humanApprover)
+			if !errors.Is(err, ErrInvalidTransition) {
+				t.Errorf("expected ErrInvalidTransition for %s -> %s, got: %v", from, to, err)
+			}
+		}
+	}
+	if invalidCount != len(allStates)*len(allStates)-len(allowed) {
+		t.Fatalf("unexpected invalid edge count: got %d, want %d", invalidCount, len(allStates)*len(allStates)-len(allowed))
 	}
 
-	for _, pair := range forbidden {
-		err := ValidateTransition(pair[0], pair[1], humanApprover)
-		if !errors.Is(err, ErrInvalidTransition) {
-			t.Errorf("expected ErrInvalidTransition for %s -> %s, got: %v", pair[0], pair[1], err)
-		}
+	// Unknown / fabricated states must return ErrInvalidState.
+	if err := ValidateTransition(State("UNKNOWN"), StateHealthy, humanApprover); !errors.Is(err, ErrInvalidState) {
+		t.Errorf("expected ErrInvalidState for unknown source state, got: %v", err)
+	}
+	if err := ValidateTransition(StateHealthy, State("UNKNOWN"), humanApprover); !errors.Is(err, ErrInvalidState) {
+		t.Errorf("expected ErrInvalidState for unknown target state, got: %v", err)
 	}
 }
 

@@ -154,6 +154,10 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListSpecs)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetSpec)
 		})
+
+		r.Route("/analytics", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/overview", h.handleGetAnalyticsOverview)
+		})
 	})
 
 	return r
