@@ -121,6 +121,7 @@ type DeterministicOverlapResult struct {
 	SpecOverlap           bool     `json:"spec_overlap"`
 	StackOverlap          bool     `json:"stack_overlap"`
 	EmptyDiff             bool     `json:"empty_diff"`
+	StackTruncated        bool     `json:"stack_truncated,omitempty"`
 	OverlappingSpecFiles  []string `json:"overlapping_spec_files"`
 	OverlappingStackFiles []string `json:"overlapping_stack_files"`
 	CheckedPRFiles        []string `json:"checked_pr_files"`

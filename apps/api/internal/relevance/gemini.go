@@ -345,11 +345,13 @@ STRICT RULES:
 }
 
 var (
-	bearerSecretRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	jwtSecretRe      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	providerTokenRe  = regexp.MustCompile(`\b(?:qtk_(?:live|test)_[A-Za-z0-9_-]{8,}|pk_(?:live|test)_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b`)
-	keyValSecretRe   = regexp.MustCompile(`(?i)("?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)"?\s*[:=]\s*"?)([^\s"',;}\]]{4,})`)
-	urlCredentialsRe = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
+	bearerSecretRe       = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	jwtSecretRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	providerTokenRe      = regexp.MustCompile(`\b(?:qtk_(?:live|test)_[A-Za-z0-9_-]{8,}|pk_(?:live|test)_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b`)
+	keyValDoubleQuotedRe = regexp.MustCompile(`(?i)("?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)"?\s*[:=]\s*)"(?:[^"\\]|\\.)+"`)
+	keyValSingleQuotedRe = regexp.MustCompile(`(?i)('?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)'?\s*[:=]\s*)'(?:[^'\\]|\\.)+'`)
+	keyValSecretRe       = regexp.MustCompile(`(?i)(["']?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*)([^\s"',;}\]]{4,})`)
+	urlCredentialsRe     = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
 )
 
 func redactSensitiveText(s string) string {
@@ -360,6 +362,8 @@ func redactSensitiveText(s string) string {
 	out = bearerSecretRe.ReplaceAllString(out, "${1} <REDACTED>")
 	out = jwtSecretRe.ReplaceAllString(out, "<REDACTED_JWT>")
 	out = providerTokenRe.ReplaceAllString(out, "<REDACTED_TOKEN>")
+	out = keyValDoubleQuotedRe.ReplaceAllString(out, `${1}"<REDACTED>"`)
+	out = keyValSingleQuotedRe.ReplaceAllString(out, `${1}'<REDACTED>'`)
 	out = keyValSecretRe.ReplaceAllString(out, "${1}<REDACTED>")
 	return out
 }

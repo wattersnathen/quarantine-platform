@@ -82,6 +82,7 @@ func (s *spyRelevanceJudge) SetVerdict(v relevance.RelevanceVerdict) {
 type stubPRFilesMap struct {
 	mu      sync.RWMutex
 	byPR    map[int32][]github.PullRequestFile
+	shaByPR map[int32]string
 	errByPR map[int32]error
 	calls   atomic.Int32
 }
@@ -95,6 +96,15 @@ func (m *stubPRFilesMap) Set(pr int32, files []github.PullRequestFile) {
 	m.byPR[pr] = files
 }
 
+func (m *stubPRFilesMap) SetHeadSHA(pr int32, sha string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.shaByPR == nil {
+		m.shaByPR = make(map[int32]string)
+	}
+	m.shaByPR[pr] = sha
+}
+
 func (m *stubPRFilesMap) SetErr(pr int32, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -102,6 +112,23 @@ func (m *stubPRFilesMap) SetErr(pr int32, err error) {
 		m.errByPR = make(map[int32]error)
 	}
 	m.errByPR[pr] = err
+}
+
+func (m *stubPRFilesMap) GetPullRequest(_ context.Context, req github.PullRequestFilesRequest) (github.PullRequestInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if err, ok := m.errByPR[req.PRNumber]; ok && err != nil {
+		return github.PullRequestInfo{}, err
+	}
+	headSHA := fmt.Sprintf("sha-%d", req.PRNumber)
+	if custom, ok := m.shaByPR[req.PRNumber]; ok {
+		headSHA = custom
+	}
+	return github.PullRequestInfo{
+		Number:  req.PRNumber,
+		HeadSHA: headSHA,
+		BaseSHA: "main-base",
+	}, nil
 }
 
 func (m *stubPRFilesMap) ListPullRequestFiles(_ context.Context, req github.PullRequestFilesRequest) ([]github.PullRequestFile, error) {
@@ -253,6 +280,9 @@ func TestProposalGuardrail_DeterministicOverlapSuppressesWithoutCallingLLM(t *te
 	})
 	// PR #104 returns >500 files truncation error -> fail closed.
 	prStub.SetErr(104, github.ErrPRFileListTruncated)
+	// PR #105 has unrelated files now, but its head SHA was force-pushed after sha-105 failed -> fail closed.
+	prStub.Set(105, []github.PullRequestFile{{Filename: "docs/other.md", Status: "modified"}})
+	prStub.SetHeadSHA(105, "sha-105-force-pushed")
 
 	judge := &spyRelevanceJudge{
 		verdict: relevance.RelevanceVerdict{
@@ -336,6 +366,18 @@ func TestProposalGuardrail_DeterministicOverlapSuppressesWithoutCallingLLM(t *te
 		evs := queryDomainEventsForAggregate(t, org.ID, specID, "proposal.suppressed")
 		for _, ev := range evs {
 			if ev["reason"] == "pr_diff_truncated" && ev["trigger_pr_number"] == float64(104) {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Trigger PR #105 (PR head SHA shifted after sha-105 failed -> fail closed pr_revision_mismatch).
+	_ = ingestFailure(105, "gh-105")
+	waitForCondition(t, 5*time.Second, "proposal.suppressed for PR #105 revision mismatch", func() bool {
+		evs := queryDomainEventsForAggregate(t, org.ID, specID, "proposal.suppressed")
+		for _, ev := range evs {
+			if ev["reason"] == "pr_revision_mismatch" && ev["trigger_pr_number"] == float64(105) {
 				return true
 			}
 		}
@@ -959,5 +1001,121 @@ func TestApprovals_UnquarantineProposalAndRecoveryCycleScoping(t *testing.T) {
 	if appOut.Approval.Decision != quarantine.ApprovalDecisionApproved || appOut.Detail.Status != quarantine.StateHealthy || appOut.Detail.ResolvedAt == nil {
 		t.Fatalf("expected APPROVED/HEALTHY/resolved_at!=nil, got decision=%s status=%s resolved=%v",
 			appOut.Approval.Decision, appOut.Detail.Status, appOut.Detail.ResolvedAt)
+	}
+}
+
+func TestApprovalReconciliation_CutoverBackfillAndMixedRolloutOrphans(t *testing.T) {
+	ctx := context.Background()
+	org := seedOrg(t, "appr-reconcile")
+	repoID := seedRepo(t, org.ID, "acme/reconcile-repo")
+	_, humanKey := seedAPIKey(t, org.ID, nil, "human-rec", "user", []string{"quarantine:read", "quarantine:propose", "quarantine:approve"})
+
+	// 1. Non-superuser app_user MUST NOT be allowed to run reconcile_approval_requests().
+	var dummy int64
+	if err := sharedEnv.appPool.QueryRow(ctx, `SELECT reconcile_approval_requests()`).Scan(&dummy); err == nil {
+		t.Fatalf("expected app_user reconcile_approval_requests() to fail closed, but it succeeded")
+	}
+
+	// 2. Simulate a pre-00012 outstanding PROPOSED_QUARANTINE record with 0 approval_requests rows.
+	var specID, recID uuid.UUID
+	if err := sharedEnv.adminPool.QueryRow(ctx,
+		`INSERT INTO test_specs (org_id, repo_id, test_key, suite, file_path, test_title, canonical_name, variant_key, current_state)
+		 VALUES ($1, $2, 'key-legacy-prop', 'e2e', 'tests/legacy.spec.ts', 'legacy spec', 'e2e :: legacy', 'chromium', 'PROPOSED_QUARANTINE')
+		 RETURNING id`,
+		org.ID, repoID,
+	).Scan(&specID); err != nil {
+		t.Fatalf("seed legacy spec: %v", err)
+	}
+	if err := sharedEnv.adminPool.QueryRow(ctx,
+		`INSERT INTO quarantine_records (org_id, test_spec_id, status, enforcement_mode, reason_summary, created_by_actor)
+		 VALUES ($1, $2, 'PROPOSED_QUARANTINE', 'soft_fail', 'Legacy pre-00012 proposal', 'user:legacy')
+		 RETURNING id`,
+		org.ID, specID,
+	).Scan(&recID); err != nil {
+		t.Fatalf("seed legacy quarantine_record: %v", err)
+	}
+
+	var firstCount int64
+	if err := sharedEnv.adminPool.QueryRow(ctx, `SELECT reconcile_approval_requests()`).Scan(&firstCount); err != nil {
+		t.Fatalf("admin reconcile_approval_requests first run: %v", err)
+	}
+	if firstCount < 1 {
+		t.Fatalf("expected at least 1 backfilled approval row, got %d", firstCount)
+	}
+
+	// Verify idempotency: second run must change 0 rows for this record.
+	var secondCount int64
+	if err := sharedEnv.adminPool.QueryRow(ctx, `SELECT reconcile_approval_requests()`).Scan(&secondCount); err != nil {
+		t.Fatalf("admin reconcile_approval_requests second run: %v", err)
+	}
+	if secondCount != 0 {
+		t.Fatalf("expected idempotent 0 rows on second reconcile_approval_requests, got %d", secondCount)
+	}
+
+	aResp, aBody := doJSONRequest(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/approvals", recID), humanKey, nil)
+	if aResp.StatusCode != http.StatusOK {
+		t.Fatalf("get backfilled approvals expected 200, got %d: %s", aResp.StatusCode, string(aBody))
+	}
+	var backfilled struct {
+		Items []quarantine.ApprovalRequestDTO `json:"items"`
+	}
+	_ = json.Unmarshal(aBody, &backfilled)
+	if len(backfilled.Items) != 1 || backfilled.Items[0].Decision != quarantine.ApprovalDecisionPending || backfilled.Items[0].ExpiresAt == nil {
+		t.Fatalf("expected 1 PENDING backfilled approval with expires_at, got %+v", backfilled.Items)
+	}
+
+	// 3. Simulate a mixed-rollout base server activating quarantine_records without updating approval_requests.
+	if _, err := sharedEnv.adminPool.Exec(ctx,
+		`UPDATE quarantine_records SET status = 'QUARANTINED', approved_by_user = 'user:old-server', quarantined_at = now() WHERE id = $1`,
+		recID,
+	); err != nil {
+		t.Fatalf("simulate old-server activation: %v", err)
+	}
+	if _, err := sharedEnv.adminPool.Exec(ctx,
+		`UPDATE test_specs SET current_state = 'QUARANTINED' WHERE id = $1`,
+		specID,
+	); err != nil {
+		t.Fatalf("simulate old-server spec state: %v", err)
+	}
+
+	// Run ProposalExpireSweepWorker -> must automatically reconcile the orphaned PENDING approval to APPROVED.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	qSvc := quarantine.NewService(sharedEnv.appPool)
+	rc, err := quarantine.NewRiverClient(sharedEnv.appPool, qSvc, nil, quarantine.RiverConfig{
+		Schema:       db.RiverSchema,
+		StartWorkers: true,
+		MaxWorkers:   2,
+	})
+	if err != nil {
+		t.Fatalf("new river client: %v", err)
+	}
+	qSvc.SetJobInserter(rc)
+	if err := rc.Start(runCtx); err != nil {
+		t.Fatalf("start river: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = rc.Stop(stopCtx)
+	}()
+
+	inserted, err := rc.Insert(runCtx, quarantine.ProposalExpireSweepArgs{}, nil)
+	if err != nil {
+		t.Fatalf("enqueue sweep: %v", err)
+	}
+	waitForRiverJobState(t, inserted.Job.ID, "completed")
+
+	recResp, recBody := doJSONRequest(t, http.MethodGet, fmt.Sprintf("/api/v1/quarantines/%s/approvals", recID), humanKey, nil)
+	if recResp.StatusCode != http.StatusOK {
+		t.Fatalf("get reconciled approvals expected 200, got %d: %s", recResp.StatusCode, string(recBody))
+	}
+	var reconciled struct {
+		Items []quarantine.ApprovalRequestDTO `json:"items"`
+	}
+	_ = json.Unmarshal(recBody, &reconciled)
+	if len(reconciled.Items) != 1 || reconciled.Items[0].Decision != quarantine.ApprovalDecisionApproved ||
+		reconciled.Items[0].DecidedByUser == nil || *reconciled.Items[0].DecidedByUser != "user:old-server" {
+		t.Fatalf("expected orphaned approval reconciled to APPROVED by user:old-server, got %+v", reconciled.Items)
 	}
 }

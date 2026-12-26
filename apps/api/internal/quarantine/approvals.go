@@ -577,6 +577,20 @@ func createApprovalRequestTx(
 		actorType = "system"
 	}
 
+	// Before creating a new UNQUARANTINE_PROPOSAL for a newer recovery_cycle, expire any
+	// orphaned PENDING UNQUARANTINE_PROPOSAL rows from earlier cycles (e.g., left behind by
+	// a mixed-rollout base server) so uq_approval_requests_pending_per_record_type never blocks
+	// the new cycle's proposal.
+	if requestType == ApprovalTypeUnquarantineProposal && recoveryCycle > 0 {
+		if err := q.ExpireSupersededUnquarantineApprovals(ctx, sqlcdb.ExpireSupersededUnquarantineApprovalsParams{
+			OrgID:              orgID,
+			QuarantineRecordID: recordID,
+			RecoveryCycle:      recoveryCycle,
+		}); err != nil {
+			return sqlcdb.ApprovalRequest{}, err
+		}
+	}
+
 	// Execute inside a savepoint so a concurrent 23505 on uq_approval_requests_pending_per_record_type
 	// never aborts an enclosing transaction.
 	sp, err := tx.Begin(ctx)
@@ -631,14 +645,76 @@ type ProposalEvaluateWorker struct {
 
 type evaluatedPRDiffEvidence struct {
 	PRNumber              int32    `json:"pr_number"`
+	VerifiedCommitSHA     string   `json:"verified_commit_sha,omitempty"`
 	CheckedFiles          []string `json:"checked_files"`
 	HasOverlap            bool     `json:"has_overlap"`
 	SpecOverlap           bool     `json:"spec_overlap"`
 	StackOverlap          bool     `json:"stack_overlap"`
+	StackTruncated        bool     `json:"stack_truncated,omitempty"`
 	EmptyDiff             bool     `json:"empty_diff,omitempty"`
 	OverlappingSpecFiles  []string `json:"overlapping_spec_files,omitempty"`
 	OverlappingStackFiles []string `json:"overlapping_stack_files,omitempty"`
 	DiffError             string   `json:"diff_error,omitempty"`
+}
+
+type cleanPRRecord struct {
+	PRNumber  int32
+	CreatedAt time.Time
+}
+
+var (
+	errPRRevisionUnverified = errors.New("pull request failure has no commit_sha to bind PR diff")
+	errPRRevisionMismatch   = errors.New("pull request head/merge revision no longer matches failing commit_sha")
+)
+
+func matchesPRRevision(commitSHA string, info github.PullRequestInfo) bool {
+	sha := strings.TrimSpace(commitSHA)
+	if sha == "" {
+		return false
+	}
+	if info.HeadSHA != "" && strings.EqualFold(sha, info.HeadSHA) {
+		return true
+	}
+	if info.MergeCommitSHA != "" && strings.EqualFold(sha, info.MergeCommitSHA) {
+		return true
+	}
+	return false
+}
+
+// fetchVerifiedPRFiles binds GitHub's /pulls/{pr}/files response to the exact commit_sha
+// that failed CI by verifying PR head/merge revision BEFORE and AFTER file pagination,
+// failing closed if the PR changed between failure ingestion and evaluation.
+func fetchVerifiedPRFiles(
+	ctx context.Context,
+	prClient github.PullRequestClient,
+	req github.PullRequestFilesRequest,
+	expectedCommitSHA string,
+) ([]github.PullRequestFile, string, error) {
+	sha := strings.TrimSpace(expectedCommitSHA)
+	if sha == "" {
+		return nil, "", errPRRevisionUnverified
+	}
+	beforeInfo, err := prClient.GetPullRequest(ctx, req)
+	if err != nil {
+		return nil, "", err
+	}
+	if !matchesPRRevision(sha, beforeInfo) {
+		return nil, "", errPRRevisionMismatch
+	}
+	files, err := prClient.ListPullRequestFiles(ctx, req)
+	if err != nil {
+		return nil, "", err
+	}
+	afterInfo, err := prClient.GetPullRequest(ctx, req)
+	if err != nil {
+		return nil, "", err
+	}
+	if afterInfo.HeadSHA != beforeInfo.HeadSHA ||
+		afterInfo.MergeCommitSHA != beforeInfo.MergeCommitSHA ||
+		!matchesPRRevision(sha, afterInfo) {
+		return nil, "", errPRRevisionMismatch
+	}
+	return files, sha, nil
 }
 
 func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[ProposalEvaluateArgs]) error {
@@ -732,6 +808,11 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		}
 
 		windowStart := time.Now().UTC().Add(-time.Duration(snap.Effective.AutoProposeWindowHours) * time.Hour)
+		// Do not count or evaluate a triggering failure that has already aged out of auto_propose_window_hours.
+		if evalCtx.ResultCreatedAt.Before(windowStart) {
+			skipWork = true
+			return nil
+		}
 		prFailures, rErr = q.ListRecentDistinctPRFailuresForSpecHash(tenantCtx, sqlcdb.ListRecentDistinctPRFailuresForSpecHashParams{
 			OrgID:          job.Args.OrgID,
 			TestSpecID:     evalCtx.TestSpecID,
@@ -790,20 +871,31 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		return river.JobCancel(err)
 	}
 
-	// Phase 2: Outbound PR-diff fetch + deterministic guardrail + optional semantic check
+	// Phase 2: Outbound revision-verified PR-diff fetch + deterministic guardrail + optional semantic check
 	// strictly OUTSIDE any database transaction (Invariants #12, #17, #23).
 	triggerPR := evalCtx.PrNumber.Int32
-	triggerFiles, fetchErr := prClient.ListPullRequestFiles(ctx, github.PullRequestFilesRequest{
+	triggerFiles, triggerVerifiedSHA, fetchErr := fetchVerifiedPRFiles(ctx, prClient, github.PullRequestFilesRequest{
 		OrgID:          job.Args.OrgID,
 		InstallationID: evalCtx.GithubInstallationID.Int64,
 		RepoFullName:   evalCtx.GithubFullName,
 		PRNumber:       triggerPR,
-	})
+	}, evalCtx.CommitSha)
 	if fetchErr != nil {
 		if ctx.Err() != nil {
 			return fetchErr
 		}
-		if errors.Is(fetchErr, github.ErrPRFileListTruncated) {
+		switch {
+		case errors.Is(fetchErr, errPRRevisionUnverified):
+			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "pr_revision_unverified", []evaluatedPRDiffEvidence{{
+				PRNumber:  triggerPR,
+				DiffError: "pr_revision_unverified",
+			}}, nil)
+		case errors.Is(fetchErr, errPRRevisionMismatch):
+			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "pr_revision_mismatch", []evaluatedPRDiffEvidence{{
+				PRNumber:  triggerPR,
+				DiffError: "pr_revision_mismatch",
+			}}, nil)
+		case errors.Is(fetchErr, github.ErrPRFileListTruncated):
 			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "pr_diff_truncated", []evaluatedPRDiffEvidence{{
 				PRNumber:  triggerPR,
 				DiffError: "pr_diff_truncated",
@@ -826,52 +918,64 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	)
 	triggerEvidence := evaluatedPRDiffEvidence{
 		PRNumber:              triggerPR,
+		VerifiedCommitSHA:     triggerVerifiedSHA,
 		CheckedFiles:          triggerOverlap.CheckedPRFiles,
 		HasOverlap:            triggerOverlap.HasOverlap,
 		SpecOverlap:           triggerOverlap.SpecOverlap,
 		StackOverlap:          triggerOverlap.StackOverlap,
+		StackTruncated:        triggerOverlap.StackTruncated,
 		EmptyDiff:             triggerOverlap.EmptyDiff,
 		OverlappingSpecFiles:  triggerOverlap.OverlappingSpecFiles,
 		OverlappingStackFiles: triggerOverlap.OverlappingStackFiles,
 	}
 
 	// Hard Guardrail (Invariant #17): if the triggering PR modifies the failing spec or any
-	// in-repo stack frame (or has an empty diff), SUPPRESS deterministically BEFORE calling any LLM.
+	// in-repo stack frame (or has an empty diff or truncated stack analysis), SUPPRESS
+	// deterministically BEFORE calling any LLM.
 	if triggerOverlap.EmptyDiff {
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "pr_diff_empty", []evaluatedPRDiffEvidence{triggerEvidence}, nil)
 	}
 	if triggerOverlap.HasOverlap {
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "deterministic_pr_diff_overlap", []evaluatedPRDiffEvidence{triggerEvidence}, nil)
 	}
+	if triggerOverlap.StackTruncated {
+		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "stack_analysis_truncated", []evaluatedPRDiffEvidence{triggerEvidence}, nil)
+	}
 
-	// Verify enough OTHER distinct failing PRs also have zero deterministic overlap so a single
-	// regression PR + 1 unrelated PR never reaches auto_propose_min_distinct_prs.
+	// Verify enough OTHER distinct failing PRs also have revision-verified zero deterministic overlap
+	// so a single regression PR + 1 unrelated PR never reaches auto_propose_min_distinct_prs.
 	evaluatedPRs := []evaluatedPRDiffEvidence{triggerEvidence}
-	cleanPRNumbers := []int32{triggerPR}
+	cleanPRRecords := []cleanPRRecord{{PRNumber: triggerPR, CreatedAt: evalCtx.ResultCreatedAt}}
 
 	for _, prFail := range prFailures {
 		if prFail.PrNumber == triggerPR {
 			continue
 		}
-		if len(cleanPRNumbers) >= snap.Effective.AutoProposeMinDistinctPRs {
+		if len(cleanPRRecords) >= snap.Effective.AutoProposeMinDistinctPRs {
 			break
 		}
-		otherFiles, otherErr := prClient.ListPullRequestFiles(ctx, github.PullRequestFilesRequest{
+		otherFiles, otherVerifiedSHA, otherErr := fetchVerifiedPRFiles(ctx, prClient, github.PullRequestFilesRequest{
 			OrgID:          job.Args.OrgID,
 			InstallationID: evalCtx.GithubInstallationID.Int64,
 			RepoFullName:   evalCtx.GithubFullName,
 			PRNumber:       prFail.PrNumber,
-		})
+		}, prFail.CommitSha)
 		if otherErr != nil {
 			if ctx.Err() != nil {
 				return otherErr
 			}
-			if github.IsRetryable(otherErr) && job.Attempt < job.MaxAttempts {
-				return otherErr
-			}
 			errTag := "pr_diff_unavailable"
-			if errors.Is(otherErr, github.ErrPRFileListTruncated) {
+			switch {
+			case errors.Is(otherErr, errPRRevisionUnverified):
+				errTag = "pr_revision_unverified"
+			case errors.Is(otherErr, errPRRevisionMismatch):
+				errTag = "pr_revision_mismatch"
+			case errors.Is(otherErr, github.ErrPRFileListTruncated):
 				errTag = "pr_diff_truncated"
+			default:
+				if github.IsRetryable(otherErr) && job.Attempt < job.MaxAttempts {
+					return otherErr
+				}
 			}
 			evaluatedPRs = append(evaluatedPRs, evaluatedPRDiffEvidence{
 				PRNumber:  prFail.PrNumber,
@@ -888,20 +992,25 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		)
 		evaluatedPRs = append(evaluatedPRs, evaluatedPRDiffEvidence{
 			PRNumber:              prFail.PrNumber,
+			VerifiedCommitSHA:     otherVerifiedSHA,
 			CheckedFiles:          otherOverlap.CheckedPRFiles,
 			HasOverlap:            otherOverlap.HasOverlap,
 			SpecOverlap:           otherOverlap.SpecOverlap,
 			StackOverlap:          otherOverlap.StackOverlap,
+			StackTruncated:        otherOverlap.StackTruncated,
 			EmptyDiff:             otherOverlap.EmptyDiff,
 			OverlappingSpecFiles:  otherOverlap.OverlappingSpecFiles,
 			OverlappingStackFiles: otherOverlap.OverlappingStackFiles,
 		})
-		if !otherOverlap.EmptyDiff && !otherOverlap.HasOverlap {
-			cleanPRNumbers = append(cleanPRNumbers, prFail.PrNumber)
+		if !otherOverlap.EmptyDiff && !otherOverlap.HasOverlap && !otherOverlap.StackTruncated {
+			cleanPRRecords = append(cleanPRRecords, cleanPRRecord{
+				PRNumber:  prFail.PrNumber,
+				CreatedAt: prFail.CreatedAt,
+			})
 		}
 	}
 
-	if len(cleanPRNumbers) < snap.Effective.AutoProposeMinDistinctPRs {
+	if len(cleanPRRecords) < snap.Effective.AutoProposeMinDistinctPRs {
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "insufficient_unrelated_prs", evaluatedPRs, nil)
 	}
 
@@ -914,7 +1023,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	})
 
 	// Step 2b: Optional Semantic Relevance Judge — invoked ONLY AFTER deterministic overlap == false
-	// across >= min_distinct_prs distinct PRs (Invariant #17).
+	// across >= min_distinct_prs distinct revision-verified PRs (Invariant #17).
 	semanticEvidence := map[string]any{
 		"status": "unconfigured",
 	}
@@ -930,7 +1039,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			StackAnchor:       fp.StackAnchor,
 			TriggerPRNumber:   triggerPR,
 			TriggerPRFiles:    triggerOverlap.CheckedPRFiles,
-			DistinctPRCount:   len(cleanPRNumbers),
+			DistinctPRCount:   len(cleanPRRecords),
 		})
 		if relErr != nil {
 			if ctx.Err() != nil {
@@ -967,7 +1076,8 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 
 	// Phase 3: Short tenant-scoped write transaction (canonical lock order:
 	// repositories -> test_specs -> quarantine_records -> approval_requests -> domain_events -> River).
-	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+	var restartErr error
+	txErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 		if _, err := q.LockRepositoryForUpdate(tenantCtx, sqlcdb.LockRepositoryForUpdateParams{
 			OrgID: job.Args.OrgID,
 			ID:    evalCtx.RepoID,
@@ -1000,7 +1110,21 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return err
 		}
 
-		// Re-resolve spec policy under lock for accurate provenance & budget enforcement.
+		// Verify spec identity did not change (e.g. concurrent rename) while external calls were in flight.
+		if specLocked.FilePath != evalCtx.FilePath ||
+			specLocked.TestKey != evalCtx.TestKey ||
+			specLocked.Suite != evalCtx.Suite ||
+			specLocked.VariantKey != evalCtx.VariantKey {
+			if job.Attempt < job.MaxAttempts {
+				restartErr = errors.New("spec identity changed during proposal evaluation; restarting against updated spec")
+				return nil
+			}
+			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, snap, "spec_identity_changed", evaluatedPRs, semanticEvidence)
+		}
+
+		// Re-resolve spec policy under lock and revalidate collected PR evidence against the
+		// refreshed policy (enablement, budget, window_hours, and min_distinct_prs) so the
+		// committed approval always matches the recorded resolved_policy snapshot (Invariant #7).
 		lockedSnap, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, specLocked.RepoID, &policy.SpecMatchContext{
 			FilePath: specLocked.FilePath,
 			Suite:    specLocked.Suite,
@@ -1023,6 +1147,25 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return nil
 		}
 
+		now := time.Now().UTC()
+		lockedWindowStart := now.Add(-time.Duration(lockedSnap.Effective.AutoProposeWindowHours) * time.Hour)
+		if evalCtx.ResultCreatedAt.Before(lockedWindowStart) {
+			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "policy_changed_insufficient_evidence", evaluatedPRs, semanticEvidence)
+		}
+		revalidatedPRNumbers := make([]int32, 0, len(cleanPRRecords))
+		for _, recPR := range cleanPRRecords {
+			if !recPR.CreatedAt.Before(lockedWindowStart) {
+				revalidatedPRNumbers = append(revalidatedPRNumbers, recPR.PRNumber)
+			}
+		}
+		if len(revalidatedPRNumbers) < lockedSnap.Effective.AutoProposeMinDistinctPRs {
+			if lockedSnap.Effective.AutoProposeMinDistinctPRs > snap.Effective.AutoProposeMinDistinctPRs && job.Attempt < job.MaxAttempts {
+				restartErr = errors.New("auto_propose_min_distinct_prs increased during proposal evaluation; restarting under refreshed policy")
+				return nil
+			}
+			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "policy_changed_insufficient_evidence", evaluatedPRs, semanticEvidence)
+		}
+
 		// Enforce centralized state machine with agentTC (actor_type = 'agent', scope = quarantine:propose ONLY).
 		if err := ValidateTransition(StateHealthy, StateProposedQuarantine, agentTC); err != nil {
 			return err
@@ -1030,7 +1173,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 
 		reasonSummary := fmt.Sprintf(
 			"Automated proposal: failed with identical Stage 1 signature across %d unrelated PRs (no spec or stack-trace overlap).",
-			len(cleanPRNumbers),
+			len(revalidatedPRNumbers),
 		)
 
 		rec, err := q.CreateQuarantineRecord(tenantCtx, sqlcdb.CreateQuarantineRecordParams{
@@ -1063,14 +1206,15 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return err
 		}
 
-		expiresAt := time.Now().UTC().Add(time.Duration(lockedSnap.Effective.ProposalTTLHours) * time.Hour)
+		expiresAt := now.Add(time.Duration(lockedSnap.Effective.ProposalTTLHours) * time.Hour)
 		evidencePayload := map[string]any{
 			"source":                "built_in_proposal_worker",
 			"trigger_pr_number":     triggerPR,
+			"trigger_commit_sha":    triggerVerifiedSHA,
 			"trigger_result_id":     evalCtx.TestRunResultID,
 			"structural_hash":       fp.StructuralHash,
 			"deterministic_overlap": false,
-			"unrelated_pr_numbers":  cleanPRNumbers,
+			"unrelated_pr_numbers":  revalidatedPRNumbers,
 			"evaluated_prs":         evaluatedPRs,
 			"checked_stack_files":   triggerOverlap.CheckedStackFiles,
 			"semantic_check":        semanticEvidence,
@@ -1100,7 +1244,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			"enforcement_mode":        rec.EnforcementMode,
 			"reason_summary":          reasonSummary,
 			"primary_structural_hash": fp.StructuralHash,
-			"unrelated_pr_numbers":    cleanPRNumbers,
+			"unrelated_pr_numbers":    revalidatedPRNumbers,
 			"expires_at":              expiresAt,
 			"resolved_policy":         lockedSnap,
 		})
@@ -1139,6 +1283,10 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 
 		return nil
 	})
+	if txErr != nil {
+		return txErr
+	}
+	return restartErr
 }
 
 func (w *ProposalEvaluateWorker) recordSuppressedTx(
@@ -1151,33 +1299,46 @@ func (w *ProposalEvaluateWorker) recordSuppressedTx(
 	semanticEvidence map[string]any,
 ) error {
 	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		payloadMap := map[string]any{
-			"test_spec_id":      evalCtx.TestSpecID,
-			"repo_id":           evalCtx.RepoID,
-			"trigger_result_id": evalCtx.TestRunResultID,
-			"trigger_pr_number": evalCtx.PrNumber.Int32,
-			"structural_hash":   evalCtx.StructuralHash.String,
-			"reason":            reason,
-			"evaluated_prs":     evaluatedPRs,
-			"resolved_policy":   snap,
-		}
-		if semanticEvidence != nil {
-			payloadMap["semantic_check"] = semanticEvidence
-		}
-		payload, err := json.Marshal(payloadMap)
-		if err != nil {
-			return err
-		}
-		_, err = q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
-			OrgID:       agentTC.OrgID,
-			EventType:   "proposal.suppressed",
-			AggregateID: evalCtx.TestSpecID,
-			ActorID:     agentTC.ActorID,
-			ActorType:   agentTC.ActorType,
-			Payload:     payload,
-		})
-		return err
+		return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, snap, reason, evaluatedPRs, semanticEvidence)
 	})
+}
+
+func insertProposalSuppressedTx(
+	tenantCtx context.Context,
+	q *sqlcdb.Queries,
+	agentTC tenant.Context,
+	evalCtx sqlcdb.GetProposalEvaluationContextRow,
+	snap policy.ResolvedPolicySnapshot,
+	reason string,
+	evaluatedPRs []evaluatedPRDiffEvidence,
+	semanticEvidence map[string]any,
+) error {
+	payloadMap := map[string]any{
+		"test_spec_id":      evalCtx.TestSpecID,
+		"repo_id":           evalCtx.RepoID,
+		"trigger_result_id": evalCtx.TestRunResultID,
+		"trigger_pr_number": evalCtx.PrNumber.Int32,
+		"structural_hash":   evalCtx.StructuralHash.String,
+		"reason":            reason,
+		"evaluated_prs":     evaluatedPRs,
+		"resolved_policy":   snap,
+	}
+	if semanticEvidence != nil {
+		payloadMap["semantic_check"] = semanticEvidence
+	}
+	payload, err := json.Marshal(payloadMap)
+	if err != nil {
+		return err
+	}
+	_, err = q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+		OrgID:       agentTC.OrgID,
+		EventType:   "proposal.suppressed",
+		AggregateID: evalCtx.TestSpecID,
+		ActorID:     agentTC.ActorID,
+		ActorType:   agentTC.ActorType,
+		Payload:     payload,
+	})
+	return err
 }
 
 func verifyProposalPRInstallationBinding(client github.PullRequestClient, evalCtx sqlcdb.GetProposalEvaluationContextRow) error {
@@ -1324,6 +1485,101 @@ func (w *ProposalExpireSweepWorker) Work(ctx context.Context, _ *river.Job[Propo
 					w.logger.Error("proposal expire sweep failed for candidate", "org_id", orgID, "approval_request_id", cand.ApprovalRequestID, "error", candErr)
 				}
 				sweepErr = errors.Join(sweepErr, candErr)
+			}
+		}
+
+		// Step B: Reconcile any orphaned PENDING approval_requests whose parent quarantine_record
+		// moved out of the matching proposed state (e.g., via an older API instance during a mixed
+		// rolling deployment or rollback) so the Approvals Inbox and Burn-In cycles never wedge.
+		var orphans []sqlcdb.ListOrphanedPendingApprovalsForOrgRow
+		orphanListErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+			var err error
+			orphans, err = q.ListOrphanedPendingApprovalsForOrg(tenantCtx, orgID)
+			return err
+		})
+		if orphanListErr != nil {
+			if w.logger != nil {
+				w.logger.Error("proposal expire sweep failed to list orphaned approvals for org", "org_id", orgID, "error", orphanListErr)
+			}
+			sweepErr = errors.Join(sweepErr, orphanListErr)
+			continue
+		}
+
+		for _, orphan := range orphans {
+			orphanErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+				// Canonical lock order: test_specs -> quarantine_records -> approval_requests.
+				if _, err := q.GetTestSpecByIDForUpdate(tenantCtx, sqlcdb.GetTestSpecByIDForUpdateParams{
+					OrgID: orgID,
+					ID:    orphan.TestSpecID,
+				}); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				recLocked, err := q.GetQuarantineRecordByIDForUpdate(tenantCtx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
+					OrgID: orgID,
+					ID:    orphan.QuarantineRecordID,
+				})
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				approvalLocked, err := q.GetApprovalRequestByIDForUpdate(tenantCtx, sqlcdb.GetApprovalRequestByIDForUpdateParams{
+					OrgID: orgID,
+					ID:    orphan.ApprovalRequestID,
+				})
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				if approvalLocked.Decision != ApprovalDecisionPending {
+					return nil
+				}
+
+				recState := State(recLocked.Status)
+				stillValid := (approvalLocked.RequestType == ApprovalTypeQuarantineProposal && recLocked.ResolvedAt == nil && recState == StateProposedQuarantine) ||
+					(approvalLocked.RequestType == ApprovalTypeUnquarantineProposal && recLocked.ResolvedAt == nil && recState == StateProposedUnquarantine && recLocked.RecoveryCycle == approvalLocked.RecoveryCycle)
+				if stillValid {
+					return nil
+				}
+
+				decision := ApprovalDecisionExpired
+				var decidedBy pgtype.Text
+				surface := "system_ttl"
+				notes := "Reconciled stale pending approval after state or recovery_cycle change"
+				if approvalLocked.RequestType == ApprovalTypeQuarantineProposal &&
+					recLocked.QuarantinedAt != nil &&
+					recLocked.ApprovedByUser.Valid &&
+					strings.TrimSpace(recLocked.ApprovedByUser.String) != "" {
+					decision = ApprovalDecisionApproved
+					decidedBy = recLocked.ApprovedByUser
+					surface = "api"
+					notes = "Reconciled from quarantine_records activation during rollout"
+				}
+
+				_, err = q.DecideApprovalRequest(tenantCtx, sqlcdb.DecideApprovalRequestParams{
+					OrgID:           orgID,
+					ID:              approvalLocked.ID,
+					Decision:        decision,
+					DecidedByUser:   decidedBy,
+					DecisionSurface: surface,
+					DecisionNotes:   notes,
+				})
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil
+				}
+				return err
+			})
+			if orphanErr != nil {
+				if w.logger != nil {
+					w.logger.Error("proposal expire sweep failed to reconcile orphaned approval", "org_id", orgID, "approval_request_id", orphan.ApprovalRequestID, "error", orphanErr)
+				}
+				sweepErr = errors.Join(sweepErr, orphanErr)
 			}
 		}
 	}

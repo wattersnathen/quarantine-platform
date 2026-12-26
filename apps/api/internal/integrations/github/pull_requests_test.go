@@ -164,3 +164,40 @@ func TestHTTPPullRequestClient_Exact500SucceedsAnd501ReturnsTruncatedError(t *te
 		t.Fatalf("expected ErrPRFileListTruncated for 501 files, got %v", err)
 	}
 }
+
+func TestHTTPPullRequestClient_GetPullRequestMetadata(t *testing.T) {
+	orgID := uuid.New()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/web/pulls/42" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"number": 42,
+			"merge_commit_sha": "merge42sha",
+			"head": {"sha": "head42sha"},
+			"base": {"sha": "base42sha"}
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewHTTPPullRequestClient(PullRequestClientConfig{
+		BaseURL:               srv.URL,
+		Token:                 "tok-pr-meta",
+		AllowedOrgID:          orgID,
+		AllowInsecureLoopback: true,
+	})
+
+	info, err := client.GetPullRequest(context.Background(), PullRequestFilesRequest{
+		OrgID:        orgID,
+		RepoFullName: "acme/web",
+		PRNumber:     42,
+	})
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if info.HeadSHA != "head42sha" || info.MergeCommitSHA != "merge42sha" || info.BaseSHA != "base42sha" {
+		t.Fatalf("unexpected PR info: %+v", info)
+	}
+}

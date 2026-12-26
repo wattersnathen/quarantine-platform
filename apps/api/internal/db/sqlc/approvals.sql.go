@@ -200,6 +200,31 @@ func (q *Queries) ExpirePendingApprovalsByRecord(ctx context.Context, arg Expire
 	return err
 }
 
+const expireSupersededUnquarantineApprovals = `-- name: ExpireSupersededUnquarantineApprovals :exec
+UPDATE approval_requests
+SET decision = 'EXPIRED',
+    decision_surface = 'system_ttl',
+    decision_notes = 'Superseded by newer recovery_cycle unquarantine proposal',
+    decided_at = now(),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND request_type = 'UNQUARANTINE_PROPOSAL'
+  AND decision = 'PENDING'
+  AND recovery_cycle < $3
+`
+
+type ExpireSupersededUnquarantineApprovalsParams struct {
+	OrgID              uuid.UUID `json:"org_id"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+	RecoveryCycle      int32     `json:"recovery_cycle"`
+}
+
+func (q *Queries) ExpireSupersededUnquarantineApprovals(ctx context.Context, arg ExpireSupersededUnquarantineApprovalsParams) error {
+	_, err := q.db.Exec(ctx, expireSupersededUnquarantineApprovals, arg.OrgID, arg.QuarantineRecordID, arg.RecoveryCycle)
+	return err
+}
+
 const getApprovalRequestByIDForUpdate = `-- name: GetApprovalRequestByIDForUpdate :one
 SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, request_type, proposed_by_actor, proposed_by_actor_type, recovery_cycle, evidence_payload, decision, decided_by_user, decision_surface, decision_notes, expires_at, decided_at, created_at, updated_at
 FROM approval_requests
@@ -845,6 +870,60 @@ func (q *Queries) ListExpiredPendingProposalApprovalsForOrg(ctx context.Context,
 			&i.FilePath,
 			&i.Suite,
 			&i.VariantKey,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOrphanedPendingApprovalsForOrg = `-- name: ListOrphanedPendingApprovalsForOrg :many
+SELECT
+    ar.id AS approval_request_id,
+    ar.quarantine_record_id,
+    ar.test_spec_id,
+    ar.request_type,
+    ar.recovery_cycle AS approval_recovery_cycle
+FROM approval_requests ar
+JOIN quarantine_records qr
+  ON qr.org_id = ar.org_id AND qr.id = ar.quarantine_record_id
+WHERE ar.org_id = $1
+  AND ar.decision = 'PENDING'
+  AND (
+      (ar.request_type = 'QUARANTINE_PROPOSAL' AND (qr.resolved_at IS NOT NULL OR qr.status <> 'PROPOSED_QUARANTINE'))
+      OR (ar.request_type = 'UNQUARANTINE_PROPOSAL' AND (qr.resolved_at IS NOT NULL OR qr.status <> 'PROPOSED_UNQUARANTINE' OR qr.recovery_cycle <> ar.recovery_cycle))
+  )
+ORDER BY ar.created_at ASC
+LIMIT 100
+`
+
+type ListOrphanedPendingApprovalsForOrgRow struct {
+	ApprovalRequestID     uuid.UUID `json:"approval_request_id"`
+	QuarantineRecordID    uuid.UUID `json:"quarantine_record_id"`
+	TestSpecID            uuid.UUID `json:"test_spec_id"`
+	RequestType           string    `json:"request_type"`
+	ApprovalRecoveryCycle int32     `json:"approval_recovery_cycle"`
+}
+
+func (q *Queries) ListOrphanedPendingApprovalsForOrg(ctx context.Context, orgID uuid.UUID) ([]ListOrphanedPendingApprovalsForOrgRow, error) {
+	rows, err := q.db.Query(ctx, listOrphanedPendingApprovalsForOrg, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOrphanedPendingApprovalsForOrgRow{}
+	for rows.Next() {
+		var i ListOrphanedPendingApprovalsForOrgRow
+		if err := rows.Scan(
+			&i.ApprovalRequestID,
+			&i.QuarantineRecordID,
+			&i.TestSpecID,
+			&i.RequestType,
+			&i.ApprovalRecoveryCycle,
 		); err != nil {
 			return nil, err
 		}

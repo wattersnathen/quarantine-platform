@@ -131,6 +131,61 @@ func TestEvaluateDeterministicOverlap_SpecAndStackAndRenames(t *testing.T) {
 		}
 	})
 
+	t.Run("does not discard repo files containing internal/process or internal/modules", func(t *testing.T) {
+		stack := strings.Join([]string{
+			"Error: worker crash",
+			"    at run (/workspace/repo/src/internal/process/worker.ts:42:2)",
+			"    at load (/workspace/repo/src/internal/modules/loader.ts:18:4)",
+			"    at processTicksAndRejections (node:internal/process/task_queues:95:5)",
+			"    at Module._load (internal/modules/cjs/loader.js:800:12)",
+		}, "\n")
+		for _, file := range []string{"src/internal/process/worker.ts", "src/internal/modules/loader.ts"} {
+			res := EvaluateDeterministicOverlap("tests/worker.spec.ts", nil, []string{stack}, []github.PullRequestFile{
+				{Filename: file, Status: "modified"},
+			})
+			if !res.HasOverlap || !res.StackOverlap {
+				t.Fatalf("expected deterministic overlap for %s, got %+v", file, res)
+			}
+		}
+	})
+
+	t.Run("analyzes stack frames beyond 50 recorded files without missing overlap", func(t *testing.T) {
+		var lines []string
+		for i := 0; i < 65; i++ {
+			lines = append(lines, "    at fn (/app/src/filler/file"+string(rune('a'+i%26))+string(rune('0'+i/26))+".ts:10:2)")
+		}
+		lines = append(lines, "    at charge (/app/src/payments/deep_overlap.ts:99:4)")
+		res := EvaluateDeterministicOverlap(
+			"tests/deep.spec.ts",
+			nil,
+			[]string{strings.Join(lines, "\n")},
+			[]github.PullRequestFile{{Filename: "src/payments/deep_overlap.ts", Status: "modified"}},
+		)
+		if !res.HasOverlap || !res.StackOverlap {
+			t.Fatalf("expected deep stack overlap beyond 50 files to be detected, got %+v", res)
+		}
+		if len(res.CheckedStackFiles) > maxRecordedStackFiles {
+			t.Fatalf("expected recorded CheckedStackFiles capped at %d, got %d", maxRecordedStackFiles, len(res.CheckedStackFiles))
+		}
+	})
+
+	t.Run("matches root-level PR files against absolute CI and dev workspace stack paths", func(t *testing.T) {
+		for _, stack := range []string{
+			"/home/runner/work/repo/repo/main.go:42",
+			"/Users/alice/projects/myrepo/main.go:42",
+		} {
+			res := EvaluateDeterministicOverlap(
+				"tests/api.spec.ts",
+				nil,
+				[]string{stack},
+				[]github.PullRequestFile{{Filename: "main.go", Status: "modified"}},
+			)
+			if !res.HasOverlap || !res.StackOverlap {
+				t.Fatalf("expected root-level file overlap for stack %q, got %+v", stack, res)
+			}
+		}
+	})
+
 	t.Run("empty PR file list sets EmptyDiff=true", func(t *testing.T) {
 		res := EvaluateDeterministicOverlap("tests/checkout.spec.ts", nil, nil, nil)
 		if !res.EmptyDiff || res.HasOverlap {
@@ -214,7 +269,7 @@ func TestGeminiRelevanceJudge_EnforcesHTTPSRedactionAndStructuredVerdict(t *test
 		SpecCanonicalName: "e2e :: checkout",
 		SpecFilePath:      "tests/checkout.spec.ts",
 		ErrorType:         "TimeoutError",
-		NormalizedMessage: "Bearer supersecrettoken12345 failed with api_key=sk-1234567890abcdef1234 jwt=" + rawJWT,
+		NormalizedMessage: "Bearer supersecrettoken12345 failed with api_key=sk-1234567890abcdef1234 password='my single quoted secret' secret=\"double quoted with spaces\" jwt=" + rawJWT,
 		TriggerPRNumber:   42,
 		TriggerPRFiles:    []string{"docs/faq.md"},
 		DistinctPRCount:   2,
@@ -225,9 +280,15 @@ func TestGeminiRelevanceJudge_EnforcesHTTPSRedactionAndStructuredVerdict(t *test
 	if verdict.Verdict != VerdictUnrelated || verdict.Confidence != 0.91 {
 		t.Fatalf("unexpected verdict: %+v", verdict)
 	}
-	if strings.Contains(capturedPrompt, "supersecrettoken12345") ||
-		strings.Contains(capturedPrompt, "sk-1234567890abcdef1234") ||
-		strings.Contains(capturedPrompt, "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U") {
-		t.Fatalf("secrets or JWT were not redacted before Gemini egress: %s", capturedPrompt)
+	for _, leaked := range []string{
+		"supersecrettoken12345",
+		"sk-1234567890abcdef1234",
+		"my single quoted secret",
+		"double quoted with spaces",
+		"dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+	} {
+		if strings.Contains(capturedPrompt, leaked) {
+			t.Fatalf("secret %q was not redacted before Gemini egress: %s", leaked, capturedPrompt)
+		}
 	}
 }

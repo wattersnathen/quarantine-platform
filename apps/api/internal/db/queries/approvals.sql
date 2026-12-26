@@ -197,6 +197,38 @@ WHERE org_id = $1
   AND quarantine_record_id = $2
   AND decision = 'PENDING';
 
+-- name: ExpireSupersededUnquarantineApprovals :exec
+UPDATE approval_requests
+SET decision = 'EXPIRED',
+    decision_surface = 'system_ttl',
+    decision_notes = 'Superseded by newer recovery_cycle unquarantine proposal',
+    decided_at = now(),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND request_type = 'UNQUARANTINE_PROPOSAL'
+  AND decision = 'PENDING'
+  AND recovery_cycle < $3;
+
+-- name: ListOrphanedPendingApprovalsForOrg :many
+SELECT
+    ar.id AS approval_request_id,
+    ar.quarantine_record_id,
+    ar.test_spec_id,
+    ar.request_type,
+    ar.recovery_cycle AS approval_recovery_cycle
+FROM approval_requests ar
+JOIN quarantine_records qr
+  ON qr.org_id = ar.org_id AND qr.id = ar.quarantine_record_id
+WHERE ar.org_id = $1
+  AND ar.decision = 'PENDING'
+  AND (
+      (ar.request_type = 'QUARANTINE_PROPOSAL' AND (qr.resolved_at IS NOT NULL OR qr.status <> 'PROPOSED_QUARANTINE'))
+      OR (ar.request_type = 'UNQUARANTINE_PROPOSAL' AND (qr.resolved_at IS NOT NULL OR qr.status <> 'PROPOSED_UNQUARANTINE' OR qr.recovery_cycle <> ar.recovery_cycle))
+  )
+ORDER BY ar.created_at ASC
+LIMIT 100;
+
 -- name: ListExpiredPendingProposalApprovalsForOrg :many
 SELECT
     ar.id AS approval_request_id,
