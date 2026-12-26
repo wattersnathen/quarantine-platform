@@ -1612,7 +1612,7 @@ const lockRepositoryForUpdate = `-- name: LockRepositoryForUpdate :one
 SELECT id
 FROM repositories
 WHERE org_id = $1 AND id = $2
-FOR UPDATE
+FOR NO KEY UPDATE
 `
 
 type LockRepositoryForUpdateParams struct {
@@ -1620,6 +1620,9 @@ type LockRepositoryForUpdateParams struct {
 	ID    uuid.UUID `json:"id"`
 }
 
+// Uses FOR NO KEY UPDATE so concurrent repo budget checks & rename migrations serialize
+// cleanly against one another without conflicting with PostgreSQL's implicit FOR KEY SHARE
+// locks acquired by FK inserts into test_runs / rerun_jobs / analytics_daily_repo_metrics.
 func (q *Queries) LockRepositoryForUpdate(ctx context.Context, arg LockRepositoryForUpdateParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, lockRepositoryForUpdate, arg.OrgID, arg.ID)
 	var id uuid.UUID

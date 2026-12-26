@@ -72,10 +72,13 @@ FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL;
 
 -- name: LockRepositoryForUpdate :one
+-- Uses FOR NO KEY UPDATE so concurrent repo budget checks & rename migrations serialize
+-- cleanly against one another without conflicting with PostgreSQL's implicit FOR KEY SHARE
+-- locks acquired by FK inserts into test_runs / rerun_jobs / analytics_daily_repo_metrics.
 SELECT id
 FROM repositories
 WHERE org_id = $1 AND id = $2
-FOR UPDATE;
+FOR NO KEY UPDATE;
 
 -- name: GetTestSpecRepoByID :one
 SELECT id, repo_id

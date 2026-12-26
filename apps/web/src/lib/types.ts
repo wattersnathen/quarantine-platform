@@ -306,3 +306,79 @@ export interface ResolveDriftIncidentResponse {
   incident: DriftIncidentDetail;
   rerun_job?: RerunJobSummary;
 }
+
+export interface AnalyticsSummary {
+  ci_runs_total: number;
+  ci_runs_unblocked: number;
+  ci_unblocked_rate_pct: number;
+  masked_known_failures: number;
+  skipped_by_manifest_count: number;
+  total_noise_events_saved: number;
+  drift_detected_count: number;
+  unquarantined_failures_count: number;
+  active_quarantines: number;
+  total_budget_capacity: number;
+  budget_utilization_pct: number;
+  sla_breached_active: number;
+  quarantines_activated: number;
+  quarantines_unquarantined: number;
+  quarantines_retired: number;
+  mttu_mean_hours: number | null;
+  mttu_median_hours: number | null;
+  mttu_sample_size: number;
+}
+
+export interface AnalyticsDailyPoint {
+  date: string;
+  ci_runs_total: number;
+  ci_runs_unblocked: number;
+  masked_known_failures: number;
+  skipped_by_manifest_count: number;
+  drift_detected_count: number;
+  quarantines_activated: number;
+  quarantines_unquarantined: number;
+  quarantines_retired: number;
+}
+
+export interface RepoBudgetMetrics {
+  repo_id: string;
+  github_full_name: string;
+  active_quarantines: number;
+  max_quarantined_specs: number;
+  utilization_pct: number;
+  sla_breached_count: number;
+  ci_runs_unblocked: number;
+  masked_known_failures: number;
+  skipped_by_manifest_count: number;
+  mttu_mean_hours: number | null;
+}
+
+export interface TeamSLAHeatmapRow {
+  team: string;
+  active_total: number;
+  within_sla: number;
+  breached_tier_1: number;
+  breached_tier_2: number;
+  breached_tier_3: number;
+  breached_total: number;
+  masked_ci_hits: number;
+  oldest_overdue_hours: number | null;
+}
+
+export interface StateBreakdownItem {
+  status: SpecState;
+  count: number;
+}
+
+export interface AnalyticsOverviewResponse {
+  window_days: number;
+  from_date: string;
+  to_date: string;
+  repo_id: string | null;
+  generated_at: string;
+  summary: AnalyticsSummary;
+  daily_series: AnalyticsDailyPoint[];
+  repo_budgets: RepoBudgetMetrics[];
+  team_sla_heatmap: TeamSLAHeatmapRow[];
+  state_breakdown: StateBreakdownItem[];
+}

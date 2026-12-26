@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.9.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 3B — Rename Resilience & Multi-Runner Parsers).
+  version: 0.10.0
+  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 3C — Analytics Dashboard & Phase 3 Checkpoint).
 servers:
   - url: http://localhost:8080
 security:
@@ -1371,6 +1371,42 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/analytics/overview:
+    get:
+      summary: Multi-tenant executive & team health analytics (CI noise saved, MTTU, repo budgets, SLA breach heatmap, daily trends)
+      parameters:
+        - name: days
+          in: query
+          required: false
+          description: Rolling UTC day window (1..365, default 30)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+            default: 30
+        - name: repo_id
+          in: query
+          required: false
+          description: Optional repository UUID filter (automatically pinned when using a repo-scoped API key)
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Tenant-scoped analytics overview backed by pre-computed daily rollups
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnalyticsOverviewResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
 components:
   securitySchemes:
@@ -3124,3 +3160,214 @@ components:
               match_reason:
                 type: string
                 enum: [linked_fix_pr, spec_file_modified]
+
+    AnalyticsSummary:
+      type: object
+      required:
+        - ci_runs_total
+        - ci_runs_unblocked
+        - ci_unblocked_rate_pct
+        - masked_known_failures
+        - skipped_by_manifest_count
+        - total_noise_events_saved
+        - drift_detected_count
+        - unquarantined_failures_count
+        - active_quarantines
+        - total_budget_capacity
+        - budget_utilization_pct
+        - sla_breached_active
+        - quarantines_activated
+        - quarantines_unquarantined
+        - quarantines_retired
+        - mttu_sample_size
+      properties:
+        ci_runs_total:
+          type: integer
+        ci_runs_unblocked:
+          type: integer
+        ci_unblocked_rate_pct:
+          type: number
+        masked_known_failures:
+          type: integer
+        skipped_by_manifest_count:
+          type: integer
+        total_noise_events_saved:
+          type: integer
+        drift_detected_count:
+          type: integer
+        unquarantined_failures_count:
+          type: integer
+        active_quarantines:
+          type: integer
+        total_budget_capacity:
+          type: integer
+        budget_utilization_pct:
+          type: number
+        sla_breached_active:
+          type: integer
+        quarantines_activated:
+          type: integer
+        quarantines_unquarantined:
+          type: integer
+        quarantines_retired:
+          type: integer
+        mttu_mean_hours:
+          type: [number, "null"]
+        mttu_median_hours:
+          type: [number, "null"]
+        mttu_sample_size:
+          type: integer
+
+    AnalyticsDailyPoint:
+      type: object
+      required:
+        - date
+        - ci_runs_total
+        - ci_runs_unblocked
+        - masked_known_failures
+        - skipped_by_manifest_count
+        - drift_detected_count
+        - quarantines_activated
+        - quarantines_unquarantined
+        - quarantines_retired
+      properties:
+        date:
+          type: string
+          format: date
+        ci_runs_total:
+          type: integer
+        ci_runs_unblocked:
+          type: integer
+        masked_known_failures:
+          type: integer
+        skipped_by_manifest_count:
+          type: integer
+        drift_detected_count:
+          type: integer
+        quarantines_activated:
+          type: integer
+        quarantines_unquarantined:
+          type: integer
+        quarantines_retired:
+          type: integer
+
+    RepoBudgetMetrics:
+      type: object
+      required:
+        - repo_id
+        - github_full_name
+        - active_quarantines
+        - max_quarantined_specs
+        - utilization_pct
+        - sla_breached_count
+        - ci_runs_unblocked
+        - masked_known_failures
+        - skipped_by_manifest_count
+      properties:
+        repo_id:
+          type: string
+          format: uuid
+        github_full_name:
+          type: string
+        active_quarantines:
+          type: integer
+        max_quarantined_specs:
+          type: integer
+        utilization_pct:
+          type: number
+        sla_breached_count:
+          type: integer
+        ci_runs_unblocked:
+          type: integer
+        masked_known_failures:
+          type: integer
+        skipped_by_manifest_count:
+          type: integer
+        mttu_mean_hours:
+          type: [number, "null"]
+
+    TeamSLAHeatmapRow:
+      type: object
+      required:
+        - team
+        - active_total
+        - within_sla
+        - breached_tier_1
+        - breached_tier_2
+        - breached_tier_3
+        - breached_total
+        - masked_ci_hits
+      properties:
+        team:
+          type: string
+        active_total:
+          type: integer
+        within_sla:
+          type: integer
+        breached_tier_1:
+          type: integer
+        breached_tier_2:
+          type: integer
+        breached_tier_3:
+          type: integer
+        breached_total:
+          type: integer
+        masked_ci_hits:
+          type: integer
+        oldest_overdue_hours:
+          type: [number, "null"]
+
+    StateBreakdownItem:
+      type: object
+      required: [status, count]
+      properties:
+        status:
+          $ref: "#/components/schemas/SpecState"
+        count:
+          type: integer
+
+    AnalyticsOverviewResponse:
+      type: object
+      required:
+        - window_days
+        - from_date
+        - to_date
+        - generated_at
+        - summary
+        - daily_series
+        - repo_budgets
+        - team_sla_heatmap
+        - state_breakdown
+      properties:
+        window_days:
+          type: integer
+        from_date:
+          type: string
+          format: date
+        to_date:
+          type: string
+          format: date
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        generated_at:
+          type: string
+          format: date-time
+        summary:
+          $ref: "#/components/schemas/AnalyticsSummary"
+        daily_series:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnalyticsDailyPoint"
+        repo_budgets:
+          type: array
+          items:
+            $ref: "#/components/schemas/RepoBudgetMetrics"
+        team_sla_heatmap:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamSLAHeatmapRow"
+        state_breakdown:
+          type: array
+          items:
+            $ref: "#/components/schemas/StateBreakdownItem"

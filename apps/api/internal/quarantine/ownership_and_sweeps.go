@@ -613,16 +613,25 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 		}
 		tenantCtx := tenant.WithContext(ctx, tc)
 
-		orgErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
-			candidates, err := q.ListStaleQuarantinedSpecsForOrg(tenantCtx, orgID)
-			if err != nil {
-				return err
+		var candidates []sqlcdb.ListStaleQuarantinedSpecsForOrgRow
+		listErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+			var err error
+			candidates, err = q.ListStaleQuarantinedSpecsForOrg(tenantCtx, orgID)
+			return err
+		})
+		if listErr != nil {
+			if w.logger != nil {
+				w.logger.Error("stale spec retire sweep failed to list candidates for org", "org_id", orgID, "error", listErr)
 			}
-			if len(candidates) == 0 {
-				return nil
-			}
+			sweepErr = errors.Join(sweepErr, listErr)
+			continue
+		}
 
-			for _, cand := range candidates {
+		// Execute each candidate retirement in its own short WithTenantQueries transaction so
+		// canonical lock order (test_specs -> quarantine_records -> analytics_daily_repo_metrics)
+		// is never inverted across multiple candidates in the same repository (Invariant #25).
+		for _, cand := range candidates {
+			candErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 				snap, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, orgID, cand.RepoID, &policy.SpecMatchContext{
 					FilePath: cand.FilePath,
 					Suite:    cand.Suite,
@@ -635,7 +644,7 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 				lastActivity := latestDefaultBranchActivity(cand)
 				threshold := time.Duration(snap.Effective.StaleSpecRetireDays) * 24 * time.Hour
 				if now.Sub(lastActivity) < threshold {
-					continue
+					return nil
 				}
 
 				// Acquire locks in canonical order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
@@ -645,7 +654,7 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 				})
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
-						continue
+						return nil
 					}
 					return err
 				}
@@ -655,12 +664,12 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 				})
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
-						continue
+						return nil
 					}
 					return err
 				}
 				if recLocked.ResolvedAt != nil || State(recLocked.Status) != StateQuarantined || State(specLocked.CurrentState) != StateQuarantined {
-					continue
+					return nil
 				}
 
 				// Re-check default-branch staleness after locking in case an ingest or heartbeat just
@@ -674,7 +683,7 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 					recheckLast = *specLocked.LastSeenOnDefaultBranchAt
 				}
 				if now.Sub(recheckLast) < threshold {
-					continue
+					return nil
 				}
 
 				// For skip-mode quarantines, the platform's own manifest prevents execution in normal CI.
@@ -690,12 +699,12 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 						return pErr
 					}
 					if !probed {
-						continue
+						return nil
 					}
 				}
 
 				// Transition strictly through the centralized state machine (Invariant #8 & #10).
-				if _, _, err := transitionRecordSystemTx(
+				_, _, err = transitionRecordSystemTx(
 					tenantCtx, q, tx, w.svc.jobInserter(), tc,
 					recLocked, specLocked, StateRetired, snap,
 					map[string]any{
@@ -706,17 +715,15 @@ func (w *StaleSpecRetireSweepWorker) Work(ctx context.Context, _ *river.Job[Stal
 						"enforcement_mode":        recLocked.EnforcementMode,
 						"preserved_audit_history": true,
 					},
-				); err != nil {
-					return err
+				)
+				return err
+			})
+			if candErr != nil {
+				if w.logger != nil {
+					w.logger.Error("stale spec retire sweep failed for candidate", "org_id", orgID, "quarantine_record_id", cand.QuarantineRecordID, "error", candErr)
 				}
+				sweepErr = errors.Join(sweepErr, candErr)
 			}
-			return nil
-		})
-		if orgErr != nil {
-			if w.logger != nil {
-				w.logger.Error("stale spec retire sweep failed for org", "org_id", orgID, "error", orgErr)
-			}
-			sweepErr = errors.Join(sweepErr, orgErr)
 		}
 	}
 

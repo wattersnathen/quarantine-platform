@@ -3,9 +3,9 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics (`3B` Done; Next: `3C — Analytics Dashboard + Phase 3 Checkpoint`)
-- **Next Recommended Slice**: `3C — Analytics Dashboard + Phase 3 Checkpoint`
-- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`
+- **Active Phase**: Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance (`3C` & Phase 3 Checkpoint Done; Next: `4A — PR-Diff Relevance & Built-In Proposal Worker`)
+- **Next Recommended Slice**: `4A — PR-Diff Relevance & Built-In Proposal Worker`
+- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`
 
 ---
 
@@ -26,7 +26,7 @@
 ### Phase 3 — Event-Driven Unquarantine Engine, Ownership & Analytics
 - [x] **`3A` — Ownership, Budgets & SLA Sweeps**: `CODEOWNERS` + `git blame` resolver, layered policy engine (`platform_default` → `org_policy` → `repo_config`/optional `quarantine.yaml` → `spec_override` with hard-limit clamping & provenance audit), River periodic SLA escalation sweeps & stale-spec `RETIRED` transitions.
 - [x] **`3B` — Rename Resilience & Multi-Runner Parsers**: PR-merge `git diff --find-renames` `test_key` migration, PR-merge → Burn-In loop, additional `qctl` parsers (`ctrf`, `go-test-json`, `xcresult`).
-- [ ] **`3C` — Analytics Dashboard + Phase 3 Checkpoint**: Multi-tenant CI noise-saved & MTTU analytics endpoints/UI, Phase 3 checkpoint, and `docs/adr/003-state-machine-and-sla-automation.md`.
+- [x] **`3C` — Analytics Dashboard + Phase 3 Checkpoint**: Multi-tenant CI noise-saved & MTTU analytics endpoints/UI, Phase 3 checkpoint, and `docs/adr/003-state-machine-and-sla-automation.md`.
 
 ### Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance
 - [ ] **`4A` — PR-Diff Relevance & Built-In Proposal Worker**: Deterministic PR-diff file/stack overlap guardrail + semantic relevance check + built-in Agent Quarantine Proposal River worker (`PROPOSED_QUARANTINE` + `approval_requests`).
@@ -36,6 +36,28 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-25
+- **Completed (`3C` — Analytics Dashboard + Phase 3 Checkpoint)**:
+  - Added migration `apps/api/internal/db/migrations/00011_analytics_daily_rollups.sql`: created tenant-isolated `analytics_daily_repo_metrics` (`org_id`, `ENABLE + FORCE ROW LEVEL SECURITY`, `PRIMARY KEY (org_id, repo_id, bucket_date)`, `idx_analytics_daily_org_date`, zero `DELETE` privilege for `app_user`) plus `idx_quarantine_records_org_resolved` partial index on `quarantine_records` for exact median MTTU queries, and backfilled historical organic CI runs (`run_type = 'ci' AND rerun_job_id IS NULL`) and quarantine lifecycle activations/unquarantines/retirements.
+  - Added `sqlc` queries (`apps/api/internal/db/queries/analytics.sql`), hardened `LockRepositoryForUpdate` in `quarantine.sql` to `FOR NO KEY UPDATE` to eliminate UTC-midnight FK `FOR KEY SHARE` deadlocks, regenerated `apps/api/internal/db/sqlc/`, and updated `pkg/api/openapi.yaml` (`v0.10.0`) with `GET /api/v1/analytics/overview` and analytics schemas.
+  - Implemented atomic leaf-ordered analytics rollups and executive overview service (`apps/api/internal/quarantine/analytics.go`, wired into `CreateOrProposeQuarantine`, `TransitionQuarantine`, `IngestRun`, and `transitionRecordSystemTx`) + HTTP handler (`apps/api/internal/httpapi/analytics_handlers.go`, `router.go`):
+    - Organic CI noise-saved rollups (`ci_runs_total`, `ci_runs_unblocked`, `masked_known_failures`, `skipped_by_manifest_count`, `drift_detected_count`, `unquarantined_failures_count`), dense zero-filled UTC `daily_series`, per-repo resolved budget utilization (`repo_budgets`), and MTTU (`mttu_mean_hours`, `mttu_median_hours`, `mttu_sample_size`) strictly excluding rejected proposals (`quarantined_at IS NULL`) and `RETIRED` specs.
+    - Live spec-policy-aware `team_sla_heatmap` (`max(sla_notified_tier, computeSLATier)` using `resolveSnapshotFromRows`) so overdue Tier 2/Tier 3 specs classify accurately immediately even before the next `SLASweepWorker` tick.
+    - Enforced repo-scoped API key auto-pinning, `403` on sibling repo requests, `404` on cross-tenant repo UUIDs, and `400` on invalid `days`/`repo_id` params.
+  - Built Next.js Executive & Team Health Analytics Dashboard (`apps/web/src/components/AnalyticsDashboardView.tsx`, `apps/web/src/app/analytics/page.tsx`, nav item in `AppShell.tsx`, typed client in `api-client.ts`/`types.ts`): 4 KPI cards (CI Builds Unblocked, MTTU, Active Debt vs. Budget, Active SLA Breaches), interactive CI Noise Saved / Quarantine Lifecycle daily trend chart, per-repo budget utilization cards, and Team SLA Breach Heatmap; extended live Playwright E2E smoke test (`apps/web/e2e/smoke.spec.ts`) covering both Acme metrics and Globex multi-tenant RLS isolation.
+  - Completed Phase 3 Checkpoint:
+    - Expanded `TestValidateTransition_AllowedAndForbiddenGraphEdges` (`apps/api/internal/quarantine/state_machine_test.go`) to an exhaustive 9×9 (81-pair) matrix verifying all 20 allowed transitions and all 61 invalid transitions return `ErrInvalidTransition`.
+    - Authored `docs/adr/003-state-machine-and-sla-automation.md` and appended Invariant #25 (`Canonical Lock Ordering & Pre-Computed Tenant Analytics Rollups`) to `docs/invariants.md`.
+    - Executed fresh read-only `Adversarial PR Auditor` review across all 8 domains and resolved all 7 findings (`HIGH-1` per-candidate `StaleSpecRetireSweepWorker` transactions eliminating multi-spec AB-BA deadlocks, `HIGH-2` `FOR NO KEY UPDATE` on `LockRepositoryForUpdate`, `MEDIUM-1` live spec-policy SLA tier parity in `team_sla_heatmap`, and `LOW-1`–`LOW-4`).
+    - **PR #13 CodeRabbit Review Hardening**: Addressed all 4 inline comments + 2 architecture findings — wrapped migration `00011` backfill in idempotent `reconcile_analytics_daily_repo_metrics(p_from_date, p_to_date)` (`REVOKE ALL ... FROM PUBLIC`, explicit `rolsuper OR rolbypassrls` guard preventing silent 0-row `FORCE RLS` backfills, safe post-cutover/rollback reconciliation) with regression test `TestAnalyticsRollupReconcile_IdempotentAndRequiresBypassRLS`; switched retired-row preservation assertion in `analytics_overview_test.go` to `app_user` `WithTenantTx` and checked map-lookup `ok` before indexing `team_sla_heatmap`; added keyboard-focusable daily chart buckets with live status readout + expandable accessible numeric breakdown table in `AnalyticsDashboardView.tsx`; and split exact `toHaveText` KPI assertions in `apps/web/e2e/smoke.spec.ts`.
+    - Verified `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...`, `make web-build`, and `make test-web-e2e` 100% green.
+- **Gotchas / Edge Cases Discovered**:
+  - **Leaf rollup writes inside multi-row sweep transactions**: Calling `transitionRecordSystemTx` (which writes `analytics_daily_repo_metrics`) inside a single org-wide `for _, cand` loop in `StaleSpecRetireSweepWorker` acquires an `analytics_daily_repo_metrics` lock on candidate 1 before locking `test_specs` on candidate 2, creating an AB-BA deadlock (`40P01`) against concurrent `IngestRun`/`TransitionQuarantine` calls. Running each candidate retirement in its own short `WithTenantQueries` transaction enforces canonical lock order (`repositories -> test_specs -> quarantine_records -> analytics_daily_repo_metrics`) strictly.
+  - **`FOR UPDATE` vs. FK `FOR KEY SHARE` on UTC day rollover**: On the first `INSERT` into `analytics_daily_repo_metrics` for a new UTC day, Postgres acquires `FOR KEY SHARE` on `repositories(org_id, id)`. Changing `LockRepositoryForUpdate` from `FOR UPDATE` to `FOR NO KEY UPDATE` preserves mutual exclusion across repo budget checks and renames without ever conflicting with FK `FOR KEY SHARE` locks.
+  - **Live SLA escalation tiers vs. `sla_notified_tier`**: Grouping `team_sla_heatmap` solely by `sla_notified_tier` under-classifies freshly overdue Tier 2/3 specs until `SLASweepWorker` ticks; computing `max(sla_notified_tier, computeSLATier)` against `resolveSnapshotFromRows` guarantees 100% parity with `SLASweepWorker` and `spec_overrides`.
+- **Next Session Prompt Suggestion**: *"Start Slice 4A from docs/sessions/PROGRESS.md."*
+
+### Previous Session (`3B`) Summary
 - **Date**: 2026-12-25
 - **Completed (`3B` — Rename Resilience & Multi-Runner Parsers)**:
   - Added migration `apps/api/internal/db/migrations/00010_rename_resilience_and_github_webhooks.sql`: extended `integration_configs` and `processed_webhook_events` provider checks to include `'github'`, appended `quarantine_records.fix_pr_url` (+ `org_id`-leading partial index & backfill from resolved `link_fix_pr` drift incidents), added `org_id`-leading `idx_test_specs_org_repo_file_path`, and created append-only `test_spec_renames` (`ENABLE + FORCE ROW LEVEL SECURITY`, `SELECT, INSERT`-only grants for `app_user`).

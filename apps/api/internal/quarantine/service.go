@@ -620,6 +620,10 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			return err
 		}
 
+		if err := recordAnalyticsLifecycleTransitionTx(ctx, q, tc.OrgID, spec.RepoID, targetState, nil, quarantinedAt, nil); err != nil {
+			return err
+		}
+
 		if err := enqueueIntegrationNotificationsTx(ctx, q, tx, s.jobInserter(), tc.OrgID, integrationNotificationInput{
 			EventType:      evType,
 			RecordID:       rec.ID,
@@ -954,6 +958,9 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 		}
 
 		if stateChanged {
+			if err := recordAnalyticsLifecycleTransitionTx(ctx, q, tc.OrgID, spec.RepoID, toState, rec.QuarantinedAt, quarantinedAt, resolvedAt); err != nil {
+				return err
+			}
 			if err := enqueueIntegrationNotificationsTx(ctx, q, tx, s.jobInserter(), tc.OrgID, integrationNotificationInput{
 				EventType:      eventType,
 				RecordID:       rec.ID,
@@ -1791,6 +1798,11 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			ActorType:   tc.ActorType,
 			Payload:     runEventPayload,
 		}); err != nil {
+			return err
+		}
+
+		// 6. Atomically update daily CI analytics rollup (strictly leaf-ordered inside WithTenantTx).
+		if err := recordAnalyticsDailyRunTx(ctx, q, tc.OrgID, in.RepoID, runType, boundRerun != nil, ciVerdict, summary, run.CreatedAt); err != nil {
 			return err
 		}
 

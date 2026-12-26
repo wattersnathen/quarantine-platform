@@ -12,6 +12,24 @@ import (
 	"github.com/pgvector/pgvector-go"
 )
 
+type AnalyticsDailyRepoMetric struct {
+	OrgID                          uuid.UUID   `json:"org_id"`
+	RepoID                         uuid.UUID   `json:"repo_id"`
+	BucketDate                     pgtype.Date `json:"bucket_date"`
+	CiRunsTotal                    int32       `json:"ci_runs_total"`
+	CiRunsUnblocked                int32       `json:"ci_runs_unblocked"`
+	MaskedKnownFailures            int32       `json:"masked_known_failures"`
+	SkippedByManifestCount         int32       `json:"skipped_by_manifest_count"`
+	DriftDetectedCount             int32       `json:"drift_detected_count"`
+	UnquarantinedFailuresCount     int32       `json:"unquarantined_failures_count"`
+	QuarantinesActivated           int32       `json:"quarantines_activated"`
+	QuarantinesUnquarantined       int32       `json:"quarantines_unquarantined"`
+	QuarantinesRetired             int32       `json:"quarantines_retired"`
+	UnquarantineDurationSecondsSum int64       `json:"unquarantine_duration_seconds_sum"`
+	CreatedAt                      time.Time   `json:"created_at"`
+	UpdatedAt                      time.Time   `json:"updated_at"`
+}
+
 type ApiKey struct {
 	ID         uuid.UUID  `json:"id"`
 	OrgID      uuid.UUID  `json:"org_id"`

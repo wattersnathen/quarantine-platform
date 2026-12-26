@@ -1,4 +1,5 @@
 import type {
+  AnalyticsOverviewResponse,
   APIErrorPayload,
   APIKey,
   CreateAPIKeyResponse,
@@ -219,4 +220,12 @@ export const platformAPI = {
         body: JSON.stringify(body),
       },
     ),
+
+  getAnalyticsOverview: (params?: { days?: number; repo_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<AnalyticsOverviewResponse>(`v1/analytics/overview${suffix}`);
+  },
 };
