@@ -516,8 +516,15 @@ func transitionRecordSystemTx(
 		"recovery_cycle":       nextCycle,
 		"resolved_policy":      resolvedPolicy,
 	}
+	evTypeOverride := ""
 	for k, v := range extra {
 		if k == "skip_slack_notify" {
+			continue
+		}
+		if k == "event_type_override" {
+			if s, ok := v.(string); ok {
+				evTypeOverride = strings.TrimSpace(s)
+			}
 			continue
 		}
 		payloadMap[k] = v
@@ -528,6 +535,22 @@ func transitionRecordSystemTx(
 	}
 
 	evType := eventTypeForTransition(fromState, toState)
+	if evTypeOverride != "" {
+		evType = evTypeOverride
+	}
+
+	// Expire any lingering PENDING approval requests if a system transition supersedes
+	// PROPOSED_UNQUARANTINE (e.g., drift detected) or retires the spec.
+	if (fromState == StateProposedUnquarantine && toState == StateDriftDetected) || toState == StateRetired {
+		if err := q.ExpirePendingApprovalsByRecord(ctx, sqlcdb.ExpirePendingApprovalsByRecordParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: rec.ID,
+			DecisionSurface:    "system_ttl",
+			DecisionNotes:      fmt.Sprintf("Superseded by system transition %s -> %s", fromState, toState),
+		}); err != nil {
+			return rec, spec, err
+		}
+	}
 	ev, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
 		OrgID:       tc.OrgID,
 		EventType:   evType,
@@ -802,6 +825,26 @@ func (s *Service) applyRerunIngestionTx(
 					"trigger":           "auto_unquarantine_after_burnin",
 				})
 				if err != nil {
+					return "", err
+				}
+			} else {
+				// Record a unified PENDING UNQUARANTINE_PROPOSAL in approval_requests scoped to this recovery_cycle.
+				if _, err := createApprovalRequestTx(
+					ctx, q, tx,
+					tc.OrgID, spec.RepoID, rec.ID, spec.ID,
+					ApprovalTypeUnquarantineProposal,
+					tc.ActorID, tc.ActorType,
+					rec.RecoveryCycle,
+					map[string]any{
+						"source":            "burn_in_passed",
+						"rerun_job_id":      jobRow.ID,
+						"passed_iterations": newPassed,
+						"required_burn_in":  policyRequired,
+						"recovery_cycle":    rec.RecoveryCycle,
+						"resolved_policy":   resolvedPolicy,
+					},
+					nil,
+				); err != nil {
 					return "", err
 				}
 			}

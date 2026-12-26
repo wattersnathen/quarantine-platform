@@ -191,6 +191,9 @@ func ValidateAPIBaseURL(rawURL string, allowInsecureLoopback bool) error {
 	if u.User != nil {
 		return errors.New("API base URL must not embed userinfo credentials")
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("API base URL must not contain query parameters or fragments")
+	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 		return nil

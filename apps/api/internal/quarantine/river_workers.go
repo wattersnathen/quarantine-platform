@@ -23,6 +23,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/relevance"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
@@ -440,6 +441,7 @@ type RiverConfig struct {
 	HeartbeatInterval                time.Duration
 	SLASweepInterval                 time.Duration
 	RetireSweepInterval              time.Duration
+	ProposalExpireSweepInterval      time.Duration
 	Logger                           *slog.Logger
 	TestOnly                         bool
 	FastRetryForTest                 bool
@@ -451,6 +453,8 @@ type RiverConfig struct {
 	JiraCommentWaitTimeout           time.Duration
 	JiraCommentSnoozeInterval        time.Duration
 	OwnershipClient                  github.OwnershipClient
+	PullRequestClient                github.PullRequestClient
+	RelevanceJudge                   relevance.RelevanceJudge
 }
 
 type fastTestRetryPolicy struct{}
@@ -541,6 +545,26 @@ func NewRiverClient(
 		svc:    svc,
 		logger: cfg.Logger,
 	})
+	prClient := cfg.PullRequestClient
+	if prClient == nil {
+		prClient = github.UnconfiguredPullRequestClient{Logger: cfg.Logger}
+	}
+	relJudge := cfg.RelevanceJudge
+	if relJudge == nil {
+		relJudge = relevance.UnconfiguredRelevanceJudge{}
+	}
+	river.AddWorker(workers, &ProposalEvaluateWorker{
+		pool:     pool,
+		svc:      svc,
+		prClient: prClient,
+		judge:    relJudge,
+		logger:   cfg.Logger,
+	})
+	river.AddWorker(workers, &ProposalExpireSweepWorker{
+		pool:   pool,
+		svc:    svc,
+		logger: cfg.Logger,
+	})
 
 	rc := &river.Config{
 		Schema:   schema,
@@ -574,6 +598,10 @@ func NewRiverClient(
 		if retireInterval <= 0 {
 			retireInterval = 6 * time.Hour
 		}
+		proposalExpireInterval := cfg.ProposalExpireSweepInterval
+		if proposalExpireInterval <= 0 {
+			proposalExpireInterval = 1 * time.Hour
+		}
 		rc.PeriodicJobs = []*river.PeriodicJob{
 			river.NewPeriodicJob(
 				river.PeriodicInterval(hbInterval),
@@ -593,6 +621,13 @@ func NewRiverClient(
 				river.PeriodicInterval(retireInterval),
 				func() (river.JobArgs, *river.InsertOpts) {
 					return StaleSpecRetireSweepArgs{}, nil
+				},
+				&river.PeriodicJobOpts{RunOnStart: false},
+			),
+			river.NewPeriodicJob(
+				river.PeriodicInterval(proposalExpireInterval),
+				func() (river.JobArgs, *river.InsertOpts) {
+					return ProposalExpireSweepArgs{}, nil
 				},
 				&river.PeriodicJobOpts{RunOnStart: false},
 			),

@@ -20,6 +20,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/relevance"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
@@ -184,8 +185,9 @@ func main() {
 	// Configure optional Stage 2 Drift Engine (Gemini REST adapter, HTTPS-enforced per CWE-319).
 	// Falls back safely to UnconfiguredEmbedder + UnconfiguredDriftJudge (flags UNCERTAIN for Workbench).
 	var (
-		driftEmbedder drift.Embedder   = drift.UnconfiguredEmbedder{}
-		driftJudge    drift.DriftJudge = drift.UnconfiguredDriftJudge{}
+		driftEmbedder  drift.Embedder           = drift.UnconfiguredEmbedder{}
+		driftJudge     drift.DriftJudge         = drift.UnconfiguredDriftJudge{}
+		relevanceJudge relevance.RelevanceJudge = relevance.UnconfiguredRelevanceJudge{}
 	)
 	geminiBaseURL := strings.TrimSpace(os.Getenv("GEMINI_API_BASE_URL"))
 	if err := drift.ValidateAPIBaseURL(geminiBaseURL, false); err != nil {
@@ -205,12 +207,22 @@ func main() {
 		}
 		driftEmbedder = gc.EmbeddingProvider()
 		driftJudge = gc.JudgeProvider()
-		logger.Info("gemini Stage 2 drift classifier enabled",
+		rj, err := relevance.NewGeminiRelevanceJudge(relevance.GeminiConfig{
+			APIKey:     geminiKey,
+			BaseURL:    geminiBaseURL,
+			JudgeModel: strings.TrimSpace(os.Getenv("GEMINI_JUDGE_MODEL")),
+		})
+		if err != nil {
+			logger.Error("failed to configure Gemini PR-diff relevance judge", "error", err)
+			os.Exit(1)
+		}
+		relevanceJudge = rj
+		logger.Info("gemini Stage 2 drift & PR-diff relevance classifiers enabled",
 			"embedding_model", driftEmbedder.Model(),
 			"judge_model", driftJudge.Model(),
 		)
 	} else {
-		logger.Warn("GEMINI_API_KEY not set; Stage 2 drift misses will flag UNCERTAIN for human review in Drift Workbench")
+		logger.Warn("GEMINI_API_KEY not set; Stage 2 drift misses will flag UNCERTAIN and PR-diff proposals will rely strictly on the deterministic overlap guardrail")
 	}
 
 	// Configure AES-256-GCM cipher for per-tenant Slack/Jira integration credentials.
@@ -232,6 +244,7 @@ func main() {
 	qSvc := quarantine.NewService(pool)
 	qSvc.SetIntegrationCipher(integrationCipher)
 	qSvc.SetOwnershipClient(ownershipClient)
+	qSvc.SetPullRequestClient(prClient)
 	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
 		Schema:            db.RiverSchema,
 		StartWorkers:      startWorkers,
@@ -240,6 +253,8 @@ func main() {
 		DriftJudge:        driftJudge,
 		IntegrationCipher: integrationCipher,
 		OwnershipClient:   ownershipClient,
+		PullRequestClient: prClient,
+		RelevanceJudge:    relevanceJudge,
 	})
 	if err != nil {
 		logger.Error("failed to initialize River client", "error", err)

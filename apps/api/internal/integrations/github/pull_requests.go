@@ -71,9 +71,19 @@ type PullRequestFile struct {
 	Status           string `json:"status"` // "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged"
 }
 
-// PullRequestClient fetches pull request changed/renamed files from a tenant-bound GitHub repository.
+// PullRequestInfo describes the authoritative revision metadata for a GitHub pull request
+// so callers can bind diff comparisons to the exact failing CI commit SHA.
+type PullRequestInfo struct {
+	Number         int32  `json:"number"`
+	HeadSHA        string `json:"head_sha"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	BaseSHA        string `json:"base_sha"`
+}
+
+// PullRequestClient fetches pull request metadata and changed/renamed files from a tenant-bound GitHub repository.
 // Calls MUST execute strictly outside any open PostgreSQL transaction (Invariant #12).
 type PullRequestClient interface {
+	GetPullRequest(ctx context.Context, req PullRequestFilesRequest) (PullRequestInfo, error)
 	ListPullRequestFiles(ctx context.Context, req PullRequestFilesRequest) ([]PullRequestFile, error)
 }
 
@@ -161,6 +171,59 @@ func NewHTTPPullRequestClient(cfg PullRequestClientConfig) *HTTPPullRequestClien
 		initErr:             initErr,
 		requireInstallation: requireInstallation,
 	}
+}
+
+// GetPullRequest fetches authoritative pull request head/base/merge commit SHAs from GitHub.
+func (c *HTTPPullRequestClient) GetPullRequest(ctx context.Context, req PullRequestFilesRequest) (PullRequestInfo, error) {
+	if c.initErr != nil {
+		return PullRequestInfo{}, &DispatchError{Retryable: false, Message: c.initErr.Error()}
+	}
+	if c.tokenProvider == nil {
+		return PullRequestInfo{}, &DispatchError{Retryable: false, Message: "github pull request client token provider is not configured"}
+	}
+	owner, repo, ok := ValidateRepoFullName(req.RepoFullName)
+	if !ok {
+		return PullRequestInfo{}, &DispatchError{Retryable: false, Message: fmt.Sprintf("invalid github repository full name %q", req.RepoFullName)}
+	}
+	if req.PRNumber <= 0 {
+		return PullRequestInfo{}, &DispatchError{Retryable: false, Message: "invalid pull request number"}
+	}
+
+	token, err := c.resolveToken(ctx, req)
+	if err != nil {
+		return PullRequestInfo{}, err
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		c.baseURL,
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+		req.PRNumber,
+	)
+	body, err := c.doGET(ctx, token, endpoint)
+	if err != nil {
+		return PullRequestInfo{}, err
+	}
+
+	var parsed struct {
+		Number         int32  `json:"number"`
+		MergeCommitSHA string `json:"merge_commit_sha"`
+		Head           struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			SHA string `json:"sha"`
+		} `json:"base"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return PullRequestInfo{}, &DispatchError{Retryable: false, Message: "invalid JSON from GitHub pull request API"}
+	}
+	return PullRequestInfo{
+		Number:         parsed.Number,
+		HeadSHA:        strings.TrimSpace(parsed.Head.SHA),
+		MergeCommitSHA: strings.TrimSpace(parsed.MergeCommitSHA),
+		BaseSHA:        strings.TrimSpace(parsed.Base.SHA),
+	}, nil
 }
 
 // ListPullRequestFiles returns changed and renamed files for a GitHub PR (paginated up to 500 files).
@@ -305,6 +368,17 @@ func (c *HTTPPullRequestClient) doGET(ctx context.Context, token, endpoint strin
 // UnconfiguredPullRequestClient fails closed when no GitHub PR credentials are configured (Invariant #23).
 type UnconfiguredPullRequestClient struct {
 	Logger *slog.Logger
+}
+
+func (u UnconfiguredPullRequestClient) GetPullRequest(_ context.Context, req PullRequestFilesRequest) (PullRequestInfo, error) {
+	if u.Logger != nil {
+		u.Logger.Warn("github pull request client is unconfigured; skipping PR metadata fetch",
+			"org_id", req.OrgID,
+			"repo", req.RepoFullName,
+			"pr_number", req.PRNumber,
+		)
+	}
+	return PullRequestInfo{}, ErrPullRequestClientUnconfigured
 }
 
 func (u UnconfiguredPullRequestClient) ListPullRequestFiles(_ context.Context, req PullRequestFilesRequest) ([]PullRequestFile, error) {
