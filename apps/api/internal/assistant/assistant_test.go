@@ -164,11 +164,11 @@ func TestGeminiPlanner_SSRFBlocksLoopbackAndRedactsSecrets(t *testing.T) {
 		t.Fatalf("NewGeminiPlanner redactSrv: %v", err)
 	}
 	_, err = redactPlanner.PlanTurn(context.Background(), PlanRequest{
-		Message: "Check token Bearer secretTokenValue12345 and https://alice:s3cr3tpass@db.example.com",
+		Message: "Check token Bearer secretTokenValue12345, postgresql://alice:pgDbSecret999@db.example.com/app, and https://alice:s3cr3tpass@db.example.com",
 		History: []HistoryTurn{
-			{Role: "user", Content: "prior key qtk_agt_AbCdEfGhIjKlMnOpQrSt"},
+			{Role: "user", Content: "prior key qtk_agt_AbCdEfGhIjKlMnOpQrSt redis://default:redisPass888@cache.internal:6379"},
 		},
-		SerializedToolOutputs: `{"error_message":"password=superSecretPassword123 key=qtk_live_ZzYyXxWwVvUuTtSsRrQq"}`,
+		SerializedToolOutputs: `[resources/read quarantine://records/1/bundle?detail=summary (ok)]: {"error_message":"password=\"escapedJsonPass777\" key=qtk_live_ZzYyXxWwVvUuTtSsRrQq"}`,
 		Turn:                  1,
 		RemainingToolBudget:   2,
 	})
@@ -180,13 +180,50 @@ func TestGeminiPlanner_SSRFBlocksLoopbackAndRedactsSecrets(t *testing.T) {
 	}
 	for _, secret := range []string{
 		"secretTokenValue12345",
+		"pgDbSecret999",
+		"redisPass888",
 		"s3cr3tpass",
 		"qtk_agt_AbCdEfGhIjKlMnOpQrSt",
-		"superSecretPassword123",
+		"escapedJsonPass777",
 		"qtk_live_ZzYyXxWwVvUuTtSsRrQq",
 	} {
 		if strings.Contains(capturedBody, secret) {
 			t.Fatalf("SECRET LEAKED TO GEMINI EGRESS (%q): %s", secret, capturedBody)
 		}
+	}
+
+	// 3. Verify usageMetadata is preserved even when HTTP body read fails with unexpected EOF (Inline #3).
+	eofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := `{"candidates":[],"usageMetadata":{"promptTokenCount":200,"candidatesTokenCount":50,"thoughtsTokenCount":10,"totalTokenCount":260}}`
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "9999")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, hErr := hj.Hijack(); hErr == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer eofSrv.Close()
+
+	eofPlanner, err := NewGeminiPlanner(GeminiConfig{
+		APIKey:                "test-secret-key",
+		BaseURL:               eofSrv.URL,
+		Model:                 "gemini-flash-lite-latest",
+		AllowInsecureLoopback: true,
+	})
+	if err != nil {
+		t.Fatalf("NewGeminiPlanner eofSrv: %v", err)
+	}
+	eofRes, eofErr := eofPlanner.PlanTurn(context.Background(), PlanRequest{Message: "test eof", Turn: 1, RemainingToolBudget: 1})
+	if eofErr == nil {
+		t.Fatalf("expected unexpected EOF read error")
+	}
+	if eofRes.Usage.TotalTokens != 260 || eofRes.Usage.InputTokens != 200 || eofRes.Usage.OutputTokens != 50 || eofRes.Usage.ThinkingTokens != 10 {
+		t.Fatalf("expected usageMetadata preserved across readErr, got %+v", eofRes.Usage)
 	}
 }

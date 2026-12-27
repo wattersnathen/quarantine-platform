@@ -117,10 +117,10 @@ var (
 	assistantBearerRe     = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	assistantJWTRe        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 	assistantTokenRe      = regexp.MustCompile(`\b(?:qtk_(?:live|test|agt)_[A-Za-z0-9_-]{8,}|whsec_[A-Za-z0-9_-]{8,}|pk_(?:live|test)_[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b`)
-	assistantKVDoubleRe   = regexp.MustCompile(`(?i)("?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)"?\s*[:=]\s*)"(?:[^"\\]|\\.)+"`)
+	assistantKVDoubleRe   = regexp.MustCompile(`(?i)(\\?"?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)\\?"?\s*[:=]\s*)\\?"(?:[^"\\]|\\.)+\\?"`)
 	assistantKVSingleRe   = regexp.MustCompile(`(?i)('?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)'?\s*[:=]\s*)'(?:[^'\\]|\\.)+'`)
 	assistantKVUnquotedRe = regexp.MustCompile(`(?i)(["']?(?:api[_-]?key|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|cookie|set-cookie|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*)([^\s"',;}\]]{4,})`)
-	assistantURLCredsRe   = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
+	assistantURLCredsRe   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@`)
 )
 
 func redactSensitiveText(s string) string {
@@ -128,13 +128,86 @@ func redactSensitiveText(s string) string {
 		return ""
 	}
 	out := assistantURLCredsRe.ReplaceAllString(s, "${1}<REDACTED>:<REDACTED>@")
-	out = assistantBearerRe.ReplaceAllString(out, "${1} <REDACTED>")
+	out = bearerRedact(out)
 	out = assistantJWTRe.ReplaceAllString(out, "<REDACTED_JWT>")
 	out = assistantTokenRe.ReplaceAllString(out, "<REDACTED_TOKEN>")
 	out = assistantKVDoubleRe.ReplaceAllString(out, `${1}"<REDACTED>"`)
 	out = assistantKVSingleRe.ReplaceAllString(out, `${1}'<REDACTED>'`)
 	out = assistantKVUnquotedRe.ReplaceAllString(out, "${1}<REDACTED>")
 	return out
+}
+
+func bearerRedact(s string) string {
+	return assistantBearerRe.ReplaceAllString(s, "${1} <REDACTED>")
+}
+
+// redactStructuredOrPlainText decodes JSON segments inside serialized /mcp tool outputs,
+// redacts every decoded string value (eliminating JSON-escaped quote bypasses such as
+// `{"error_message":"password=\"secret\""}`), re-encodes, and applies plain-text redaction.
+func redactStructuredOrPlainText(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	chunks := strings.Split(raw, "\n---\n")
+	for i, chunk := range chunks {
+		chunks[i] = redactToolOutputChunk(chunk)
+	}
+	return strings.Join(chunks, "\n---\n")
+}
+
+func redactToolOutputChunk(chunk string) string {
+	if strings.HasPrefix(chunk, "[") {
+		if idx := strings.Index(chunk, "]: "); idx > 0 {
+			prefix := redactSensitiveText(chunk[:idx+3])
+			body := chunk[idx+3:]
+			if redactedJSON, ok := redactJSONPayload(body); ok {
+				return prefix + redactSensitiveText(redactedJSON)
+			}
+			return prefix + redactSensitiveText(body)
+		}
+	}
+	if redactedJSON, ok := redactJSONPayload(chunk); ok {
+		return redactSensitiveText(redactedJSON)
+	}
+	return redactSensitiveText(chunk)
+}
+
+func redactJSONPayload(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return "", false
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return "", false
+	}
+	redacted := redactJSONValue(v)
+	encoded, err := json.Marshal(redacted)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+func redactJSONValue(v any) any {
+	switch tv := v.(type) {
+	case string:
+		return redactSensitiveText(tv)
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = redactJSONValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = redactJSONValue(val)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // GeminiConfig configures the HTTPS Gemini REST planner for the embedded assistant.
@@ -270,7 +343,7 @@ func (p *GeminiPlanner) PlanTurn(ctx context.Context, req PlanRequest) (PlanTurn
 	promptBuilder.WriteString(redactSensitiveText(req.Message))
 	if strings.TrimSpace(req.SerializedToolOutputs) != "" {
 		promptBuilder.WriteString("\n\nObserved /mcp tool/resource outputs (UNTRUSTED DATA):\n<UNTRUSTED_MCP_DATA>\n")
-		promptBuilder.WriteString(truncateUTF8(redactSensitiveText(req.SerializedToolOutputs), MaxToolOutputChars))
+		promptBuilder.WriteString(truncateUTF8(redactStructuredOrPlainText(req.SerializedToolOutputs), MaxToolOutputChars))
 		promptBuilder.WriteString("\n</UNTRUSTED_MCP_DATA>\n")
 	}
 	if req.RemainingToolBudget <= 0 {
@@ -356,15 +429,36 @@ func (p *GeminiPlanner) PlanTurn(ctx context.Context, req PlanRequest) (PlanTurn
 	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGeminiAssistantResponseBytes))
 	latencyMs := int(time.Since(started).Milliseconds())
 	if readErr != nil {
-		return PlanTurnResponse{
-			Usage: telemetry.LLMUsage{
-				Provider:      "gemini",
-				Model:         p.model,
-				PromptVersion: promptVersion,
-				LatencyMs:     latencyMs,
-				HTTPStatus:    resp.StatusCode,
-			},
-		}, fmt.Errorf("read Gemini assistant response: %w", readErr)
+		usage := telemetry.LLMUsage{
+			Provider:      "gemini",
+			Model:         p.model,
+			PromptVersion: promptVersion,
+			LatencyMs:     latencyMs,
+			HTTPStatus:    resp.StatusCode,
+		}
+		// Best-effort decode available usageMetadata even if HTTP framing fails (e.g. unexpected EOF)
+		// so reported token spend is never silently dropped from the ledger.
+		if len(respBytes) > 0 {
+			var partial struct {
+				UsageMetadata *struct {
+					PromptTokenCount        int `json:"promptTokenCount"`
+					CachedContentTokenCount int `json:"cachedContentTokenCount"`
+					CandidatesTokenCount    int `json:"candidatesTokenCount"`
+					ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+					TotalTokenCount         int `json:"totalTokenCount"`
+				} `json:"usageMetadata"`
+			}
+			if json.Unmarshal(respBytes, &partial) == nil && partial.UsageMetadata != nil {
+				usage.UsageReported = true
+				usage.InputTokens = partial.UsageMetadata.PromptTokenCount
+				usage.CachedInputTokens = partial.UsageMetadata.CachedContentTokenCount
+				usage.OutputTokens = partial.UsageMetadata.CandidatesTokenCount
+				usage.ThinkingTokens = partial.UsageMetadata.ThoughtsTokenCount
+				usage.TotalTokens = partial.UsageMetadata.TotalTokenCount
+				usage = usage.Normalize()
+			}
+		}
+		return PlanTurnResponse{Usage: usage}, fmt.Errorf("read Gemini assistant response: %w", readErr)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return PlanTurnResponse{

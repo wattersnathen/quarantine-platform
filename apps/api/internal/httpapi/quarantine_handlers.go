@@ -534,6 +534,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "not_reversible_autonomy", err.Error())
 	case errors.Is(err, quarantine.ErrReproposeCooldownActive):
 		writeError(w, http.StatusConflict, "repropose_cooldown_active", err.Error())
+	case errors.Is(err, quarantine.ErrPolicyRevisionConflict):
+		writeError(w, http.StatusConflict, "policy_revision_conflict", err.Error())
+	case errors.Is(err, quarantine.ErrOrgContextMismatch):
+		writeError(w, http.StatusConflict, "org_context_mismatch", err.Error())
 	case errors.Is(err, quarantine.ErrMCPRateLimited):
 		writeError(w, http.StatusTooManyRequests, "mcp_rate_limited", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):

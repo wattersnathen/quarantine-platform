@@ -118,6 +118,14 @@ async function handleProxy(
   if (accept) {
     headers.set('Accept', accept);
   }
+  const ifMatch = req.headers.get('if-match');
+  if (ifMatch) {
+    headers.set('If-Match', ifMatch);
+  }
+  const expectedOrgId = req.headers.get('x-expected-org-id');
+  if (expectedOrgId) {
+    headers.set('X-Expected-Org-ID', expectedOrgId);
+  }
 
   let body: BodyInit | undefined;
   if (req.method !== 'GET' && req.method !== 'HEAD') {

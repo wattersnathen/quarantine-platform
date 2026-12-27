@@ -692,3 +692,217 @@ func TestEmbeddedAssistant_RBACAndCrossTenantRLSIsolation(t *testing.T) {
 		t.Fatalf("REPO-SCOPE LEAK: repoA1 user key saw repoA2 details: %s", string(bodyRepoScope))
 	}
 }
+
+func TestEmbeddedAssistant_DraftRevisionPreconditionsOrgBindingSpecOverridesAndRepoMetering(t *testing.T) {
+	orgA := seedOrg(t, "asst-rev-a")
+	orgB := seedOrg(t, "asst-rev-b")
+	repoA := seedRepo(t, orgA.ID, "acme/rev-policy-app")
+
+	_, keyAUser := seedAPIKey(t, orgA.ID, nil, "orgA-human", "user", []string{
+		"org:read", "repos:read", "repos:write", "quarantine:read", "quarantine:propose", "quarantine:approve",
+	})
+	_, keyBUser := seedAPIKey(t, orgB.ID, nil, "orgB-human", "user", []string{
+		"org:read", "repos:read", "repos:write", "quarantine:read", "quarantine:propose", "quarantine:approve",
+	})
+
+	// Seed initial repoA policy: sla_days=7, burn_in_runs=3.
+	if resp, body := doJSONRequest(t, http.MethodPut, "/api/v1/repos/"+repoA.String()+"/policy", keyAUser, map[string]any{
+		"sla_days":     7,
+		"burn_in_runs": 3,
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed repoA policy failed (%d): %s", resp.StatusCode, string(body))
+	}
+
+	// 1. Stale draft precondition (Inline #9): create Draft A (sla_days=10) and Draft B (burn_in_runs=5)
+	// against the SAME base policy revision. Apply Draft A -> 200 OK; applying stale Draft B with
+	// If-Match MUST fail closed with 409 policy_revision_conflict instead of reverting sla_days to 7!
+	respDA, bodyDA := doJSONRequest(t, http.MethodPost, "/api/v1/assistant/query", keyAUser, map[string]any{
+		"message": "Draft repo policy change to set sla_days to 10",
+		"context": map[string]any{"repo_id": repoA.String()},
+	})
+	if respDA.StatusCode != http.StatusOK {
+		t.Fatalf("draft A failed (%d): %s", respDA.StatusCode, string(bodyDA))
+	}
+	var outDA assistant.QueryResponse
+	if err := json.Unmarshal(bodyDA, &outDA); err != nil || outDA.ProposedPolicyDraft == nil {
+		t.Fatalf("decode draft A: err=%v draft=%+v", err, outDA.ProposedPolicyDraft)
+	}
+	draftA := outDA.ProposedPolicyDraft
+
+	respDB, bodyDB := doJSONRequest(t, http.MethodPost, "/api/v1/assistant/query", keyAUser, map[string]any{
+		"message": "Draft repo policy change to set burn_in_runs to 5",
+		"context": map[string]any{"repo_id": repoA.String()},
+	})
+	if respDB.StatusCode != http.StatusOK {
+		t.Fatalf("draft B failed (%d): %s", respDB.StatusCode, string(bodyDB))
+	}
+	var outDB assistant.QueryResponse
+	if err := json.Unmarshal(bodyDB, &outDB); err != nil || outDB.ProposedPolicyDraft == nil {
+		t.Fatalf("decode draft B: err=%v draft=%+v", err, outDB.ProposedPolicyDraft)
+	}
+	draftB := outDB.ProposedPolicyDraft
+
+	if draftA.BasePolicyRevision == "" || draftA.BasePolicyRevision != draftB.BasePolicyRevision {
+		t.Fatalf("expected matching non-empty base_policy_revision on concurrent drafts, got A=%q B=%q", draftA.BasePolicyRevision, draftB.BasePolicyRevision)
+	}
+	if draftA.OrgID != orgA.ID {
+		t.Fatalf("expected draft org_id=%s, got %s", orgA.ID, draftA.OrgID)
+	}
+
+	doPutWithHeaders := func(path, token string, payload any, ifMatch, expectedOrg string) (*http.Response, []byte) {
+		raw, _ := json.Marshal(payload)
+		req, err := http.NewRequest(http.MethodPut, sharedEnv.server.URL+path, strings.NewReader(string(raw)))
+		if err != nil {
+			t.Fatalf("new PUT request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		if expectedOrg != "" {
+			req.Header.Set("X-Expected-Org-ID", expectedOrg)
+		}
+		resp, err := sharedEnv.server.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do PUT: %v", err)
+		}
+		defer resp.Body.Close()
+		var buf strings.Builder
+		b := make([]byte, 4096)
+		for {
+			n, rErr := resp.Body.Read(b)
+			if n > 0 {
+				buf.Write(b[:n])
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		return resp, []byte(buf.String())
+	}
+
+	// Apply Draft A -> succeeds
+	if resp, body := doPutWithHeaders(draftA.ApplyEndpoint, keyAUser, draftA.ProposedOverrides, draftA.BasePolicyRevision, draftA.OrgID.String()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("apply draft A failed (%d): %s", resp.StatusCode, string(body))
+	}
+	// Apply stale Draft B -> MUST return 409 policy_revision_conflict!
+	if resp, body := doPutWithHeaders(draftB.ApplyEndpoint, keyAUser, draftB.ProposedOverrides, draftB.BasePolicyRevision, draftB.OrgID.String()); resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "policy_revision_conflict") {
+		t.Fatalf("expected 409 policy_revision_conflict applying stale draft B, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	// 2. Org-binding precondition (Architecture Major #2): Org B approver submitting Org A's org draft
+	// with X-Expected-Org-ID=orgA MUST fail closed with 409 org_context_mismatch!
+	respOrgDraft, bodyOrgDraft := doJSONRequest(t, http.MethodPost, "/api/v1/assistant/query", keyAUser, map[string]any{
+		"message": "Draft org policy change to set sla_days to 12",
+	})
+	if respOrgDraft.StatusCode != http.StatusOK {
+		t.Fatalf("org draft failed (%d): %s", respOrgDraft.StatusCode, string(bodyOrgDraft))
+	}
+	var outOrgDraft assistant.QueryResponse
+	if err := json.Unmarshal(bodyOrgDraft, &outOrgDraft); err != nil || outOrgDraft.ProposedPolicyDraft == nil {
+		t.Fatalf("decode org draft: err=%v draft=%+v", err, outOrgDraft.ProposedPolicyDraft)
+	}
+	if resp, body := doPutWithHeaders(outOrgDraft.ProposedPolicyDraft.ApplyEndpoint, keyBUser, outOrgDraft.ProposedPolicyDraft.ProposedOverrides, outOrgDraft.ProposedPolicyDraft.BasePolicyRevision, outOrgDraft.ProposedPolicyDraft.OrgID.String()); resp.StatusCode != http.StatusConflict || !strings.Contains(string(body), "org_context_mismatch") {
+		t.Fatalf("expected 409 org_context_mismatch submitting Org A draft under Org B session, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	// 3. Canonicalized case-insensitive patch merge (Inline #8) + spec_overrides diff visibility (Inline #7)
+	// + first-turn answer-only repo metering (Inline #5).
+	planner := &stubAssistantPlanner{}
+	srv := httptest.NewServer(httpapi.NewRouterWithConfig(sharedEnv.appPool, httpapi.Config{
+		AssistantPlanner: planner,
+	}))
+	t.Cleanup(srv.Close)
+
+	// Answer-only Turn 1 with context.repo_id=repoA MUST bill usage directly to repoA (Inline #5).
+	planner.mu.Lock()
+	planner.handler = func(_ int, _ assistant.PlanRequest) (assistant.PlanTurnResponse, error) {
+		return assistant.PlanTurnResponse{
+			Answer: "Quick answer without tools.",
+			Usage: telemetry.LLMUsage{
+				Provider:     "gemini",
+				Model:        "gemini-flash-lite-latest",
+				InputTokens:  100,
+				OutputTokens: 25,
+				TotalTokens:  125,
+				HTTPStatus:   200,
+			},
+		}, nil
+	}
+	planner.mu.Unlock()
+	if resp, body := doServerJSONRequest(t, srv, http.MethodPost, "/api/v1/assistant/query", keyAUser, map[string]any{
+		"message": "Explain what soft_fail means",
+		"context": map[string]any{"repo_id": repoA.String()},
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("answer-only query failed (%d): %s", resp.StatusCode, string(body))
+	}
+	respRepoTel, bodyRepoTel := doServerJSONRequest(t, srv, http.MethodGet, "/api/v1/analytics/ai-telemetry?days=7&repo_id="+repoA.String(), keyAUser, nil)
+	if respRepoTel.StatusCode != http.StatusOK {
+		t.Fatalf("GET repo ai-telemetry failed (%d): %s", respRepoTel.StatusCode, string(bodyRepoTel))
+	}
+	var repoTel quarantine.AITelemetrySummaryDTO
+	if err := json.Unmarshal(bodyRepoTel, &repoTel); err != nil {
+		t.Fatalf("decode repo ai-telemetry: %v", err)
+	}
+	if repoTel.LLMTotals.TotalTokens < 125 {
+		t.Fatalf("expected answer-only Turn 1 tokens billed to repoA, got repo llm_totals=%+v", repoTel.LLMTotals)
+	}
+
+	// Case-insensitive BURN_IN_RUNS + spec_overrides MUST override stored burn_in_runs AND disclose spec_overrides in changes!
+	planner.calls.Store(0)
+	planner.mu.Lock()
+	planner.handler = func(turn int, _ assistant.PlanRequest) (assistant.PlanTurnResponse, error) {
+		usage := telemetry.LLMUsage{Provider: "gemini", Model: "gemini-flash-lite-latest", InputTokens: 60, OutputTokens: 20, TotalTokens: 80, HTTPStatus: 200}
+		if turn == 1 {
+			return assistant.PlanTurnResponse{
+				ToolCalls: []assistant.PlannedMCPCall{
+					{
+						Method: "tools/call",
+						Target: "draft_policy_change",
+						Arguments: map[string]any{
+							"scope": "repo",
+							"repo":  repoA.String(),
+							"proposed_overrides": map[string]any{
+								"BURN_IN_RUNS": 6,
+								"spec_overrides": []map[string]any{
+									{"file_pattern": "tests/payments/**", "default_enforcement_mode": "skip"},
+								},
+							},
+						},
+					},
+				},
+				Usage: usage,
+			}, nil
+		}
+		return assistant.PlanTurnResponse{Answer: "Drafted uppercase + spec_overrides change.", Usage: usage}, nil
+	}
+	planner.mu.Unlock()
+	respSpecOv, bodySpecOv := doServerJSONRequest(t, srv, http.MethodPost, "/api/v1/assistant/query", keyAUser, map[string]any{
+		"message": "Update burn-in and payments spec override",
+		"context": map[string]any{"repo_id": repoA.String()},
+	})
+	if respSpecOv.StatusCode != http.StatusOK {
+		t.Fatalf("spec_overrides draft query failed (%d): %s", respSpecOv.StatusCode, string(bodySpecOv))
+	}
+	var outSpecOv assistant.QueryResponse
+	if err := json.Unmarshal(bodySpecOv, &outSpecOv); err != nil || outSpecOv.ProposedPolicyDraft == nil {
+		t.Fatalf("decode spec_overrides draft: err=%v draft=%+v", err, outSpecOv.ProposedPolicyDraft)
+	}
+	foundBurnIn6 := false
+	foundSpecOvDiff := false
+	for _, ch := range outSpecOv.ProposedPolicyDraft.Changes {
+		if ch.Field == "burn_in_runs" && ch.Proposed == float64(6) {
+			foundBurnIn6 = true
+		}
+		if ch.Field == "spec_overrides" {
+			foundSpecOvDiff = true
+		}
+	}
+	if !foundBurnIn6 {
+		t.Fatalf("expected canonicalized BURN_IN_RUNS=6 to override stored burn_in_runs, got changes=%+v", outSpecOv.ProposedPolicyDraft.Changes)
+	}
+	if !foundSpecOvDiff {
+		t.Fatalf("expected spec_overrides diff disclosed in changes, got changes=%+v", outSpecOv.ProposedPolicyDraft.Changes)
+	}
+}

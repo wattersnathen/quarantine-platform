@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -68,23 +67,32 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		return s.runDeterministicFallback(ctx, mcpSess, tc, normReq, "llm_unconfigured", false), nil
 	}
 
-	// Pre-call LLM budget & 5xx circuit breaker (Invariants #11/#12 — degrades gracefully, never blocks CI/UI).
-	budgetRepoID := normReq.Context.RepoID
-	if tc.RepoID != nil {
-		budgetRepoID = tc.RepoID
+	// Explicitly verify request context.repo_id against tenant RLS + credential scope BEFORE
+	// budget admission or Turn 1 usage recording (never trusting unverified UUIDs for FK writes).
+	budgetRepoID := tc.RepoID
+	if budgetRepoID == nil && normReq.Context.RepoID != nil {
+		exists, vErr := s.qSvc.RepositoryExistsInTenant(ctx, *normReq.Context.RepoID)
+		if vErr != nil {
+			return s.runDeterministicFallback(ctx, mcpSess, tc, normReq, "llm_budget_check_error", true), nil
+		}
+		if exists {
+			rid := *normReq.Context.RepoID
+			budgetRepoID = &rid
+		}
 	}
 	budgetCheck, bErr := s.qSvc.CheckLLMBudgetAndCircuitBreaker(ctx, budgetRepoID)
-	if bErr != nil && (errors.Is(bErr, quarantine.ErrNotFound) || errors.Is(bErr, quarantine.ErrRepoScopeMismatch)) {
-		// Context repo_id was invalid/cross-tenant; still enforce org-level FinOps ceilings without leaking existence.
-		budgetRepoID = tc.RepoID
-		budgetCheck, bErr = s.qSvc.CheckLLMBudgetAndCircuitBreaker(ctx, budgetRepoID)
-	}
-	if bErr == nil && !budgetCheck.Allowed {
+	// Fail closed to deterministic fallback whenever budget evaluation returns an error OR denies admission,
+	// so alert-insert errors or DB blips can never bypass a detected cap or permit unbudgeted LLM spend.
+	if bErr != nil || !budgetCheck.Allowed {
 		reason := budgetCheck.Reason
 		if reason == "" {
-			reason = quarantine.DetectorLLMBudgetCapReached
+			if bErr != nil {
+				reason = "llm_budget_check_error"
+			} else {
+				reason = quarantine.DetectorLLMBudgetCapReached
+			}
 		}
-		_ = s.qSvc.RecordLLMUsageEvent(ctx, quarantine.RecordLLMUsageInput{
+		_ = s.recordUsageDurable(ctx, quarantine.RecordLLMUsageInput{
 			RepoID:         budgetRepoID,
 			Provider:       "gemini",
 			Model:          s.planner.Model(),
@@ -97,7 +105,15 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		return s.runDeterministicFallback(ctx, mcpSess, tc, normReq, reason, true), nil
 	}
 
-	return s.runLLMBackedLoop(ctx, mcpSess, tc, normReq), nil
+	return s.runLLMBackedLoop(ctx, mcpSess, tc, normReq, budgetRepoID), nil
+}
+
+func (s *Service) recordUsageDurable(ctx context.Context, in quarantine.RecordLLMUsageInput) error {
+	// Detach from client request cancellation with a bounded timeout (matching /mcp metering)
+	// so completed LLM spend is still recorded to the ledger if the browser disconnects.
+	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return s.qSvc.RecordLLMUsageEvent(recCtx, in)
 }
 
 func (s *Service) runLLMBackedLoop(
@@ -105,6 +121,7 @@ func (s *Service) runLLMBackedLoop(
 	mcpSess *mcp.ClientSession,
 	tc tenant.Context,
 	req QueryRequest,
+	initialVerifiedRepoID *uuid.UUID,
 ) QueryResponse {
 	var (
 		trace            []ToolTraceEntry
@@ -113,23 +130,65 @@ func (s *Service) runLLMBackedLoop(
 		followups        []string
 		answer           string
 		toolOutputs      []string
-		verifiedRepoID   = tc.RepoID
+		verifiedRepoID   = initialVerifiedRepoID
 		verifiedRecordID *uuid.UUID
 		remainingTools   = MaxToolCallsPerQuery
+		touchedRepos     = make(map[uuid.UUID]struct{})
 	)
+	if initialVerifiedRepoID != nil && *initialVerifiedRepoID != uuid.Nil {
+		touchedRepos[*initialVerifiedRepoID] = struct{}{}
+	}
+
+	checkAllTouchedBudgets := func() (allowed bool, reason string, blockedRepo *uuid.UUID) {
+		if len(touchedRepos) == 0 {
+			cb, cbErr := s.qSvc.CheckLLMBudgetAndCircuitBreaker(ctx, nil)
+			if cbErr != nil || !cb.Allowed {
+				r := cb.Reason
+				if r == "" {
+					if cbErr != nil {
+						r = "llm_budget_check_error"
+					} else {
+						r = quarantine.DetectorLLMBudgetCapReached
+					}
+				}
+				return false, r, nil
+			}
+			return true, "", nil
+		}
+		for rid := range touchedRepos {
+			ridCopy := rid
+			cb, cbErr := s.qSvc.CheckLLMBudgetAndCircuitBreaker(ctx, &ridCopy)
+			if cbErr != nil || !cb.Allowed {
+				r := cb.Reason
+				if r == "" {
+					if cbErr != nil {
+						r = "llm_budget_check_error"
+					} else {
+						r = quarantine.DetectorLLMBudgetCapReached
+					}
+				}
+				return false, r, &ridCopy
+			}
+		}
+		return true, "", nil
+	}
 
 	for turn := 1; turn <= MaxPlannerTurns; turn++ {
 		if turn > 1 {
-			// Re-check org & newly verified repo-level FinOps ceilings between turns so Turn 1
-			// cannot unlock Turn 2+ calls on a repo whose budget is exhausted.
-			if cb, cbErr := s.qSvc.CheckLLMBudgetAndCircuitBreaker(ctx, verifiedRepoID); cbErr == nil && !cb.Allowed {
-				reason := cb.Reason
-				if reason == "" {
-					reason = quarantine.DetectorLLMBudgetCapReached
+			// Re-check org & EVERY touched repository's FinOps ceilings between turns so a multi-repo
+			// query never sends evidence from a repo whose AI budget is exhausted (and fail closed on errors).
+			if allowed, reason, blockedRepo := checkAllTouchedBudgets(); !allowed {
+				recRepo := blockedRepo
+				if recRepo == nil {
+					recRepo = verifiedRepoID
 				}
-				_ = s.qSvc.RecordLLMUsageEvent(ctx, quarantine.RecordLLMUsageInput{
-					RepoID:             verifiedRepoID,
-					QuarantineRecordID: verifiedRecordID,
+				recID := verifiedRecordID
+				if blockedRepo != nil && verifiedRepoID != nil && *blockedRepo != *verifiedRepoID {
+					recID = nil
+				}
+				_ = s.recordUsageDurable(ctx, quarantine.RecordLLMUsageInput{
+					RepoID:             recRepo,
+					QuarantineRecordID: recID,
 					Provider:           "gemini",
 					Model:              s.planner.Model(),
 					PromptVersion:      "ui_assistant_v1",
@@ -172,7 +231,7 @@ func (s *Service) runLLMBackedLoop(
 			errCode = "planner_error"
 			outcome = "error"
 		}
-		_ = s.qSvc.RecordLLMUsageEvent(ctx, quarantine.RecordLLMUsageInput{
+		usageWriteErr := s.recordUsageDurable(ctx, quarantine.RecordLLMUsageInput{
 			RepoID:                 verifiedRepoID,
 			QuarantineRecordID:     verifiedRecordID,
 			Provider:               usage.Provider,
@@ -208,6 +267,18 @@ func (s *Service) runLLMBackedLoop(
 			}
 			if answer == "" {
 				answer = "I gathered the available `/mcp` diagnostics, but the language model encountered an upstream error while finalizing the response."
+			}
+			break
+		}
+		if usageWriteErr != nil {
+			// Stop issuing additional paid LLM turns if durable ledger accounting failed.
+			metering.BudgetCircuitBroken = true
+			if trimmed := strings.TrimSpace(planRes.Answer); trimmed != "" {
+				answer = trimmed
+			} else if policyDraft != nil {
+				answer = formatPolicyDraftMarkdown(policyDraft)
+			} else {
+				answer = "Completed initial query, but AI usage ledger persistence is currently unavailable; pausing further LLM turns."
 			}
 			break
 		}
@@ -254,6 +325,7 @@ func (s *Service) runLLMBackedLoop(
 					verifiedRecordID = nil
 				}
 				verifiedRepoID = execRes.verifiedRepoID
+				touchedRepos[*execRes.verifiedRepoID] = struct{}{}
 			}
 			if execRes.verifiedRecordID != nil {
 				verifiedRecordID = execRes.verifiedRecordID
@@ -432,6 +504,8 @@ func buildPolicyDraftFromDTO(dto quarantine.DraftPolicyChangeDTO) *PolicyDraft {
 	return &PolicyDraft{
 		DryRunOnly:                true,
 		RequiresHumanConfirmation: true,
+		OrgID:                     dto.OrgID,
+		BasePolicyRevision:        dto.BasePolicyRevision,
 		Scope:                     dto.Scope,
 		RepoID:                    dto.RepoID,
 		RepoGithubFullName:        dto.RepoGithubFullName,

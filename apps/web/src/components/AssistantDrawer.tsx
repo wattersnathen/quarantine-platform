@@ -338,6 +338,7 @@ export function AssistantDrawer({
   const [messages, setMessages] = useState<DrawerMessage[]>([]);
   const [input, setInput] = useState('');
   const [selectedRepoId, setSelectedRepoId] = useState<string>('');
+  const [hasManualRepoSelection, setHasManualRepoSelection] = useState(false);
   const [appliedDraftIds, setAppliedDraftIds] = useState<Record<string, boolean>>({});
   const [applyErrors, setApplyErrors] = useState<Record<string, string>>({});
   const [applyingDraftId, setApplyingDraftId] = useState<string | null>(null);
@@ -359,6 +360,7 @@ export function AssistantDrawer({
     setMessages([]);
     setInput('');
     setSelectedRepoId('');
+    setHasManualRepoSelection(false);
     setAppliedDraftIds({});
     setApplyErrors({});
     setApplyingDraftId(null);
@@ -374,6 +376,10 @@ export function AssistantDrawer({
 
   const specIdFromPath = useMemo(() => extractSpecIdFromPath(pathname), [pathname]);
 
+  useEffect(() => {
+    setHasManualRepoSelection(false);
+  }, [specIdFromPath]);
+
   const { data: reposData } = useQuery({
     queryKey: ['repos', orgId],
     queryFn: () => platformAPI.listRepos(),
@@ -382,34 +388,47 @@ export function AssistantDrawer({
   });
   const repos = reposData?.items ?? [];
 
+  // Keyed as ['spec-detail', specId, orgId] so SpecDetailView's invalidation of
+  // ['spec-detail', specId] automatically refreshes an open drawer while remaining org-scoped.
   const { data: specDetail } = useQuery({
-    queryKey: ['spec', orgId, specIdFromPath],
+    queryKey: ['spec-detail', specIdFromPath, orgId],
     queryFn: () => platformAPI.getSpecDetail(specIdFromPath!),
     enabled: open && Boolean(orgId) && Boolean(specIdFromPath),
     staleTime: 15_000,
   });
 
-  // Auto-select single repo or current spec's repo when no explicit repo is selected.
+  // Auto-select single repo or current spec's repo ONLY until the user makes an explicit choice.
   useEffect(() => {
+    if (selectedRepoId && repos.length > 0 && !repos.some((r) => r.id === selectedRepoId)) {
+      setSelectedRepoId(repos.length === 1 ? repos[0].id : '');
+      setHasManualRepoSelection(false);
+      return;
+    }
+    if (hasManualRepoSelection) {
+      return;
+    }
     if (specDetail?.spec.repo_id) {
       setSelectedRepoId(specDetail.spec.repo_id);
       return;
     }
     if (!selectedRepoId && repos.length === 1) {
       setSelectedRepoId(repos[0].id);
-    } else if (selectedRepoId && repos.length > 0 && !repos.some((r) => r.id === selectedRepoId)) {
-      setSelectedRepoId(repos.length === 1 ? repos[0].id : '');
     }
-  }, [repos, selectedRepoId, specDetail?.spec.repo_id]);
+  }, [repos, selectedRepoId, hasManualRepoSelection, specDetail?.spec.repo_id]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, queryPending]);
 
   const activeRepo = repos.find((r) => r.id === selectedRepoId);
+  const specMatchesSelectedRepo = Boolean(
+    specDetail &&
+      (!hasManualRepoSelection || selectedRepoId === specDetail.spec.repo_id),
+  );
+  const effectiveSpecDetail = specMatchesSelectedRepo ? specDetail : undefined;
 
   const quickPrompts = useMemo(() => {
-    if (specDetail?.active_quarantine) {
+    if (effectiveSpecDetail?.active_quarantine) {
       return [
         'Explain this quarantine record and any human override',
         'Diagnose repo setup and Burn-In readiness',
@@ -442,7 +461,7 @@ export function AssistantDrawer({
       'Summarize pending approvals and analytics overview',
       'Draft repo policy change to set burn_in_runs to 5',
     ];
-  }, [pathname, specDetail?.active_quarantine]);
+  }, [pathname, effectiveSpecDetail?.active_quarantine]);
 
   const applyPolicyMutation = useMutation({
     mutationFn: async ({
@@ -455,15 +474,16 @@ export function AssistantDrawer({
       applyAbortRef.current?.abort();
       const controller = new AbortController();
       applyAbortRef.current = controller;
+      const reqOpts = {
+        signal: controller.signal,
+        expectedRevision: draft.base_policy_revision,
+        expectedOrgId: draft.org_id || orgId,
+      };
       if (draft.scope === 'org') {
-        return platformAPI.updateOrgPolicy(draft.proposed_overrides, controller.signal);
+        return platformAPI.updateOrgPolicy(draft.proposed_overrides, reqOpts);
       }
       if (draft.scope === 'repo' && draft.repo_id) {
-        return platformAPI.updateRepoPolicy(
-          draft.repo_id,
-          draft.proposed_overrides,
-          controller.signal,
-        );
+        return platformAPI.updateRepoPolicy(draft.repo_id, draft.proposed_overrides, reqOpts);
       }
       throw new Error('Policy draft is missing a valid repository target');
     },
@@ -514,10 +534,11 @@ export function AssistantDrawer({
 
     const context: AssistantContext = {
       pathname,
-      repo_id: activeRepo?.id ?? specDetail?.spec.repo_id ?? null,
-      repo_full_name: activeRepo?.github_full_name ?? specDetail?.spec.repo_github_full_name ?? '',
-      test_spec_id: specDetail?.spec.id ?? null,
-      quarantine_record_id: specDetail?.active_quarantine?.id ?? null,
+      repo_id: activeRepo?.id ?? effectiveSpecDetail?.spec.repo_id ?? null,
+      repo_full_name:
+        activeRepo?.github_full_name ?? effectiveSpecDetail?.spec.repo_github_full_name ?? '',
+      test_spec_id: effectiveSpecDetail?.spec.id ?? null,
+      quarantine_record_id: effectiveSpecDetail?.active_quarantine?.id ?? null,
     };
 
     const userMsg: DrawerMessage = {
@@ -611,7 +632,10 @@ export function AssistantDrawer({
             data-testid="assistant-repo-select"
             aria-label="Assistant Repository Context"
             value={selectedRepoId}
-            onChange={(e) => setSelectedRepoId(e.target.value)}
+            onChange={(e) => {
+              setHasManualRepoSelection(true);
+              setSelectedRepoId(e.target.value);
+            }}
             className="max-w-[220px] truncate rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">All org repositories</option>
@@ -622,7 +646,7 @@ export function AssistantDrawer({
             ))}
           </select>
         )}
-        {specDetail?.active_quarantine && (
+        {effectiveSpecDetail?.active_quarantine && (
           <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300 ring-1 ring-indigo-500/30">
             Record scoped
           </span>

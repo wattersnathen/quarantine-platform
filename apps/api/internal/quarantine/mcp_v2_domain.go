@@ -87,6 +87,8 @@ type PolicyFieldDiffDTO struct {
 type DraftPolicyChangeDTO struct {
 	DryRunOnly                bool                          `json:"dry_run_only"`
 	RequiresHumanConfirmation bool                          `json:"requires_human_confirmation"`
+	OrgID                     uuid.UUID                     `json:"org_id"`
+	BasePolicyRevision        string                        `json:"base_policy_revision"`
 	Scope                     string                        `json:"scope"`
 	RepoID                    *uuid.UUID                    `json:"repo_id,omitempty"`
 	RepoGithubFullName        string                        `json:"repo_github_full_name,omitempty"`
@@ -746,7 +748,7 @@ func (s *Service) DraftPolicyChange(ctx context.Context, in DraftPolicyChangeInp
 		if scope == "org" {
 			effectiveProposedJSON := proposedJSON
 			if in.MergeExisting && len(org.PlanLimits) > 0 {
-				mergedJSON, mErr := mergePolicyOverrideJSON(org.PlanLimits, in.ProposedOverrides, true)
+				mergedJSON, mErr := mergePolicyOverrideJSON(org.PlanLimits, proposedJSON, true)
 				if mErr != nil {
 					return fmt.Errorf("%w: %v", ErrValidation, mErr)
 				}
@@ -763,16 +765,25 @@ func (s *Service) DraftPolicyChange(ctx context.Context, in DraftPolicyChangeInp
 			if proposedMap == nil {
 				proposedMap = map[string]any{}
 			}
+			// If the draft did not change autonomy_paused, omit it from ProposedOverrides so
+			// confirmation cannot supersede an emergency pause set after preview.
+			if current.Effective.AutonomyPaused == preview.Effective.AutonomyPaused {
+				delete(proposedMap, "autonomy_paused")
+			}
+			changes := diffEffectivePolicy(current.Effective, preview.Effective)
+			changes = append(changes, diffOverridesExtras(org.PlanLimits, effectiveProposedJSON, true)...)
 			out = DraftPolicyChangeDTO{
 				DryRunOnly:                true,
 				RequiresHumanConfirmation: true,
+				OrgID:                     tc.OrgID,
+				BasePolicyRevision:        ComputePolicyRevision(tc.OrgID, "org", nil, org.PlanLimits),
 				Scope:                     "org",
 				ProposedOverrides:         proposedMap,
 				Current:                   current,
 				Preview:                   preview,
-				Changes:                   diffEffectivePolicy(current.Effective, preview.Effective),
+				Changes:                   changes,
 				Clamped:                   preview.Clamped,
-				ApplyInstructions:         "Human approver (actor_type=user with quarantine:approve) must submit proposed_overrides to PUT /api/v1/orgs/current/policy to apply.",
+				ApplyInstructions:         "Human approver (actor_type=user with quarantine:approve) must submit proposed_overrides to PUT /api/v1/orgs/current/policy with If-Match and X-Expected-Org-ID to apply.",
 				GeneratedAt:               time.Now().UTC(),
 			}
 			return nil
@@ -788,7 +799,7 @@ func (s *Service) DraftPolicyChange(ctx context.Context, in DraftPolicyChangeInp
 
 		effectiveProposedJSON := proposedJSON
 		if in.MergeExisting && len(repo.PolicyConfig) > 0 {
-			mergedJSON, mErr := mergePolicyOverrideJSON(repo.PolicyConfig, in.ProposedOverrides, false)
+			mergedJSON, mErr := mergePolicyOverrideJSON(repo.PolicyConfig, proposedJSON, false)
 			if mErr != nil {
 				return fmt.Errorf("%w: %v", ErrValidation, mErr)
 			}
@@ -802,24 +813,77 @@ func (s *Service) DraftPolicyChange(ctx context.Context, in DraftPolicyChangeInp
 		if proposedMap == nil {
 			proposedMap = map[string]any{}
 		}
+		if current.Effective.AutonomyPaused == preview.Effective.AutonomyPaused {
+			delete(proposedMap, "autonomy_paused")
+		}
+		changes := diffEffectivePolicy(current.Effective, preview.Effective)
+		changes = append(changes, diffOverridesExtras(repo.PolicyConfig, effectiveProposedJSON, false)...)
 		rid := repo.ID
 		out = DraftPolicyChangeDTO{
 			DryRunOnly:                true,
 			RequiresHumanConfirmation: true,
+			OrgID:                     tc.OrgID,
+			BasePolicyRevision:        ComputePolicyRevision(tc.OrgID, "repo", &rid, repo.PolicyConfig),
 			Scope:                     "repo",
 			RepoID:                    &rid,
 			RepoGithubFullName:        repo.GithubFullName,
 			ProposedOverrides:         proposedMap,
 			Current:                   current,
 			Preview:                   preview,
-			Changes:                   diffEffectivePolicy(current.Effective, preview.Effective),
+			Changes:                   changes,
 			Clamped:                   preview.Clamped,
-			ApplyInstructions:         fmt.Sprintf("Human approver (actor_type=user with repos:write + quarantine:approve) must submit proposed_overrides to PUT /api/v1/repos/%s/policy to apply.", repo.ID),
+			ApplyInstructions:         fmt.Sprintf("Human approver (actor_type=user with repos:write + quarantine:approve) must submit proposed_overrides to PUT /api/v1/repos/%s/policy with If-Match and X-Expected-Org-ID to apply.", repo.ID),
 			GeneratedAt:               time.Now().UTC(),
 		}
 		return nil
 	})
 	return out, err
+}
+
+// diffOverridesExtras compares non-EffectivePolicy override fields (spec_overrides and org hard_* ceilings)
+// so human confirmation previews always disclose every persisted change before offering Apply.
+func diffOverridesExtras(currentRaw, proposedRaw json.RawMessage, includeOrgHardLimits bool) []PolicyFieldDiffDTO {
+	var curOv, nextOv policy.Overrides
+	if len(currentRaw) > 0 {
+		_ = json.Unmarshal(currentRaw, &curOv)
+	}
+	if len(proposedRaw) > 0 {
+		_ = json.Unmarshal(proposedRaw, &nextOv)
+	}
+	diffs := make([]PolicyFieldDiffDTO, 0)
+	curSpecs := curOv.SpecOverrides
+	if curSpecs == nil {
+		curSpecs = []policy.SpecOverrideRule{}
+	}
+	nextSpecs := nextOv.SpecOverrides
+	if nextSpecs == nil {
+		nextSpecs = []policy.SpecOverrideRule{}
+	}
+	if !reflect.DeepEqual(curSpecs, nextSpecs) {
+		diffs = append(diffs, PolicyFieldDiffDTO{
+			Field:    "spec_overrides",
+			Current:  curSpecs,
+			Proposed: nextSpecs,
+		})
+	}
+	if includeOrgHardLimits {
+		checkPtr := func(field string, a, b any) {
+			if !reflect.DeepEqual(a, b) {
+				diffs = append(diffs, PolicyFieldDiffDTO{
+					Field:    field,
+					Current:  a,
+					Proposed: b,
+				})
+			}
+		}
+		checkPtr("hard_max_sla_days", curOv.HardMaxSLADays, nextOv.HardMaxSLADays)
+		checkPtr("hard_max_quarantined_specs", curOv.HardMaxQuarantinedSpecsCap, nextOv.HardMaxQuarantinedSpecsCap)
+		checkPtr("hard_max_stale_retire_days", curOv.HardMaxStaleRetireDays, nextOv.HardMaxStaleRetireDays)
+		checkPtr("hard_max_daily_agent_tokens", curOv.HardMaxDailyAgentTokens, nextOv.HardMaxDailyAgentTokens)
+		checkPtr("hard_disallow_auto_quarantine", curOv.HardDisallowAutoQuarantine, nextOv.HardDisallowAutoQuarantine)
+		checkPtr("hard_min_burn_in_runs", curOv.HardMinBurnInRuns, nextOv.HardMinBurnInRuns)
+	}
+	return diffs
 }
 
 func mergePolicyOverrideJSON(existingRaw, patchRaw json.RawMessage, allowOrgHardLimits bool) ([]byte, error) {

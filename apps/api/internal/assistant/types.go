@@ -72,6 +72,8 @@ type ToolTraceEntry struct {
 type PolicyDraft struct {
 	DryRunOnly                bool                            `json:"dry_run_only"`
 	RequiresHumanConfirmation bool                            `json:"requires_human_confirmation"`
+	OrgID                     uuid.UUID                       `json:"org_id"`
+	BasePolicyRevision        string                          `json:"base_policy_revision"`
 	Scope                     string                          `json:"scope"`
 	RepoID                    *uuid.UUID                      `json:"repo_id,omitempty"`
 	RepoGithubFullName        string                          `json:"repo_github_full_name,omitempty"`

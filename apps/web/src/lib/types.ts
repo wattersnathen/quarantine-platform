@@ -533,6 +533,8 @@ export interface PolicyFieldDiff {
 export interface AssistantPolicyDraft {
   dry_run_only: boolean;
   requires_human_confirmation: boolean;
+  org_id: string;
+  base_policy_revision: string;
   scope: 'org' | 'repo';
   repo_id?: string | null;
   repo_github_full_name?: string;

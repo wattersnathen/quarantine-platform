@@ -42,6 +42,20 @@ paths:
   /api/v1/orgs/current/policy:
     put:
       summary: Update organization-level policy overrides and org hard ceilings (human approver only)
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional base_policy_revision precondition; returns 409 Conflict if live org policy changed since preview.
+          schema:
+            type: string
+        - name: X-Expected-Org-ID
+          in: header
+          required: false
+          description: Optional expected organization UUID; returns 409 Conflict if active session switched organizations.
+          schema:
+            type: string
+            format: uuid
       requestBody:
         required: true
         content:
@@ -61,6 +75,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Stale policy revision precondition (policy_revision_conflict) or organization mismatch (org_context_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/api-keys:
     get:
@@ -292,6 +312,19 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional base_policy_revision precondition; returns 409 Conflict if live repository policy changed since preview.
+          schema:
+            type: string
+        - name: X-Expected-Org-ID
+          in: header
+          required: false
+          description: Optional expected organization UUID; returns 409 Conflict if active session switched organizations.
+          schema:
+            type: string
+            format: uuid
       requestBody:
         required: true
         content:
@@ -313,6 +346,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: Stale policy revision precondition (policy_revision_conflict) or organization mismatch (org_context_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/repos/{id}/policy/sync-yaml:
     post:
@@ -4894,6 +4933,8 @@ components:
       required:
         - dry_run_only
         - requires_human_confirmation
+        - org_id
+        - base_policy_revision
         - scope
         - proposed_overrides
         - changes
@@ -4906,6 +4947,11 @@ components:
           type: boolean
         requires_human_confirmation:
           type: boolean
+        org_id:
+          type: string
+          format: uuid
+        base_policy_revision:
+          type: string
         scope:
           type: string
           enum: [org, repo]
