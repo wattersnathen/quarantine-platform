@@ -54,7 +54,7 @@ GitHub Actions runners and GitHub webhooks cannot reach `127.0.0.1`, and `qctl`,
 make up-storage
 docker ps --filter "name=quarantine-"
 ```
-`minio-init` automatically creates the `quarantine-artifacts` bucket on startup (`docker logs quarantine-minio-init` should print `bucket quarantine-artifacts ready`).
+`minio-init` automatically creates the `quarantine-artifacts` bucket on startup (`docker ps -a --filter "name=quarantine-minio-init"` should show `Exited (0)`).
 
 ### 2.2 Configure `apps/api/.env`
 Copy [apps/api/.env.example](../apps/api/.env.example) to `apps/api/.env` (gitignored):
