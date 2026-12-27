@@ -36,6 +36,10 @@
 ### Phase 5 — Live Sandbox Pilot Verification
 - [x] **`5A` — Live Pilot Verification**: Proved end-to-end MVP (Steps 1–5) live against sandbox GitHub repo (`wattersnathen/quarantine-pilot-sandbox`) running Playwright in GitHub Actions connected to local Docker Compose Postgres (`app_user` `FORCE RLS`) + Chainguard MinIO + Go API + Next.js Web UI over HTTPS `cloudflared` tunnels, isolating 3 live bugs onto dedicated PRs (#18, #19, #20).
 
+### Post-MVP Captured Roadmap Blueprints (Future Planning — Not Yet Scheduled)
+- **`docs/roadmap/frontend-ux-redesign.md`**: Formal UI/UX refactor blueprint (anti-"LLM-slop" design system, whitespace & scannability, zero-tribal-knowledge workflows, low-friction Org/Repo Rules Onboarding Wizard, inline artifact viewers, embedded `/mcp`-powered assistant).
+- **`docs/roadmap/configurable-autonomy-and-mcp.md`**: Configurable evidence-based autonomous quarantine/unquarantine templates (Platform default → Org defaults → Repo/Spec overrides + human locks/kill-switch), `/mcp` governance, and LLM/MCP token-spend observability & wasteful-spend alerting.
+
 ---
 
 ## Last Session Handoff
