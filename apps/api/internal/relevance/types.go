@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 )
 
 // DefaultSemanticUnrelatedConfidence is the minimum confidence floor required from a
@@ -108,10 +110,11 @@ type RelevanceInput struct {
 
 // RelevanceVerdict is the structured JSON output returned by a RelevanceJudge.
 type RelevanceVerdict struct {
-	Verdict    SemanticVerdict `json:"verdict"`
-	Confidence float64         `json:"confidence"`
-	Summary    string          `json:"summary"`
-	Model      string          `json:"model"`
+	Verdict    SemanticVerdict    `json:"verdict"`
+	Confidence float64            `json:"confidence"`
+	Summary    string             `json:"summary"`
+	Model      string             `json:"model"`
+	Usage      telemetry.LLMUsage `json:"usage,omitempty"`
 }
 
 // DeterministicOverlapResult captures the exact, auditable proof from the pure-Go

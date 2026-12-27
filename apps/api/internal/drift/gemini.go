@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 )
 
 const (
@@ -191,6 +193,7 @@ STRICT RULES:
 
 	userPrompt := "Compare the observed_failure against baseline_signatures in the untrusted EVIDENCE_JSON below.\n\n<EVIDENCE_JSON>\n" +
 		string(evidenceJSON) + "\n</EVIDENCE_JSON>"
+	promptVersion := telemetry.PromptVersionHash("drift_judge_v1", systemInstruction)
 
 	payload := map[string]any{
 		"system_instruction": map[string]any{
@@ -228,7 +231,9 @@ STRICT RULES:
 		},
 	}
 
+	startedAt := time.Now()
 	respBody, err := c.doJSON(ctx, endpoint, payload)
+	latencyMs := int(time.Since(startedAt).Milliseconds())
 	if err != nil {
 		return JudgeVerdict{}, err
 	}
@@ -241,6 +246,13 @@ STRICT RULES:
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata struct {
+			PromptTokenCount        int `json:"promptTokenCount"`
+			CachedContentTokenCount int `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+			TotalTokenCount         int `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return JudgeVerdict{}, &ClassifyError{Retryable: true, Message: "failed to decode Gemini generateContent response", Err: err}
@@ -275,11 +287,25 @@ STRICT RULES:
 		summary = "Stage 2 similarity check completed."
 	}
 
+	usage := telemetry.LLMUsage{
+		Provider:          "gemini",
+		Model:             c.judgeModel,
+		PromptVersion:     promptVersion,
+		InputTokens:       parsed.UsageMetadata.PromptTokenCount,
+		CachedInputTokens: parsed.UsageMetadata.CachedContentTokenCount,
+		OutputTokens:      parsed.UsageMetadata.CandidatesTokenCount,
+		ThinkingTokens:    parsed.UsageMetadata.ThoughtsTokenCount,
+		TotalTokens:       parsed.UsageMetadata.TotalTokenCount,
+		LatencyMs:         latencyMs,
+		HTTPStatus:        http.StatusOK,
+	}.Normalize()
+
 	return JudgeVerdict{
 		Verdict:     verdict,
 		Confidence:  conf,
 		DiffSummary: summary,
 		Model:       c.judgeModel,
+		Usage:       usage,
 	}, nil
 }
 

@@ -21,6 +21,7 @@ import (
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 )
@@ -208,6 +209,33 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		return nil
 	}
 
+	// Pre-call AI budget & 5xx circuit breaker check (only when an external provider is configured;
+	// never blocks CI ingestion — degrades cleanly to UNCERTAIN).
+	judge := w.judge
+	if judge == nil {
+		judge = drift.UnconfiguredDriftJudge{}
+	}
+	judgeConfigured := strings.TrimSpace(judge.Model()) != "" && strings.TrimSpace(judge.Model()) != "unconfigured"
+	embedderAvailable := w.embedder != nil && strings.TrimSpace(w.embedder.Model()) != ""
+
+	var (
+		llmCircuitBroken bool
+		llmCircuitReason string
+		repoIDForTel     = recDetail.RepoID
+		recordIDForTel   = recDetail.ID
+	)
+	if w.svc != nil && (embedderAvailable || judgeConfigured) {
+		cbRes, cbErr := w.svc.CheckLLMBudgetAndCircuitBreaker(tenantCtx, &repoIDForTel)
+		if cbErr != nil {
+			if w.logger != nil {
+				w.logger.Warn("AI budget circuit-breaker check failed", "org_id", job.Args.OrgID, "error", cbErr)
+			}
+		} else if !cbRes.Allowed {
+			llmCircuitBroken = true
+			llmCircuitReason = cbRes.Reason
+		}
+	}
+
 	// Step 2a: Optional outbound embeddings strictly outside any DB transaction (Invariant #12).
 	var (
 		obsEmbedding       []float32
@@ -215,7 +243,7 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		simBySigID         = make(map[uuid.UUID]float64)
 		closestSigID       *uuid.UUID
 		closestSim         *float64
-		embedderConfigured = w.embedder != nil && strings.TrimSpace(w.embedder.Model()) != ""
+		embedderConfigured = !llmCircuitBroken && embedderAvailable
 	)
 
 	if embedderConfigured {
@@ -239,7 +267,37 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			if text == "" {
 				continue
 			}
+			embStart := time.Now()
 			vec, embErr := w.embedder.Embed(ctx, text)
+			embLatMs := int(time.Since(embStart).Milliseconds())
+			if w.svc != nil && !errors.Is(embErr, drift.ErrNotConfigured) {
+				errCode := ""
+				httpStatus := 200
+				if embErr != nil {
+					errCode = "embed_error"
+					var ce *drift.ClassifyError
+					if errors.As(embErr, &ce) && ce.StatusCode > 0 {
+						httpStatus = ce.StatusCode
+						errCode = fmt.Sprintf("http_%d", ce.StatusCode)
+					} else {
+						httpStatus = 500
+					}
+				}
+				estToks := telemetry.EstimateTextTokens(len(text))
+				_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+					RepoID:             &repoIDForTel,
+					QuarantineRecordID: &recordIDForTel,
+					Provider:           "gemini",
+					Model:              embModel,
+					Operation:          "drift_embed",
+					InputTokens:        estToks,
+					TotalTokens:        estToks,
+					LatencyMs:          embLatMs,
+					HTTPStatus:         httpStatus,
+					RetryAttempt:       job.Attempt,
+					ErrorCode:          errCode,
+				})
+			}
 			if embErr != nil {
 				if errors.Is(embErr, drift.ErrNotConfigured) {
 					embedFailedNonRetryable = true
@@ -268,7 +326,37 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				observedFP.StackAnchor,
 			)
 			if obsText != "" {
+				embStart := time.Now()
 				vec, embErr := w.embedder.Embed(ctx, obsText)
+				embLatMs := int(time.Since(embStart).Milliseconds())
+				if w.svc != nil && !errors.Is(embErr, drift.ErrNotConfigured) {
+					errCode := ""
+					httpStatus := 200
+					if embErr != nil {
+						errCode = "embed_error"
+						var ce *drift.ClassifyError
+						if errors.As(embErr, &ce) && ce.StatusCode > 0 {
+							httpStatus = ce.StatusCode
+							errCode = fmt.Sprintf("http_%d", ce.StatusCode)
+						} else {
+							httpStatus = 500
+						}
+					}
+					estToks := telemetry.EstimateTextTokens(len(obsText))
+					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+						RepoID:             &repoIDForTel,
+						QuarantineRecordID: &recordIDForTel,
+						Provider:           "gemini",
+						Model:              embModel,
+						Operation:          "drift_embed",
+						InputTokens:        estToks,
+						TotalTokens:        estToks,
+						LatencyMs:          embLatMs,
+						HTTPStatus:         httpStatus,
+						RetryAttempt:       job.Attempt,
+						ErrorCode:          errCode,
+					})
+				}
 				if embErr != nil {
 					if !errors.Is(embErr, drift.ErrNotConfigured) {
 						if drift.IsRetryable(embErr) && job.Attempt < job.MaxAttempts {
@@ -374,12 +462,98 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 	}
 
 	// Step 2c: Outbound Stage 2 DriftJudge strictly outside any DB transaction (Invariant #12).
-	judge := w.judge
-	if judge == nil {
-		judge = drift.UnconfiguredDriftJudge{}
+	var (
+		verdict            drift.JudgeVerdict
+		judgeErr           error
+		cancelAfterPersist error
+	)
+	if llmCircuitBroken && judgeConfigured {
+		verdict = drift.JudgeVerdict{
+			Verdict:     drift.VerdictUncertain,
+			Confidence:  0.0,
+			DiffSummary: fmt.Sprintf("Stage 2 LLM judge circuit-broken (%s); flagged for deterministic human Workbench review.", llmCircuitReason),
+			Model:       "circuit_breaker",
+		}
+		if w.svc != nil {
+			if telErr := w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+				RepoID:             &repoIDForTel,
+				QuarantineRecordID: &recordIDForTel,
+				Provider:           "circuit_breaker",
+				Model:              judge.Model(),
+				Operation:          "drift_judge",
+				RetryAttempt:       job.Attempt,
+				OutcomeVerdict:     string(drift.VerdictUncertain),
+				ErrorCode:          llmCircuitReason,
+				CircuitBroken:      true,
+			}); telErr != nil && w.logger != nil {
+				w.logger.Warn("failed to record circuit-broken drift judge telemetry", "org_id", job.Args.OrgID, "error", telErr)
+			}
+		}
+	} else {
+		judgeStart := time.Now()
+		verdict, judgeErr = judge.Classify(ctx, driftInput)
+		judgeLatMs := int(time.Since(judgeStart).Milliseconds())
+
+		if w.svc != nil && judgeConfigured {
+			if judgeErr != nil {
+				var ce *drift.ClassifyError
+				httpStatus := 500
+				errCode := "judge_error"
+				if errors.As(judgeErr, &ce) && ce.StatusCode > 0 {
+					httpStatus = ce.StatusCode
+					errCode = fmt.Sprintf("http_%d", ce.StatusCode)
+				}
+				_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+					RepoID:             &repoIDForTel,
+					QuarantineRecordID: &recordIDForTel,
+					Provider:           "gemini",
+					Model:              judge.Model(),
+					Operation:          "drift_judge",
+					LatencyMs:          judgeLatMs,
+					HTTPStatus:         httpStatus,
+					RetryAttempt:       job.Attempt,
+					ErrorCode:          errCode,
+				})
+			} else {
+				u := verdict.Usage
+				if strings.TrimSpace(u.Provider) == "" {
+					u.Provider = "gemini"
+				}
+				if strings.TrimSpace(u.Model) == "" {
+					u.Model = verdict.Model
+					if strings.TrimSpace(u.Model) == "" {
+						u.Model = judge.Model()
+					}
+				}
+				if u.LatencyMs <= 0 {
+					u.LatencyMs = judgeLatMs
+				}
+				if u.HTTPStatus <= 0 {
+					u.HTTPStatus = 200
+				}
+				confCopy := verdict.Confidence
+				_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+					RepoID:                 &repoIDForTel,
+					QuarantineRecordID:     &recordIDForTel,
+					Provider:               u.Provider,
+					Model:                  u.Model,
+					PromptVersion:          u.PromptVersion,
+					Operation:              "drift_judge",
+					InputTokens:            u.InputTokens,
+					CachedInputTokens:      u.CachedInputTokens,
+					OutputTokens:           u.OutputTokens,
+					ThinkingTokens:         u.ThinkingTokens,
+					TotalTokens:            u.TotalTokens,
+					LatencyMs:              u.LatencyMs,
+					HTTPStatus:             u.HTTPStatus,
+					RetryAttempt:           job.Attempt,
+					EstimatedCostUSDMicros: u.EstimatedCostUSDMicros,
+					OutcomeVerdict:         string(verdict.Verdict),
+					Confidence:             &confCopy,
+				})
+			}
+		}
 	}
-	verdict, judgeErr := judge.Classify(ctx, driftInput)
-	var cancelAfterPersist error
 	if judgeErr != nil {
 		isRetryable := drift.IsRetryable(judgeErr)
 		if isRetryable && job.Attempt < job.MaxAttempts {

@@ -491,6 +491,7 @@ type RiverConfig struct {
 	SLASweepInterval                 time.Duration
 	RetireSweepInterval              time.Duration
 	ProposalExpireSweepInterval      time.Duration
+	AITelemetryAuditInterval         time.Duration
 	Logger                           *slog.Logger
 	TestOnly                         bool
 	FastRetryForTest                 bool
@@ -620,6 +621,11 @@ func NewRiverClient(
 		allowLoopback: cfg.AllowInsecureIntegrationLoopback,
 		logger:        cfg.Logger,
 	})
+	river.AddWorker(workers, &AITelemetryAuditWorker{
+		pool:   pool,
+		svc:    svc,
+		logger: cfg.Logger,
+	})
 
 	rc := &river.Config{
 		Schema:   schema,
@@ -657,6 +663,10 @@ func NewRiverClient(
 		if proposalExpireInterval <= 0 {
 			proposalExpireInterval = 1 * time.Hour
 		}
+		aiAuditInterval := cfg.AITelemetryAuditInterval
+		if aiAuditInterval <= 0 {
+			aiAuditInterval = 15 * time.Minute
+		}
 		rc.PeriodicJobs = []*river.PeriodicJob{
 			river.NewPeriodicJob(
 				river.PeriodicInterval(hbInterval),
@@ -683,6 +693,13 @@ func NewRiverClient(
 				river.PeriodicInterval(proposalExpireInterval),
 				func() (river.JobArgs, *river.InsertOpts) {
 					return ProposalExpireSweepArgs{}, nil
+				},
+				&river.PeriodicJobOpts{RunOnStart: false},
+			),
+			river.NewPeriodicJob(
+				river.PeriodicInterval(aiAuditInterval),
+				func() (river.JobArgs, *river.InsertOpts) {
+					return AITelemetryAuditArgs{}, nil
 				},
 				&river.PeriodicJobOpts{RunOnStart: false},
 			),

@@ -39,27 +39,45 @@ const (
 	MaxAutoProposeWindowHours    = 336
 	MinProposalTTLHours          = 1
 	MaxProposalTTLHours          = 336
+
+	// Slice 6A AI/MCP telemetry, budget & loop-protection bounds.
+	MinAIMonthlyTokenBudget         = 10_000
+	MaxAIMonthlyTokenBudget         = 500_000_000
+	MinAIDailyCostCapUSD            = 0.10
+	MaxAIDailyCostCapUSD            = 10_000.0
+	MinMCPRecordRateLimitPer15m     = 3
+	MaxMCPRecordRateLimitPer15m     = 200
+	MinMCPBundleMaxEstTokens        = 1_000
+	MaxMCPBundleMaxEstTokens        = 64_000
+	MinMCPDailyResponseTokenCeiling = 10_000
+	MaxMCPDailyResponseTokenCeiling = 500_000_000
 )
 
 // EffectivePolicy holds the resolved runtime policy values applied to a repository, spec, or run.
 type EffectivePolicy struct {
-	DefaultEnforcementMode      string `json:"default_enforcement_mode"`
-	SLADays                     int    `json:"sla_days"`
-	SLAEscalationTeamHours      int    `json:"sla_escalation_team_hours"`
-	SLAEscalationEMHours        int    `json:"sla_escalation_em_hours"`
-	StaleSpecRetireDays         int    `json:"stale_spec_retire_days"`
-	BurnInRuns                  int    `json:"burn_in_runs"`
-	RecoveryPassThreshold       int    `json:"recovery_pass_threshold"`
-	HeartbeatIntervalHours      int    `json:"heartbeat_interval_hours"`
-	AutoUnquarantineAfterBurnIn bool   `json:"auto_unquarantine_after_burnin"`
-	DriftBlocksCI               bool   `json:"drift_blocks_ci"`
-	MaxQuarantinedSpecs         int    `json:"max_quarantined_specs"`
-	AutoProposeEnabled          bool   `json:"auto_propose_enabled"`
-	AutoProposeMinDistinctPRs   int    `json:"auto_propose_min_distinct_prs"`
-	AutoProposeWindowHours      int    `json:"auto_propose_window_hours"`
-	ProposalTTLHours            int    `json:"proposal_ttl_hours"`
-	AgentsCannotSelfApprove     bool   `json:"agents_cannot_self_approve"`
-	JiraDoneRequiresBurnIn      bool   `json:"jira_done_requires_burnin"`
+	DefaultEnforcementMode        string  `json:"default_enforcement_mode"`
+	SLADays                       int     `json:"sla_days"`
+	SLAEscalationTeamHours        int     `json:"sla_escalation_team_hours"`
+	SLAEscalationEMHours          int     `json:"sla_escalation_em_hours"`
+	StaleSpecRetireDays           int     `json:"stale_spec_retire_days"`
+	BurnInRuns                    int     `json:"burn_in_runs"`
+	RecoveryPassThreshold         int     `json:"recovery_pass_threshold"`
+	HeartbeatIntervalHours        int     `json:"heartbeat_interval_hours"`
+	AutoUnquarantineAfterBurnIn   bool    `json:"auto_unquarantine_after_burnin"`
+	DriftBlocksCI                 bool    `json:"drift_blocks_ci"`
+	MaxQuarantinedSpecs           int     `json:"max_quarantined_specs"`
+	AutoProposeEnabled            bool    `json:"auto_propose_enabled"`
+	AutoProposeMinDistinctPRs     int     `json:"auto_propose_min_distinct_prs"`
+	AutoProposeWindowHours        int     `json:"auto_propose_window_hours"`
+	ProposalTTLHours              int     `json:"proposal_ttl_hours"`
+	AIMonthlyTokenBudget          int     `json:"ai_monthly_token_budget"`
+	AIDailyCostCapUSD             float64 `json:"ai_daily_cost_cap_usd"`
+	MCPRecordRateLimitPer15m      int     `json:"mcp_record_rate_limit_per_15m"`
+	MCPBundleMaxEstTokens         int     `json:"mcp_bundle_max_est_tokens"`
+	MCPDailyResponseTokenCeiling  int     `json:"mcp_daily_response_token_ceiling"`
+	AIAutoRevokeRunawayAgentToken bool    `json:"ai_auto_revoke_runaway_agent_token"`
+	AgentsCannotSelfApprove       bool    `json:"agents_cannot_self_approve"`
+	JiraDoneRequiresBurnIn        bool    `json:"jira_done_requires_burnin"`
 }
 
 // FieldProvenance records which configuration layer supplied a policy field,
@@ -132,30 +150,37 @@ type SpecOverrideRule struct {
 
 // Overrides represents an optional sparse policy layer (org, repo, or spec).
 type Overrides struct {
-	ConfigRevision              string             `json:"config_revision,omitempty" yaml:"config_revision,omitempty"`
-	DefaultEnforcementMode      *string            `json:"default_enforcement_mode,omitempty" yaml:"default_enforcement_mode,omitempty"`
-	SLADays                     *int               `json:"sla_days,omitempty" yaml:"sla_days,omitempty"`
-	SLAEscalationTeamHours      *int               `json:"sla_escalation_team_hours,omitempty" yaml:"sla_escalation_team_hours,omitempty"`
-	SLAEscalationEMHours        *int               `json:"sla_escalation_em_hours,omitempty" yaml:"sla_escalation_em_hours,omitempty"`
-	StaleSpecRetireDays         *int               `json:"stale_spec_retire_days,omitempty" yaml:"stale_spec_retire_days,omitempty"`
-	BurnInRuns                  *int               `json:"burn_in_runs,omitempty" yaml:"burn_in_runs,omitempty"`
-	RecoveryPassThreshold       *int               `json:"recovery_pass_threshold,omitempty" yaml:"recovery_pass_threshold,omitempty"`
-	HeartbeatIntervalHours      *int               `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
-	AutoUnquarantineAfterBurnIn *bool              `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
-	DriftBlocksCI               *bool              `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
-	MaxQuarantinedSpecs         *int               `json:"max_quarantined_specs,omitempty" yaml:"max_quarantined_specs,omitempty"`
-	AutoProposeEnabled          *bool              `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
-	AutoProposeMinDistinctPRs   *int               `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
-	AutoProposeWindowHours      *int               `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
-	ProposalTTLHours            *int               `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
-	AgentsCannotSelfApprove     *bool              `json:"agents_cannot_self_approve,omitempty" yaml:"agents_cannot_self_approve,omitempty"`
-	JiraDoneRequiresBurnIn      *bool              `json:"jira_done_requires_burnin,omitempty" yaml:"jira_done_requires_burnin,omitempty"`
-	SpecOverrides               []SpecOverrideRule `json:"spec_overrides,omitempty" yaml:"spec_overrides,omitempty"`
+	ConfigRevision                string             `json:"config_revision,omitempty" yaml:"config_revision,omitempty"`
+	DefaultEnforcementMode        *string            `json:"default_enforcement_mode,omitempty" yaml:"default_enforcement_mode,omitempty"`
+	SLADays                       *int               `json:"sla_days,omitempty" yaml:"sla_days,omitempty"`
+	SLAEscalationTeamHours        *int               `json:"sla_escalation_team_hours,omitempty" yaml:"sla_escalation_team_hours,omitempty"`
+	SLAEscalationEMHours          *int               `json:"sla_escalation_em_hours,omitempty" yaml:"sla_escalation_em_hours,omitempty"`
+	StaleSpecRetireDays           *int               `json:"stale_spec_retire_days,omitempty" yaml:"stale_spec_retire_days,omitempty"`
+	BurnInRuns                    *int               `json:"burn_in_runs,omitempty" yaml:"burn_in_runs,omitempty"`
+	RecoveryPassThreshold         *int               `json:"recovery_pass_threshold,omitempty" yaml:"recovery_pass_threshold,omitempty"`
+	HeartbeatIntervalHours        *int               `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
+	AutoUnquarantineAfterBurnIn   *bool              `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
+	DriftBlocksCI                 *bool              `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
+	MaxQuarantinedSpecs           *int               `json:"max_quarantined_specs,omitempty" yaml:"max_quarantined_specs,omitempty"`
+	AutoProposeEnabled            *bool              `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
+	AutoProposeMinDistinctPRs     *int               `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
+	AutoProposeWindowHours        *int               `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
+	ProposalTTLHours              *int               `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
+	AIMonthlyTokenBudget          *int               `json:"ai_monthly_token_budget,omitempty" yaml:"ai_monthly_token_budget,omitempty"`
+	AIDailyCostCapUSD             *float64           `json:"ai_daily_cost_cap_usd,omitempty" yaml:"ai_daily_cost_cap_usd,omitempty"`
+	MCPRecordRateLimitPer15m      *int               `json:"mcp_record_rate_limit_per_15m,omitempty" yaml:"mcp_record_rate_limit_per_15m,omitempty"`
+	MCPBundleMaxEstTokens         *int               `json:"mcp_bundle_max_est_tokens,omitempty" yaml:"mcp_bundle_max_est_tokens,omitempty"`
+	MCPDailyResponseTokenCeiling  *int               `json:"mcp_daily_response_token_ceiling,omitempty" yaml:"mcp_daily_response_token_ceiling,omitempty"`
+	AIAutoRevokeRunawayAgentToken *bool              `json:"ai_auto_revoke_runaway_agent_token,omitempty" yaml:"ai_auto_revoke_runaway_agent_token,omitempty"`
+	AgentsCannotSelfApprove       *bool              `json:"agents_cannot_self_approve,omitempty" yaml:"agents_cannot_self_approve,omitempty"`
+	JiraDoneRequiresBurnIn        *bool              `json:"jira_done_requires_burnin,omitempty" yaml:"jira_done_requires_burnin,omitempty"`
+	SpecOverrides                 []SpecOverrideRule `json:"spec_overrides,omitempty" yaml:"spec_overrides,omitempty"`
 
 	// Optional org-level hard ceilings (ignored on lower layers).
 	HardMaxSLADays             *int `json:"hard_max_sla_days,omitempty" yaml:"hard_max_sla_days,omitempty"`
 	HardMaxQuarantinedSpecsCap *int `json:"hard_max_quarantined_specs,omitempty" yaml:"hard_max_quarantined_specs,omitempty"`
 	HardMaxStaleRetireDays     *int `json:"hard_max_stale_retire_days,omitempty" yaml:"hard_max_stale_retire_days,omitempty"`
+	HardMaxDailyAgentTokens    *int `json:"hard_max_daily_agent_tokens,omitempty" yaml:"hard_max_daily_agent_tokens,omitempty"`
 }
 
 // Layer represents one named override layer in the deterministic precedence stack.
@@ -168,23 +193,29 @@ type Layer struct {
 // PlatformDefaults returns the safe, zero-config Day-1 policy defaults.
 func PlatformDefaults() EffectivePolicy {
 	return EffectivePolicy{
-		DefaultEnforcementMode:      ModeSoftFail,
-		SLADays:                     14,
-		SLAEscalationTeamHours:      48,
-		SLAEscalationEMHours:        120,
-		StaleSpecRetireDays:         30,
-		BurnInRuns:                  10,
-		RecoveryPassThreshold:       3,
-		HeartbeatIntervalHours:      24,
-		AutoUnquarantineAfterBurnIn: false,
-		DriftBlocksCI:               false,
-		MaxQuarantinedSpecs:         25,
-		AutoProposeEnabled:          true,
-		AutoProposeMinDistinctPRs:   2,
-		AutoProposeWindowHours:      72,
-		ProposalTTLHours:            72,
-		AgentsCannotSelfApprove:     true,
-		JiraDoneRequiresBurnIn:      true,
+		DefaultEnforcementMode:        ModeSoftFail,
+		SLADays:                       14,
+		SLAEscalationTeamHours:        48,
+		SLAEscalationEMHours:          120,
+		StaleSpecRetireDays:           30,
+		BurnInRuns:                    10,
+		RecoveryPassThreshold:         3,
+		HeartbeatIntervalHours:        24,
+		AutoUnquarantineAfterBurnIn:   false,
+		DriftBlocksCI:                 false,
+		MaxQuarantinedSpecs:           25,
+		AutoProposeEnabled:            true,
+		AutoProposeMinDistinctPRs:     2,
+		AutoProposeWindowHours:        72,
+		ProposalTTLHours:              72,
+		AIMonthlyTokenBudget:          5_000_000,
+		AIDailyCostCapUSD:             25.0,
+		MCPRecordRateLimitPer15m:      15,
+		MCPBundleMaxEstTokens:         8_000,
+		MCPDailyResponseTokenCeiling:  2_000_000,
+		AIAutoRevokeRunawayAgentToken: false,
+		AgentsCannotSelfApprove:       true,
+		JiraDoneRequiresBurnIn:        true,
 	}
 }
 
@@ -306,23 +337,29 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	eff := defaults
 
 	prov := map[string]FieldProvenance{
-		"default_enforcement_mode":       {Source: SourcePlatformDefault},
-		"sla_days":                       {Source: SourcePlatformDefault},
-		"sla_escalation_team_hours":      {Source: SourcePlatformDefault},
-		"sla_escalation_em_hours":        {Source: SourcePlatformDefault},
-		"stale_spec_retire_days":         {Source: SourcePlatformDefault},
-		"burn_in_runs":                   {Source: SourcePlatformDefault},
-		"recovery_pass_threshold":        {Source: SourcePlatformDefault},
-		"heartbeat_interval_hours":       {Source: SourcePlatformDefault},
-		"auto_unquarantine_after_burnin": {Source: SourcePlatformDefault},
-		"drift_blocks_ci":                {Source: SourcePlatformDefault},
-		"max_quarantined_specs":          {Source: SourcePlatformDefault},
-		"auto_propose_enabled":           {Source: SourcePlatformDefault},
-		"auto_propose_min_distinct_prs":  {Source: SourcePlatformDefault},
-		"auto_propose_window_hours":      {Source: SourcePlatformDefault},
-		"proposal_ttl_hours":             {Source: SourcePlatformDefault},
-		"agents_cannot_self_approve":     {Source: SourcePlatformDefault},
-		"jira_done_requires_burnin":      {Source: SourcePlatformDefault},
+		"default_enforcement_mode":           {Source: SourcePlatformDefault},
+		"sla_days":                           {Source: SourcePlatformDefault},
+		"sla_escalation_team_hours":          {Source: SourcePlatformDefault},
+		"sla_escalation_em_hours":            {Source: SourcePlatformDefault},
+		"stale_spec_retire_days":             {Source: SourcePlatformDefault},
+		"burn_in_runs":                       {Source: SourcePlatformDefault},
+		"recovery_pass_threshold":            {Source: SourcePlatformDefault},
+		"heartbeat_interval_hours":           {Source: SourcePlatformDefault},
+		"auto_unquarantine_after_burnin":     {Source: SourcePlatformDefault},
+		"drift_blocks_ci":                    {Source: SourcePlatformDefault},
+		"max_quarantined_specs":              {Source: SourcePlatformDefault},
+		"auto_propose_enabled":               {Source: SourcePlatformDefault},
+		"auto_propose_min_distinct_prs":      {Source: SourcePlatformDefault},
+		"auto_propose_window_hours":          {Source: SourcePlatformDefault},
+		"proposal_ttl_hours":                 {Source: SourcePlatformDefault},
+		"ai_monthly_token_budget":            {Source: SourcePlatformDefault},
+		"ai_daily_cost_cap_usd":              {Source: SourcePlatformDefault},
+		"mcp_record_rate_limit_per_15m":      {Source: SourcePlatformDefault},
+		"mcp_bundle_max_est_tokens":          {Source: SourcePlatformDefault},
+		"mcp_daily_response_token_ceiling":   {Source: SourcePlatformDefault},
+		"ai_auto_revoke_runaway_agent_token": {Source: SourcePlatformDefault},
+		"agents_cannot_self_approve":         {Source: SourcePlatformDefault},
+		"jira_done_requires_burnin":          {Source: SourcePlatformDefault},
 	}
 
 	clamped := make([]ClampedField, 0)
@@ -348,6 +385,13 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	if orgOv.HardMaxStaleRetireDays != nil && *orgOv.HardMaxStaleRetireDays >= MinStaleSpecRetireDays && *orgOv.HardMaxStaleRetireDays < maxStale {
 		maxStale = *orgOv.HardMaxStaleRetireDays
 		maxStaleSource = "org_hard_limit"
+	}
+
+	maxDailyAgentTokens := MaxMCPDailyResponseTokenCeiling
+	maxDailyAgentTokensSource := "platform_hard_limit"
+	if orgOv.HardMaxDailyAgentTokens != nil && *orgOv.HardMaxDailyAgentTokens >= MinMCPDailyResponseTokenCeiling && *orgOv.HardMaxDailyAgentTokens < maxDailyAgentTokens {
+		maxDailyAgentTokens = *orgOv.HardMaxDailyAgentTokens
+		maxDailyAgentTokensSource = "org_hard_limit"
 	}
 
 	for _, layer := range layers {
@@ -459,6 +503,47 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 			prov["proposal_ttl_hours"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.ProposalTTLHours, clampedBy)
 		}
 
+		if ov.AIMonthlyTokenBudget != nil {
+			req := *ov.AIMonthlyTokenBudget
+			applied, clampedBy := clampInt("ai_monthly_token_budget", req, MinAIMonthlyTokenBudget, MaxAIMonthlyTokenBudget, "platform_hard_limit", &clamped)
+			eff.AIMonthlyTokenBudget = applied
+			prov["ai_monthly_token_budget"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AIMonthlyTokenBudget, clampedBy)
+		}
+
+		if ov.AIDailyCostCapUSD != nil {
+			req := *ov.AIDailyCostCapUSD
+			applied, clampedBy := clampFloat("ai_daily_cost_cap_usd", req, MinAIDailyCostCapUSD, MaxAIDailyCostCapUSD, "platform_hard_limit", &clamped)
+			eff.AIDailyCostCapUSD = applied
+			prov["ai_daily_cost_cap_usd"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AIDailyCostCapUSD, clampedBy)
+		}
+
+		if ov.MCPRecordRateLimitPer15m != nil {
+			req := *ov.MCPRecordRateLimitPer15m
+			applied, clampedBy := clampInt("mcp_record_rate_limit_per_15m", req, MinMCPRecordRateLimitPer15m, MaxMCPRecordRateLimitPer15m, "platform_hard_limit", &clamped)
+			eff.MCPRecordRateLimitPer15m = applied
+			prov["mcp_record_rate_limit_per_15m"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.MCPRecordRateLimitPer15m, clampedBy)
+		}
+
+		if ov.MCPBundleMaxEstTokens != nil {
+			req := *ov.MCPBundleMaxEstTokens
+			applied, clampedBy := clampInt("mcp_bundle_max_est_tokens", req, MinMCPBundleMaxEstTokens, MaxMCPBundleMaxEstTokens, "platform_hard_limit", &clamped)
+			eff.MCPBundleMaxEstTokens = applied
+			prov["mcp_bundle_max_est_tokens"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.MCPBundleMaxEstTokens, clampedBy)
+		}
+
+		if ov.MCPDailyResponseTokenCeiling != nil {
+			req := *ov.MCPDailyResponseTokenCeiling
+			applied, clampedBy := clampInt("mcp_daily_response_token_ceiling", req, MinMCPDailyResponseTokenCeiling, maxDailyAgentTokens, maxDailyAgentTokensSource, &clamped)
+			eff.MCPDailyResponseTokenCeiling = applied
+			prov["mcp_daily_response_token_ceiling"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.MCPDailyResponseTokenCeiling, clampedBy)
+		}
+
+		if ov.AIAutoRevokeRunawayAgentToken != nil {
+			v := *ov.AIAutoRevokeRunawayAgentToken
+			eff.AIAutoRevokeRunawayAgentToken = v
+			prov["ai_auto_revoke_runaway_agent_token"] = buildProvenance(layer.Source, layer.Ref, v, defaults.AIAutoRevokeRunawayAgentToken, "")
+		}
+
 		// Hard non-overridable safety invariants (#14 & #15):
 		if ov.AgentsCannotSelfApprove != nil && !*ov.AgentsCannotSelfApprove {
 			eff.AgentsCannotSelfApprove = true
@@ -551,6 +636,18 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 		})
 		prov["stale_spec_retire_days"] = buildProvenance(SourceOrgPolicy, orgRef, maxStale, defaults.StaleSpecRetireDays, maxStaleSource)
 	}
+	if eff.MCPDailyResponseTokenCeiling > maxDailyAgentTokens {
+		prev := eff.MCPDailyResponseTokenCeiling
+		eff.MCPDailyResponseTokenCeiling = maxDailyAgentTokens
+		clamped = append(clamped, ClampedField{
+			Key:         "mcp_daily_response_token_ceiling",
+			Requested:   prev,
+			Applied:     maxDailyAgentTokens,
+			LimitSource: maxDailyAgentTokensSource,
+			Reason:      fmt.Sprintf("inherited mcp_daily_response_token_ceiling exceeds hard ceiling %d", maxDailyAgentTokens),
+		})
+		prov["mcp_daily_response_token_ceiling"] = buildProvenance(SourceOrgPolicy, orgRef, maxDailyAgentTokens, defaults.MCPDailyResponseTokenCeiling, maxDailyAgentTokensSource)
+	}
 
 	nonDefault := make([]string, 0)
 	if eff.DefaultEnforcementMode != defaults.DefaultEnforcementMode {
@@ -598,6 +695,24 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	if eff.ProposalTTLHours != defaults.ProposalTTLHours {
 		nonDefault = append(nonDefault, "proposal_ttl_hours")
 	}
+	if eff.AIMonthlyTokenBudget != defaults.AIMonthlyTokenBudget {
+		nonDefault = append(nonDefault, "ai_monthly_token_budget")
+	}
+	if eff.AIDailyCostCapUSD != defaults.AIDailyCostCapUSD {
+		nonDefault = append(nonDefault, "ai_daily_cost_cap_usd")
+	}
+	if eff.MCPRecordRateLimitPer15m != defaults.MCPRecordRateLimitPer15m {
+		nonDefault = append(nonDefault, "mcp_record_rate_limit_per_15m")
+	}
+	if eff.MCPBundleMaxEstTokens != defaults.MCPBundleMaxEstTokens {
+		nonDefault = append(nonDefault, "mcp_bundle_max_est_tokens")
+	}
+	if eff.MCPDailyResponseTokenCeiling != defaults.MCPDailyResponseTokenCeiling {
+		nonDefault = append(nonDefault, "mcp_daily_response_token_ceiling")
+	}
+	if eff.AIAutoRevokeRunawayAgentToken != defaults.AIAutoRevokeRunawayAgentToken {
+		nonDefault = append(nonDefault, "ai_auto_revoke_runaway_agent_token")
+	}
 	sort.Strings(nonDefault)
 
 	return ResolvedPolicySnapshot{
@@ -627,6 +742,30 @@ func clampInt(key string, req, minVal, maxVal int, maxSource string, clamped *[]
 			Applied:     maxVal,
 			LimitSource: maxSource,
 			Reason:      fmt.Sprintf("%s exceeds hard ceiling %d", key, maxVal),
+		})
+		return maxVal, maxSource
+	}
+	return req, ""
+}
+
+func clampFloat(key string, req, minVal, maxVal float64, maxSource string, clamped *[]ClampedField) (float64, string) {
+	if req < minVal {
+		*clamped = append(*clamped, ClampedField{
+			Key:         key,
+			Requested:   req,
+			Applied:     minVal,
+			LimitSource: "platform_hard_limit",
+			Reason:      fmt.Sprintf("%s must be >= %.2f", key, minVal),
+		})
+		return minVal, "platform_hard_limit"
+	}
+	if req > maxVal {
+		*clamped = append(*clamped, ClampedField{
+			Key:         key,
+			Requested:   req,
+			Applied:     maxVal,
+			LimitSource: maxSource,
+			Reason:      fmt.Sprintf("%s exceeds hard ceiling %.2f", key, maxVal),
 		})
 		return maxVal, maxSource
 	}

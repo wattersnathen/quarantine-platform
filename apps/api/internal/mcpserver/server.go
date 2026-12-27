@@ -5,21 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 )
 
 const (
 	serverName    = "quarantine-platform"
-	serverVersion = "0.12.0"
+	serverVersion = "0.13.0"
 
 	maxMCPBodyBytes = 1 << 20 // 1 MiB
 )
@@ -28,62 +31,99 @@ const (
 // Agents can NEVER pass an approval/activation override—this tool ALWAYS enters PROPOSED_QUARANTINE
 // and creates a human approval_requests row (Invariant #15).
 type ProposeQuarantineArgs struct {
-	TestSpecID        string   `json:"test_spec_id,omitempty" jsonschema:"UUID of an existing test_spec (optional if repo_id + file_path + test_title are provided)"`
-	RepoID            string   `json:"repo_id,omitempty" jsonschema:"Repository UUID (required when test_spec_id is omitted)"`
-	Suite             string   `json:"suite,omitempty" jsonschema:"Test suite name (e.g. e2e, unit)"`
-	FilePath          string   `json:"file_path,omitempty" jsonschema:"Repository-relative spec file path (required when test_spec_id is omitted)"`
-	DescribeHierarchy []string `json:"describe_hierarchy,omitempty" jsonschema:"Optional nested describe block names"`
-	TestTitle         string   `json:"test_title,omitempty" jsonschema:"Test case title (required when test_spec_id is omitted)"`
-	Variant           string   `json:"variant,omitempty" jsonschema:"Optional test variant (e.g. chromium, *)"`
-	EnforcementMode   string   `json:"enforcement_mode,omitempty" jsonschema:"Optional requested enforcement mode: soft_fail or skip"`
-	ReasonSummary     string   `json:"reason_summary" jsonschema:"Human-readable justification for proposing quarantine"`
-	OwnerHandle       string   `json:"owner_handle,omitempty" jsonschema:"Optional suggested owner handle"`
-	ErrorType         string   `json:"error_type,omitempty" jsonschema:"Optional raw error type from failing run"`
-	ErrorMessage      string   `json:"error_message,omitempty" jsonschema:"Optional raw error message from failing run"`
-	StackTrace        string   `json:"stack_trace,omitempty" jsonschema:"Optional raw stack trace from failing run"`
-	FailedLocator     string   `json:"failed_locator,omitempty" jsonschema:"Optional failed Playwright locator"`
+	TestSpecID              string   `json:"test_spec_id,omitempty" jsonschema:"UUID of an existing test_spec (optional if repo_id + file_path + test_title are provided)"`
+	RepoID                  string   `json:"repo_id,omitempty" jsonschema:"Repository UUID (required when test_spec_id is omitted)"`
+	Suite                   string   `json:"suite,omitempty" jsonschema:"Test suite name (e.g. e2e, unit)"`
+	FilePath                string   `json:"file_path,omitempty" jsonschema:"Repository-relative spec file path (required when test_spec_id is omitted)"`
+	DescribeHierarchy       []string `json:"describe_hierarchy,omitempty" jsonschema:"Optional nested describe block names"`
+	TestTitle               string   `json:"test_title,omitempty" jsonschema:"Test case title (required when test_spec_id is omitted)"`
+	Variant                 string   `json:"variant,omitempty" jsonschema:"Optional test variant (e.g. chromium, *)"`
+	EnforcementMode         string   `json:"enforcement_mode,omitempty" jsonschema:"Optional requested enforcement mode: soft_fail or skip"`
+	ReasonSummary           string   `json:"reason_summary" jsonschema:"Human-readable justification for proposing quarantine"`
+	OwnerHandle             string   `json:"owner_handle,omitempty" jsonschema:"Optional suggested owner handle"`
+	ErrorType               string   `json:"error_type,omitempty" jsonschema:"Optional raw error type from failing run"`
+	ErrorMessage            string   `json:"error_message,omitempty" jsonschema:"Optional raw error message from failing run"`
+	StackTrace              string   `json:"stack_trace,omitempty" jsonschema:"Optional raw stack trace from failing run"`
+	FailedLocator           string   `json:"failed_locator,omitempty" jsonschema:"Optional failed Playwright locator"`
+	TestRunID               string   `json:"test_run_id,omitempty" jsonschema:"Optional server-verifiable test_run UUID"`
+	TriggerResultID         string   `json:"trigger_result_id,omitempty" jsonschema:"Optional server-verifiable test_run_result UUID"`
+	CommitSHA               string   `json:"commit_sha,omitempty" jsonschema:"Optional commit SHA associated with the failing run"`
+	AdvisoryAgentTokensUsed *int     `json:"agent_tokens_used,omitempty" jsonschema:"Optional advisory self-reported client token count for FinOps correlation"`
 }
 
 // SubmitDriftDiagnosisArgs defines the MCP tool input schema for submit_drift_diagnosis.
 type SubmitDriftDiagnosisArgs struct {
-	QuarantineRecordID string   `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
-	DriftIncidentID    string   `json:"drift_incident_id" jsonschema:"UUID of the open/diagnosing drift incident"`
-	Action             string   `json:"action,omitempty" jsonschema:"record_diagnosis (default), link_fix_pr, append_signature (human-only), or escalate_regression (human-only)"`
-	DiagnosisSummary   string   `json:"diagnosis_summary" jsonschema:"Structured root-cause diagnosis summary or resolution notes"`
-	SuspectedCategory  string   `json:"suspected_category,omitempty" jsonschema:"Optional category: flaky_test, infra_flake, product_regression, test_drift, or unknown"`
-	Confidence         *float64 `json:"confidence,omitempty" jsonschema:"Optional diagnosis confidence score between 0.0 and 1.0"`
-	RecommendedAction  string   `json:"recommended_action,omitempty" jsonschema:"Optional recommended human action (e.g. append_signature, escalate_regression, link_fix_pr)"`
-	EvidenceLinks      []string `json:"evidence_links,omitempty" jsonschema:"Optional HTTPS links to logs, commits, or external observability traces"`
-	FixPRURL           string   `json:"fix_pr_url,omitempty" jsonschema:"GitHub PR URL bound to the repository (required when action=link_fix_pr)"`
-	TriggerBurnIn      *bool    `json:"trigger_burn_in,omitempty" jsonschema:"Optional: set true only if fix PR is already merged on default_branch"`
+	QuarantineRecordID      string   `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
+	DriftIncidentID         string   `json:"drift_incident_id" jsonschema:"UUID of the open/diagnosing drift incident"`
+	Action                  string   `json:"action,omitempty" jsonschema:"record_diagnosis (default), link_fix_pr, append_signature (human-only), or escalate_regression (human-only)"`
+	DiagnosisSummary        string   `json:"diagnosis_summary" jsonschema:"Structured root-cause diagnosis summary or resolution notes"`
+	SuspectedCategory       string   `json:"suspected_category,omitempty" jsonschema:"Optional category: flaky_test, infra_flake, product_regression, test_drift, or unknown"`
+	Confidence              *float64 `json:"confidence,omitempty" jsonschema:"Optional diagnosis confidence score between 0.0 and 1.0"`
+	RecommendedAction       string   `json:"recommended_action,omitempty" jsonschema:"Optional recommended human action (e.g. append_signature, escalate_regression, link_fix_pr)"`
+	EvidenceLinks           []string `json:"evidence_links,omitempty" jsonschema:"Optional HTTPS links to logs, commits, or external observability traces"`
+	FixPRURL                string   `json:"fix_pr_url,omitempty" jsonschema:"GitHub PR URL bound to the repository (required when action=link_fix_pr)"`
+	TriggerBurnIn           *bool    `json:"trigger_burn_in,omitempty" jsonschema:"Optional: set true only if fix PR is already merged on default_branch"`
+	TriggerResultID         string   `json:"trigger_result_id,omitempty" jsonschema:"Optional server-verifiable test_run_result UUID"`
+	CommitSHA               string   `json:"commit_sha,omitempty" jsonschema:"Optional commit SHA analyzed"`
+	AdvisoryAgentTokensUsed *int     `json:"agent_tokens_used,omitempty" jsonschema:"Optional advisory self-reported client token count"`
 }
 
 // TriggerDiagnosticRerunArgs defines the MCP tool input schema for trigger_diagnostic_rerun.
 type TriggerDiagnosticRerunArgs struct {
-	QuarantineRecordID string `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
-	Ref                string `json:"ref,omitempty" jsonschema:"Optional git branch or commit SHA to reproduce against (defaults to repo default_branch)"`
-	TargetIterations   *int32 `json:"target_iterations,omitempty" jsonschema:"Optional iteration count (defaults to 1)"`
-	Reason             string `json:"reason,omitempty" jsonschema:"Reason for triggering a diagnostic trace rerun"`
+	QuarantineRecordID      string `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
+	Ref                     string `json:"ref,omitempty" jsonschema:"Optional git branch or commit SHA to reproduce against (defaults to repo default_branch)"`
+	TargetIterations        *int32 `json:"target_iterations,omitempty" jsonschema:"Optional iteration count (defaults to 1)"`
+	Reason                  string `json:"reason,omitempty" jsonschema:"Reason for triggering a diagnostic trace rerun"`
+	AdvisoryAgentTokensUsed *int   `json:"agent_tokens_used,omitempty" jsonschema:"Optional advisory self-reported client token count"`
 }
 
 // LinkRemediationPRArgs defines the MCP tool input schema for link_remediation_pr.
 type LinkRemediationPRArgs struct {
-	QuarantineRecordID string `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
-	DriftIncidentID    string `json:"drift_incident_id,omitempty" jsonschema:"Optional drift incident UUID to resolve with link_fix_pr"`
-	FixPRURL           string `json:"fix_pr_url" jsonschema:"GitHub PR URL matching the repository (https://github.com/owner/repo/pull/N)"`
-	Notes              string `json:"notes,omitempty" jsonschema:"Optional summary of the remediation PR"`
-	TriggerBurnIn      *bool  `json:"trigger_burn_in,omitempty" jsonschema:"Optional: set true only if the fix PR is already merged on default_branch"`
+	QuarantineRecordID      string `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
+	DriftIncidentID         string `json:"drift_incident_id,omitempty" jsonschema:"Optional drift incident UUID to resolve with link_fix_pr"`
+	FixPRURL                string `json:"fix_pr_url" jsonschema:"GitHub PR URL matching the repository (https://github.com/owner/repo/pull/N)"`
+	Notes                   string `json:"notes,omitempty" jsonschema:"Optional summary of the remediation PR"`
+	TriggerBurnIn           *bool  `json:"trigger_burn_in,omitempty" jsonschema:"Optional: set true only if the fix PR is already merged on default_branch"`
+	CommitSHA               string `json:"commit_sha,omitempty" jsonschema:"Optional remediation PR head commit SHA"`
+	AdvisoryAgentTokensUsed *int   `json:"agent_tokens_used,omitempty" jsonschema:"Optional advisory self-reported client token count"`
 }
 
 // RequestUnquarantineArgs defines the MCP tool input schema for request_unquarantine.
 type RequestUnquarantineArgs struct {
-	QuarantineRecordID string `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
-	Reason             string `json:"reason,omitempty" jsonschema:"Why the spec is ready for Burn-In verification"`
-	FixPRURL           string `json:"fix_pr_url,omitempty" jsonschema:"Optional GitHub PR URL for the fix"`
-	TargetIterations   *int32 `json:"target_iterations,omitempty" jsonschema:"Optional Burn-In iteration count (subject to resolved policy minimum)"`
+	QuarantineRecordID      string `json:"quarantine_record_id" jsonschema:"UUID of the quarantine record"`
+	Reason                  string `json:"reason,omitempty" jsonschema:"Why the spec is ready for Burn-In verification"`
+	FixPRURL                string `json:"fix_pr_url,omitempty" jsonschema:"Optional GitHub PR URL for the fix"`
+	TargetIterations        *int32 `json:"target_iterations,omitempty" jsonschema:"Optional Burn-In iteration count (subject to resolved policy minimum)"`
+	RerunJobID              string `json:"rerun_job_id,omitempty" jsonschema:"Optional reference to a prior diagnostic rerun job UUID"`
+	AdvisoryAgentTokensUsed *int   `json:"agent_tokens_used,omitempty" jsonschema:"Optional advisory self-reported client token count"`
 }
 
-// NewHTTPHandler constructs the tenant-scoped Streamable HTTP MCP handler.
+// DiagnoseRepoSetupArgs defines the MCP tool input schema for diagnose_repo_setup.
+type DiagnoseRepoSetupArgs struct {
+	Repo string `json:"repo" jsonschema:"Repository UUID or owner/repo full name"`
+}
+
+// GetAnalyticsOverviewArgs defines the MCP tool input schema for get_analytics_overview.
+type GetAnalyticsOverviewArgs struct {
+	Days   *int   `json:"days,omitempty" jsonschema:"Optional rolling UTC day window (1..365, default 30)"`
+	RepoID string `json:"repo_id,omitempty" jsonschema:"Optional repository UUID filter"`
+}
+
+// ListPendingApprovalsArgs defines the MCP tool input schema for list_pending_approvals.
+type ListPendingApprovalsArgs struct {
+	RepoID      string `json:"repo_id,omitempty" jsonschema:"Optional repository UUID filter"`
+	RequestType string `json:"request_type,omitempty" jsonschema:"Optional filter: QUARANTINE_PROPOSAL or UNQUARANTINE_PROPOSAL"`
+	Limit       *int32 `json:"limit,omitempty" jsonschema:"Optional max rows (1..200, default 50)"`
+}
+
+// DraftPolicyChangeArgs defines the MCP tool input schema for draft_policy_change (dry-run only).
+type DraftPolicyChangeArgs struct {
+	Scope             string         `json:"scope,omitempty" jsonschema:"Target policy scope: repo (default) or org"`
+	Repo              string         `json:"repo,omitempty" jsonschema:"Repository UUID or owner/repo (required when scope=repo)"`
+	ProposedOverrides map[string]any `json:"proposed_overrides" jsonschema:"Sparse policy override fields to validate and preview with clamping (read-only dry-run)"`
+}
+
+// NewHTTPHandler constructs the tenant-scoped Streamable HTTP MCP v2 handler.
 // It MUST be mounted behind tenant.AuthMiddlewareWithVerifier so every HTTP request
 // carries a freshly validated tenant.Context. Running in Stateless mode guarantees zero
 // cross-request session reuse and immediate enforcement of key revocation or token expiry.
@@ -121,62 +161,388 @@ func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
 		URITemplate: "quarantine://repos/{repo}/active",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		tc, err := requireMCPReadScope(ctx)
-		if err != nil {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		uri := req.Params.URI
+
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/active",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
 			return nil, err
 		}
-		_ = tc
 
-		uri := req.Params.URI
 		repoRef, ok := parseRepoActiveURI(uri)
 		if !ok {
-			return nil, mcp.ResourceNotFoundError(uri)
+			err := mcp.ResourceNotFoundError(uri)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/active",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
 		}
 
 		res, err := qSvc.GetRepoActiveQuarantines(ctx, repoRef)
 		if err != nil {
 			if errors.Is(err, quarantine.ErrNotFound) {
-				return nil, mcp.ResourceNotFoundError(uri)
+				err = mcp.ResourceNotFoundError(uri)
 			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/active",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
 			return nil, err
 		}
-		return jsonResourceResult(uri, res)
+		out, rawLen, err := jsonResourceResultWithLen(uri, res)
+		repoID := res.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "resources/read", target: "quarantine://repos/{repo}/active",
+			repoID: &repoID, clientName: clientName, clientVer: clientVer,
+			started: started, reqBytes: len(uri), respBytes: rawLen, err: err,
+		})
+		return out, err
+	})
+
+	s.AddResourceTemplate(&mcp.ResourceTemplate{
+		Name:        "repo_effective_policy",
+		Title:       "Repository Effective Policy & Budgets",
+		Description: "Live resolved policy snapshot (provenance, org hard ceilings, quarantine budget, and AI/MCP token budgets) for a repository (UUID or URL-encoded owner/repo).",
+		URITemplate: "quarantine://repos/{repo}/policy",
+		MIMEType:    "application/json",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		uri := req.Params.URI
+
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/policy",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+
+		repoRef, ok := parseRepoPolicyURI(uri)
+		if !ok {
+			err := mcp.ResourceNotFoundError(uri)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/policy",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+
+		res, err := qSvc.GetRepoPolicyResource(ctx, repoRef)
+		if err != nil {
+			if errors.Is(err, quarantine.ErrNotFound) {
+				err = mcp.ResourceNotFoundError(uri)
+			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/policy",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+		out, rawLen, err := jsonResourceResultWithLen(uri, res)
+		repoID := res.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "resources/read", target: "quarantine://repos/{repo}/policy",
+			repoID: &repoID, clientName: clientName, clientVer: clientVer,
+			started: started, reqBytes: len(uri), respBytes: rawLen, err: err,
+		})
+		return out, err
 	})
 
 	s.AddResourceTemplate(&mcp.ResourceTemplate{
 		Name:        "quarantine_diagnostic_bundle",
 		Title:       "Quarantine Record Diagnostic Bundle",
-		Description: "Complete diagnostic evidence bundle for a quarantine record: spec metadata, baseline failure signatures, recent run logs & normalized stacks, diagnostic_context, presigned Playwright trace URLs, drift incidents, reruns, and approvals.",
-		URITemplate: "quarantine://records/{id}/bundle",
+		Description: "Tiered diagnostic evidence bundle for a quarantine record (supports ?detail=summary or ?detail=full, deterministic etag/bundle_version, human_override transparency, and auto-compaction).",
+		URITemplate: "quarantine://records/{id}/bundle{?detail}",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if _, err := requireMCPReadScope(ctx); err != nil {
-			return nil, err
-		}
-
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
 		uri := req.Params.URI
-		recordID, ok := parseRecordBundleURI(uri)
-		if !ok {
-			return nil, mcp.ResourceNotFoundError(uri)
-		}
 
-		bundle, err := qSvc.GetQuarantineDiagnosticBundle(ctx, recordID)
-		if err != nil {
-			if errors.Is(err, quarantine.ErrNotFound) {
-				return nil, mcp.ResourceNotFoundError(uri)
-			}
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://records/{id}/bundle",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
 			return nil, err
 		}
-		return jsonResourceResult(uri, bundle)
+
+		recordID, detailLevel, ok := parseRecordBundleURIWithDetail(uri)
+		if !ok {
+			err := mcp.ResourceNotFoundError(uri)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://records/{id}/bundle",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+
+		// Runaway loop rate-limit guard per (actor_id, quarantine_record_id).
+		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: detailLevel,
+				recordID: &recordID, clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+
+		bundle, err := qSvc.GetQuarantineDiagnosticBundleWithDetail(ctx, recordID, detailLevel)
+		if err != nil {
+			var verifiedRecID *uuid.UUID
+			if !errors.Is(err, quarantine.ErrNotFound) {
+				verifiedRecID = &recordID
+			}
+			if errors.Is(err, quarantine.ErrNotFound) {
+				err = mcp.ResourceNotFoundError(uri)
+			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: detailLevel,
+				recordID: verifiedRecID, clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+		out, rawLen, err := jsonResourceResultWithLen(uri, bundle)
+		repoID := bundle.Quarantine.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: bundle.DetailLevel,
+			repoID: &repoID, recordID: &recordID, clientName: clientName, clientVer: clientVer,
+			started: started, reqBytes: len(uri), respBytes: rawLen, err: err,
+		})
+		return out, err
 	})
 }
 
 func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
+	// --- Read & Diagnostic Tools (quarantine:read) ---
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "diagnose_repo_setup",
+		Description: "Inspect repository onboarding health: GitHub installation binding, webhook registration & path_prefixes, recent 7d ingest counts, quarantine/AI budgets, and actionable diagnostic findings.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in DiagnoseRepoSetupArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "diagnose_repo_setup",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		diag, err := qSvc.DiagnoseRepoSetup(ctx, in.Repo)
+		if err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "diagnose_repo_setup",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		res, respBytes, err := jsonToolResultWithLen(diag)
+		repoID := diag.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "diagnose_repo_setup", repoID: &repoID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes, err: err,
+		})
+		return res, nil, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "get_analytics_overview",
+		Description: "Retrieve tenant-scoped CI noise-saved, MTTU, active quarantine debt vs. budget, and SLA breach overview.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetAnalyticsOverviewArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "get_analytics_overview",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		days := quarantine.DefaultAnalyticsWindowDays
+		if in.Days != nil {
+			days = *in.Days
+		}
+		var repoIDPtr *uuid.UUID
+		if s := strings.TrimSpace(in.RepoID); s != "" {
+			parsed, err := uuid.Parse(s)
+			if err != nil {
+				err = fmt.Errorf("invalid repo_id: %w", err)
+				recordMCP(ctx, qSvc, mcpRecordOpts{
+					method: "tools/call", target: "get_analytics_overview",
+					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+				})
+				return nil, nil, err
+			}
+			repoIDPtr = &parsed
+		}
+		overview, err := qSvc.GetAnalyticsOverview(ctx, quarantine.AnalyticsOverviewInput{
+			Days:   days,
+			RepoID: repoIDPtr,
+		})
+		if err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "get_analytics_overview",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		res, respBytes, err := jsonToolResultWithLen(overview)
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "get_analytics_overview", repoID: repoIDPtr,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes, err: err,
+		})
+		return res, nil, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_pending_approvals",
+		Description: "List pending human-in-the-loop (HITL) quarantine and unquarantine approval requests for the authenticated tenant.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ListPendingApprovalsArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "list_pending_approvals",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		var repoIDPtr *uuid.UUID
+		if s := strings.TrimSpace(in.RepoID); s != "" {
+			parsed, err := uuid.Parse(s)
+			if err != nil {
+				err = fmt.Errorf("invalid repo_id: %w", err)
+				recordMCP(ctx, qSvc, mcpRecordOpts{
+					method: "tools/call", target: "list_pending_approvals",
+					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+				})
+				return nil, nil, err
+			}
+			repoIDPtr = &parsed
+		}
+		limit := int32(50)
+		if in.Limit != nil {
+			limit = *in.Limit
+		}
+		items, err := qSvc.ListApprovals(ctx, quarantine.ListApprovalsFilter{
+			RepoID:      repoIDPtr,
+			Decision:    quarantine.ApprovalDecisionPending,
+			RequestType: strings.TrimSpace(in.RequestType),
+			Limit:       limit,
+		})
+		if err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "list_pending_approvals",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		// Only attach repoID to telemetry if confirmed via returned items (avoids FK 23503 on non-existent repo_id).
+		var verifiedRepoID *uuid.UUID
+		if len(items) > 0 && repoIDPtr != nil {
+			verifiedRepoID = repoIDPtr
+		}
+		res, respBytes, err := jsonToolResultWithLen(map[string]any{
+			"count": len(items),
+			"items": items,
+		})
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "list_pending_approvals", repoID: verifiedRepoID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes, err: err,
+		})
+		return res, nil, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "draft_policy_change",
+		Description: "Strictly read-only dry-run tool that validates a proposed org or repo policy override, computes the effective diff and org/platform hard-limit clamping preview, and returns apply instructions for human confirmation (never mutates policy).",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in DraftPolicyChangeArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
+		if _, err := requireMCPReadScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "draft_policy_change",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		rawOverrides, err := json.Marshal(in.ProposedOverrides)
+		if err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "draft_policy_change",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, fmt.Errorf("marshal proposed_overrides: %w", err)
+		}
+		draft, err := qSvc.DraftPolicyChange(ctx, quarantine.DraftPolicyChangeInput{
+			Scope:             in.Scope,
+			RepoRef:           in.Repo,
+			ProposedOverrides: rawOverrides,
+		})
+		if err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "draft_policy_change",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		res, respBytes, err := jsonToolResultWithLen(draft)
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "draft_policy_change", repoID: draft.RepoID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes, err: err,
+		})
+		return res, nil, err
+	})
+
+	// --- Mutation Tools (quarantine:propose or quarantine:approve; agents can never self-approve) ---
+
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "propose_quarantine",
 		Description: "Propose quarantining a flaky test spec (enters PROPOSED_QUARANTINE and creates a human approval request; agents can never self-approve).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ProposeQuarantineArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ProposeQuarantineArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
 		if _, err := requireMCPProposeScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "propose_quarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "propose_quarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalUUIDs(map[string]string{
+			"test_run_id":       in.TestRunID,
+			"trigger_result_id": in.TriggerResultID,
+		}); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "propose_quarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
 			return nil, nil, err
 		}
 
@@ -184,7 +550,13 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		if s := strings.TrimSpace(in.TestSpecID); s != "" {
 			parsed, err := uuid.Parse(s)
 			if err != nil {
-				return nil, nil, fmt.Errorf("invalid test_spec_id: %w", err)
+				err = fmt.Errorf("invalid test_spec_id: %w", err)
+				recordMCP(ctx, qSvc, mcpRecordOpts{
+					method: "tools/call", target: "propose_quarantine",
+					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+					advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+				})
+				return nil, nil, err
 			}
 			specIDPtr = &parsed
 		}
@@ -192,7 +564,13 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		if s := strings.TrimSpace(in.RepoID); s != "" {
 			parsed, err := uuid.Parse(s)
 			if err != nil {
-				return nil, nil, fmt.Errorf("invalid repo_id: %w", err)
+				err = fmt.Errorf("invalid repo_id: %w", err)
+				recordMCP(ctx, qSvc, mcpRecordOpts{
+					method: "tools/call", target: "propose_quarantine",
+					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+					advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+				})
+				return nil, nil, err
 			}
 			repoIDPtr = &parsed
 		}
@@ -200,7 +578,13 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		var identity *fingerprint.TestIdentity
 		if specIDPtr == nil {
 			if strings.TrimSpace(in.FilePath) == "" || strings.TrimSpace(in.TestTitle) == "" {
-				return nil, nil, errors.New("either test_spec_id or (repo_id + file_path + test_title) is required")
+				err := errors.New("either test_spec_id or (repo_id + file_path + test_title) is required")
+				recordMCP(ctx, qSvc, mcpRecordOpts{
+					method: "tools/call", target: "propose_quarantine", repoID: repoIDPtr,
+					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+					advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+				})
+				return nil, nil, err
 			}
 			identity = &fingerprint.TestIdentity{
 				Suite:             in.Suite,
@@ -234,25 +618,90 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			Failure:         failInput,
 		})
 		if err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "propose_quarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
 			return nil, nil, err
 		}
-		return jsonToolResult(detail)
+		res, respBytes, err := jsonToolResultWithLen(detail)
+		recID := detail.ID
+		rid := detail.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "propose_quarantine", repoID: &rid, recordID: &recID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
+			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+		})
+		return res, nil, err
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "submit_drift_diagnosis",
 		Description: "Submit tenant-owned root-cause diagnosis findings on an open drift incident (claims DRIFT_DETECTED -> DIAGNOSING and records structured findings; human-only actions like append_signature or escalate_regression fail closed for agents).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SubmitDriftDiagnosisArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in SubmitDriftDiagnosisArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
 		if _, err := requireMCPProposeScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalUUIDs(map[string]string{"trigger_result_id": in.TriggerResultID}); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
 			return nil, nil, err
 		}
 		recordID, err := uuid.Parse(strings.TrimSpace(in.QuarantineRecordID))
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid quarantine_record_id: %w", err)
+			err = fmt.Errorf("invalid quarantine_record_id: %w", err)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
 		}
 		incidentID, err := uuid.Parse(strings.TrimSpace(in.DriftIncidentID))
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid drift_incident_id: %w", err)
+			err = fmt.Errorf("invalid drift_incident_id: %w", err)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis", recordID: &recordID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
 		}
 
 		res, err := qSvc.SubmitDriftDiagnosis(ctx, quarantine.SubmitDriftDiagnosisInput{
@@ -268,21 +717,68 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			TriggerBurnIn:      in.TriggerBurnIn,
 		})
 		if err != nil {
+			var verifiedRecID *uuid.UUID
+			if !errors.Is(err, quarantine.ErrNotFound) {
+				verifiedRecID = &recordID
+			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "submit_drift_diagnosis", recordID: verifiedRecID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
 			return nil, nil, err
 		}
-		return jsonToolResult(res)
+		out, respBytes, err := jsonToolResultWithLen(res)
+		rid := res.Incident.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "submit_drift_diagnosis", repoID: &rid, recordID: &recordID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
+			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+		})
+		return out, nil, err
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "trigger_diagnostic_rerun",
 		Description: "Trigger an on-demand DIAGNOSE re-run job (with Playwright tracing enabled) against a target branch or commit SHA.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in TriggerDiagnosticRerunArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in TriggerDiagnosticRerunArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
 		if _, err := requireMCPProposeScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
 			return nil, nil, err
 		}
 		recordID, err := uuid.Parse(strings.TrimSpace(in.QuarantineRecordID))
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid quarantine_record_id: %w", err)
+			err = fmt.Errorf("invalid quarantine_record_id: %w", err)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun", recordID: &recordID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
 		}
 		reason := strings.TrimSpace(in.Reason)
 		if reason == "" {
@@ -296,27 +792,87 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			TriggerReason:      reason,
 		})
 		if err != nil {
+			var verifiedRecID *uuid.UUID
+			if !errors.Is(err, quarantine.ErrNotFound) {
+				verifiedRecID = &recordID
+			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun", recordID: verifiedRecID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
 			return nil, nil, err
 		}
-		return jsonToolResult(job)
+		out, respBytes, err := jsonToolResultWithLen(job)
+		rid := job.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "trigger_diagnostic_rerun", repoID: &rid, recordID: &recordID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
+			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+		})
+		return out, nil, err
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "link_remediation_pr",
 		Description: "Link a verified repository GitHub pull request URL to a quarantine record (moves QUARANTINED/DIAGNOSING -> CANDIDATE_RECOVERY; never unquarantines directly).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in LinkRemediationPRArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in LinkRemediationPRArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
 		if _, err := requireMCPProposeScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "link_remediation_pr",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "link_remediation_pr",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
 			return nil, nil, err
 		}
 		recordID, err := uuid.Parse(strings.TrimSpace(in.QuarantineRecordID))
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid quarantine_record_id: %w", err)
+			err = fmt.Errorf("invalid quarantine_record_id: %w", err)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "link_remediation_pr",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "link_remediation_pr", recordID: &recordID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
 		}
 		var incidentIDPtr *uuid.UUID
 		if s := strings.TrimSpace(in.DriftIncidentID); s != "" {
 			parsed, pErr := uuid.Parse(s)
 			if pErr != nil {
-				return nil, nil, fmt.Errorf("invalid drift_incident_id: %w", pErr)
+				err = fmt.Errorf("invalid drift_incident_id: %w", pErr)
+				recordMCP(ctx, qSvc, mcpRecordOpts{
+					method: "tools/call", target: "link_remediation_pr", recordID: &recordID,
+					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+					advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+				})
+				return nil, nil, err
 			}
 			incidentIDPtr = &parsed
 		}
@@ -328,21 +884,83 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			TriggerBurnIn:      in.TriggerBurnIn,
 		})
 		if err != nil {
+			var verifiedRecID *uuid.UUID
+			if !errors.Is(err, quarantine.ErrNotFound) {
+				verifiedRecID = &recordID
+			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "link_remediation_pr", recordID: verifiedRecID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
 			return nil, nil, err
 		}
-		return jsonToolResult(res)
+		out, respBytes, err := jsonToolResultWithLen(res)
+		rid := res.Detail.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "link_remediation_pr", repoID: &rid, recordID: &recordID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
+			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+		})
+		return out, nil, err
 	})
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "request_unquarantine",
 		Description: "Initiate the verified default-branch Burn-In recovery workflow for a quarantined spec (enters CANDIDATE_RECOVERY + enqueues BURN_IN; never skips Burn-In or transitions directly to HEALTHY).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RequestUnquarantineArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in RequestUnquarantineArgs) (*mcp.CallToolResult, any, error) {
+		started := time.Now()
+		clientName, clientVer := extractClientInfo(req.Session)
+		reqBytes := estimateStructBytes(in)
+
 		if _, err := requireMCPProposeScope(ctx); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "request_unquarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "request_unquarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalUUIDs(map[string]string{"rerun_job_id": in.RerunJobID}); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "request_unquarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if err := validateOptionalAdvisoryTokens(in.AdvisoryAgentTokensUsed); err != nil {
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "trigger_diagnostic_rerun",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
 			return nil, nil, err
 		}
 		recordID, err := uuid.Parse(strings.TrimSpace(in.QuarantineRecordID))
 		if err != nil {
-			return nil, nil, fmt.Errorf("invalid quarantine_record_id: %w", err)
+			err = fmt.Errorf("invalid quarantine_record_id: %w", err)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "request_unquarantine",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
+		}
+		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "request_unquarantine", recordID: &recordID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
+			return nil, nil, err
 		}
 		res, err := qSvc.RequestUnquarantine(ctx, quarantine.RequestUnquarantineInput{
 			QuarantineRecordID: recordID,
@@ -351,10 +969,145 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			TargetIterations:   in.TargetIterations,
 		})
 		if err != nil {
+			var verifiedRecID *uuid.UUID
+			if !errors.Is(err, quarantine.ErrNotFound) {
+				verifiedRecID = &recordID
+			}
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "request_unquarantine", recordID: verifiedRecID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
+				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			})
 			return nil, nil, err
 		}
-		return jsonToolResult(res)
+		out, respBytes, err := jsonToolResultWithLen(res)
+		rid := res.Detail.RepoID
+		recordMCP(ctx, qSvc, mcpRecordOpts{
+			method: "tools/call", target: "request_unquarantine", repoID: &rid, recordID: &recordID,
+			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
+			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+		})
+		return out, nil, err
 	})
+}
+
+type mcpRecordOpts struct {
+	method         string
+	target         string
+	detailLevel    string
+	repoID         *uuid.UUID
+	recordID       *uuid.UUID
+	clientName     string
+	clientVer      string
+	started        time.Time
+	reqBytes       int
+	respBytes      int
+	productive     bool
+	advisoryTokens *int
+	err            error
+}
+
+func recordMCP(ctx context.Context, qSvc *quarantine.Service, opts mcpRecordOpts) {
+	if qSvc == nil {
+		return
+	}
+	if _, ok := tenant.FromContext(ctx); !ok {
+		return
+	}
+	status, errCode := classifyMCPError(opts.err)
+	// Use WithoutCancel with a short bound so metering succeeds even if client disconnects mid-response.
+	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = qSvc.RecordMCPInvocation(recCtx, quarantine.RecordMCPInvocationInput{
+		RepoID:                  opts.repoID,
+		QuarantineRecordID:      opts.recordID,
+		ClientName:              opts.clientName,
+		ClientVersion:           opts.clientVer,
+		Method:                  opts.method,
+		TargetName:              opts.target,
+		DetailLevel:             opts.detailLevel,
+		RequestBytes:            opts.reqBytes,
+		ResponseBytes:           opts.respBytes,
+		EstimatedResponseTokens: telemetry.EstimateTextTokens(opts.respBytes),
+		LatencyMs:               int(time.Since(opts.started).Milliseconds()),
+		Status:                  status,
+		ErrorCode:               errCode,
+		ProductiveTransition:    opts.productive,
+		AdvisoryAgentTokensUsed: opts.advisoryTokens,
+	})
+}
+
+func classifyMCPError(err error) (status string, errCode string) {
+	if err == nil {
+		return "ok", ""
+	}
+	switch {
+	case errors.Is(err, quarantine.ErrMCPRateLimited):
+		return "429_rate_limited", "rate_limited"
+	case errors.Is(err, quarantine.ErrAgentApprovalForbidden),
+		errors.Is(err, quarantine.ErrHumanApprovalRequired),
+		errors.Is(err, quarantine.ErrMissingApprovalScope),
+		errors.Is(err, quarantine.ErrRepoScopeMismatch),
+		errors.Is(err, quarantine.ErrRecordScopeMismatch),
+		strings.Contains(strings.ToLower(err.Error()), "forbidden"):
+		return "403_forbidden", "forbidden"
+	case errors.Is(err, quarantine.ErrNotFound),
+		strings.Contains(strings.ToLower(err.Error()), "not found"):
+		return "404_not_found", "not_found"
+	case errors.Is(err, quarantine.ErrInvalidTransition),
+		errors.Is(err, quarantine.ErrActiveQuarantineExists),
+		errors.Is(err, quarantine.ErrRecordAlreadyResolved),
+		errors.Is(err, quarantine.ErrBudgetExceeded),
+		errors.Is(err, quarantine.ErrBurnInNotVerified),
+		errors.Is(err, quarantine.ErrActiveRerunExists),
+		errors.Is(err, quarantine.ErrDriftIncidentAlreadyResolved),
+		errors.Is(err, quarantine.ErrApprovalRequestAlreadyDecided):
+		return "409_conflict", "conflict"
+	default:
+		return "error", "error"
+	}
+}
+
+func extractClientInfo(sess *mcp.ServerSession) (string, string) {
+	if sess == nil {
+		return "", ""
+	}
+	initParams := sess.InitializeParams()
+	if initParams == nil || initParams.ClientInfo == nil {
+		return "", ""
+	}
+	return initParams.ClientInfo.Name, initParams.ClientInfo.Version
+}
+
+func validateOptionalAdvisoryTokens(v *int) error {
+	if v == nil {
+		return nil
+	}
+	if *v < 0 || *v > math.MaxInt32 {
+		return fmt.Errorf("invalid agent_tokens_used: must be between 0 and %d", math.MaxInt32)
+	}
+	return nil
+}
+
+func validateOptionalUUIDs(fields map[string]string) error {
+	for k, v := range fields {
+		s := strings.TrimSpace(v)
+		if s == "" {
+			continue
+		}
+		if id, err := uuid.Parse(s); err != nil || id == uuid.Nil {
+			return fmt.Errorf("invalid %s: must be a valid non-nil UUID", k)
+		}
+	}
+	return nil
+}
+
+func estimateStructBytes(v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(b)
 }
 
 func requireMCPReadScope(ctx context.Context) (tenant.Context, error) {
@@ -380,13 +1133,20 @@ func requireMCPProposeScope(ctx context.Context) (tenant.Context, error) {
 }
 
 func parseRepoActiveURI(uri string) (string, bool) {
+	return parseRepoSuffixURI(uri, "/active")
+}
+
+func parseRepoPolicyURI(uri string) (string, bool) {
+	return parseRepoSuffixURI(uri, "/policy")
+}
+
+func parseRepoSuffixURI(uri, suffix string) (string, bool) {
 	const prefix = "quarantine://repos/"
-	const suffix = "/active"
 	if !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
 		return "", false
 	}
 	raw := strings.TrimSuffix(strings.TrimPrefix(uri, prefix), suffix)
-	if raw == "" || strings.Contains(raw, "/") {
+	if raw == "" || strings.Contains(raw, "/") || strings.Contains(raw, "?") {
 		return "", false
 	}
 	decoded, err := url.PathUnescape(raw)
@@ -397,35 +1157,61 @@ func parseRepoActiveURI(uri string) (string, bool) {
 }
 
 func parseRecordBundleURI(uri string) (uuid.UUID, bool) {
-	const prefix = "quarantine://records/"
-	const suffix = "/bundle"
-	if !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
-		return uuid.Nil, false
-	}
-	raw := strings.TrimSuffix(strings.TrimPrefix(uri, prefix), suffix)
-	id, err := uuid.Parse(strings.TrimSpace(raw))
-	if err != nil || id == uuid.Nil {
-		return uuid.Nil, false
-	}
-	return id, true
+	id, _, ok := parseRecordBundleURIWithDetail(uri)
+	return id, ok
 }
 
-func jsonToolResult(payload any) (*mcp.CallToolResult, any, error) {
+func parseRecordBundleURIWithDetail(uri string) (uuid.UUID, string, bool) {
+	const prefix = "quarantine://records/"
+	const suffix = "/bundle"
+
+	baseURI := uri
+	detail := ""
+	if idx := strings.IndexByte(uri, '?'); idx >= 0 {
+		baseURI = uri[:idx]
+		rawQuery := uri[idx+1:]
+		q, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return uuid.Nil, "", false
+		}
+		for k := range q {
+			if k != "detail" {
+				return uuid.Nil, "", false
+			}
+		}
+		detail = strings.ToLower(strings.TrimSpace(q.Get("detail")))
+		if detail != "" && detail != "summary" && detail != "full" {
+			return uuid.Nil, "", false
+		}
+	}
+
+	if !strings.HasPrefix(baseURI, prefix) || !strings.HasSuffix(baseURI, suffix) {
+		return uuid.Nil, "", false
+	}
+	raw := strings.TrimSuffix(strings.TrimPrefix(baseURI, prefix), suffix)
+	id, err := uuid.Parse(strings.TrimSpace(raw))
+	if err != nil || id == uuid.Nil {
+		return uuid.Nil, "", false
+	}
+	return id, detail, true
+}
+
+func jsonToolResultWithLen(payload any) (*mcp.CallToolResult, int, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshal MCP tool JSON: %w", err)
+		return nil, 0, fmt.Errorf("marshal MCP tool JSON: %w", err)
 	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{
 			&mcp.TextContent{Text: string(raw)},
 		},
-	}, nil, nil
+	}, len(raw), nil
 }
 
-func jsonResourceResult(uri string, payload any) (*mcp.ReadResourceResult, error) {
+func jsonResourceResultWithLen(uri string, payload any) (*mcp.ReadResourceResult, int, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal MCP resource JSON: %w", err)
+		return nil, 0, fmt.Errorf("marshal MCP resource JSON: %w", err)
 	}
 	return &mcp.ReadResourceResult{
 		Contents: []*mcp.ResourceContents{
@@ -435,5 +1221,5 @@ func jsonResourceResult(uri string, payload any) (*mcp.ReadResourceResult, error
 				Text:     string(raw),
 			},
 		},
-	}, nil
+	}, len(raw), nil
 }

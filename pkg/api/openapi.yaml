@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.12.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 4B — Tenant-Scoped Go MCP Server & Signed Outbound Agent Webhooks).
+  version: 0.13.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 6A — AI/MCP Telemetry, Waste Detectors, Evals Foundation & /mcp v2).
 servers:
   - url: http://localhost:8080
 security:
@@ -1532,20 +1532,144 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/analytics/ai-telemetry:
+    get:
+      summary: Multi-tenant AI & MCP FinOps telemetry summary (tokens, thinking tokens, cost, daily trends, operation/tool breakdowns, budget status, and open waste alert count)
+      parameters:
+        - name: days
+          in: query
+          required: false
+          description: Rolling UTC day window (1..365, default 30)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+            default: 30
+        - name: repo_id
+          in: query
+          required: false
+          description: Optional repository UUID filter (automatically pinned for repo-scoped API keys)
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Tenant-scoped AI & MCP telemetry summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AITelemetrySummaryResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/analytics/ai-waste-alerts:
+    get:
+      summary: List automated AI/MCP wasteful-spend and performance-anomaly alerts for the authenticated tenant
+      parameters:
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          required: false
+          description: Filter by OPEN, ACKNOWLEDGED, RESOLVED, or all (default OPEN)
+          schema:
+            type: string
+            enum: [OPEN, ACKNOWLEDGED, RESOLVED, all]
+        - name: detector_type
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/AIWasteDetectorType"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Paginated list of tenant-scoped AI waste alerts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListAIWasteAlertsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/analytics/ai-waste-alerts/{id}/acknowledge:
+    post:
+      summary: Acknowledge an OPEN AI/MCP waste alert (human approver only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Updated acknowledged alert
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AIWasteAlert"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
   /mcp:
     post:
-      summary: Tenant-scoped Go MCP Server (Streamable HTTP JSON-RPC 2.0, stateless per-request auth)
+      summary: Tenant-scoped Go MCP Server v2 (Streamable HTTP JSON-RPC 2.0, stateless per-request auth & metered)
       description: |
         Model Context Protocol (MCP) Streamable HTTP endpoint reusing standard auth middleware,
         PostgreSQL FORCE ROW LEVEL SECURITY (`WithTenantTx`), and Go domain services (Invariant #18).
         Supports persistent agent/user API keys (`qtk_live_...`), Clerk JWTs, and short-lived
-        single-record agent bearer tokens (`qtk_agt_...`).
+        single-record agent bearer tokens (`qtk_agt_...`). Every resource read and tool call is
+        metered into `mcp_tool_invocations` / `analytics_daily_ai_metrics` with per-record runaway
+        loop rate limiting (`429`).
 
         Resources (`quarantine:read`):
         - `quarantine://repos/{repo}/active`
-        - `quarantine://records/{id}/bundle`
+        - `quarantine://repos/{repo}/policy`
+        - `quarantine://records/{id}/bundle` (supports `?detail=summary` | `?detail=full`, deterministic `etag`/`bundle_version`, auto-compaction, and human-override transparency)
 
-        Tools (`quarantine:propose` or `quarantine:approve`; agents can NEVER self-approve):
+        Read & Diagnostic Tools (`quarantine:read`):
+        - `diagnose_repo_setup`
+        - `get_analytics_overview`
+        - `list_pending_approvals`
+        - `draft_policy_change` (read-only validation & clamping preview; requires human confirmation)
+
+        Mutation Tools (`quarantine:propose` or `quarantine:approve`; agents can NEVER self-approve):
         - `propose_quarantine`
         - `submit_drift_diagnosis`
         - `trigger_diagnostic_rerun`
@@ -2041,6 +2165,18 @@ components:
           type: integer
         proposal_ttl_hours:
           type: integer
+        ai_monthly_token_budget:
+          type: integer
+        ai_daily_cost_cap_usd:
+          type: number
+        mcp_record_rate_limit_per_15m:
+          type: integer
+        mcp_bundle_max_est_tokens:
+          type: integer
+        mcp_daily_response_token_ceiling:
+          type: integer
+        ai_auto_revoke_runaway_agent_token:
+          type: boolean
         agents_cannot_self_approve:
           type: boolean
         jira_done_requires_burnin:
@@ -3308,6 +3444,18 @@ components:
           type: integer
         proposal_ttl_hours:
           type: integer
+        ai_monthly_token_budget:
+          type: integer
+        ai_daily_cost_cap_usd:
+          type: number
+        mcp_record_rate_limit_per_15m:
+          type: integer
+        mcp_bundle_max_est_tokens:
+          type: integer
+        mcp_daily_response_token_ceiling:
+          type: integer
+        ai_auto_revoke_runaway_agent_token:
+          type: boolean
         agents_cannot_self_approve:
           type: boolean
           description: Non-overridable Invariant #15 (false attempts are clamped to true with provenance)
@@ -3323,6 +3471,9 @@ components:
         hard_max_stale_retire_days:
           type: integer
           description: Organization-level hard ceiling (rejected with 400 on repo-level endpoints)
+        hard_max_daily_agent_tokens:
+          type: integer
+          description: Organization-level hard ceiling for daily MCP response token budget (rejected with 400 on repo-level endpoints)
         spec_overrides:
           type: array
           items:
@@ -4118,3 +4269,146 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AgentWebhookDelivery"
+
+    AIWasteDetectorType:
+      type: string
+      enum:
+        - runaway_tool_loop
+        - thinking_token_bloat
+        - low_roi_agent_proposals
+        - oversized_bundle
+        - llm_retry_burn_spike
+        - llm_budget_warning
+        - llm_budget_cap_reached
+        - mcp_egress_ceiling
+
+    AIWasteAlert:
+      type: object
+      required:
+        - id
+        - org_id
+        - detector_type
+        - severity
+        - dedupe_key
+        - status
+        - title
+        - summary
+        - recommended_action
+        - metadata
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        quarantine_record_id:
+          type: [string, "null"]
+          format: uuid
+        detector_type:
+          $ref: "#/components/schemas/AIWasteDetectorType"
+        severity:
+          type: string
+          enum: [warning, critical]
+        dedupe_key:
+          type: string
+        status:
+          type: string
+          enum: [OPEN, ACKNOWLEDGED, RESOLVED]
+        title:
+          type: string
+        summary:
+          type: string
+        recommended_action:
+          type: string
+        metadata:
+          type: object
+          additionalProperties: true
+        acknowledged_by_user:
+          type: [string, "null"]
+        acknowledged_at:
+          type: [string, "null"]
+          format: date-time
+        resolved_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ListAIWasteAlertsResponse:
+      type: object
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AIWasteAlert"
+        has_more:
+          type: boolean
+        next_offset:
+          type: [integer, "null"]
+
+    AITelemetrySummaryResponse:
+      type: object
+      required:
+        - window_days
+        - window_start
+        - window_end
+        - llm_totals
+        - mcp_totals
+        - budget_status
+        - open_waste_alerts_count
+        - daily_series
+        - llm_by_operation
+        - mcp_by_target
+        - generated_at
+      properties:
+        window_days:
+          type: integer
+        window_start:
+          type: string
+          format: date
+        window_end:
+          type: string
+          format: date
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        llm_totals:
+          type: object
+          additionalProperties: true
+        mcp_totals:
+          type: object
+          additionalProperties: true
+        budget_status:
+          type: object
+          additionalProperties: true
+        open_waste_alerts_count:
+          type: integer
+        daily_series:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        llm_by_operation:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        mcp_by_target:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        generated_at:
+          type: string
+          format: date-time

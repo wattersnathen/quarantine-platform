@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 )
 
 const (
@@ -224,6 +225,7 @@ STRICT RULES:
 
 	userPrompt := "Evaluate whether trigger_pr_files are semantically related to the failing spec in the untrusted EVIDENCE_JSON below.\n\n<EVIDENCE_JSON>\n" +
 		string(evidenceJSON) + "\n</EVIDENCE_JSON>"
+	promptVersion := telemetry.PromptVersionHash("pr_relevance_v1", systemInstruction)
 
 	payload := map[string]any{
 		"system_instruction": map[string]any{
@@ -272,7 +274,9 @@ STRICT RULES:
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-goog-api-key", c.apiKey)
 
+	startedAt := time.Now()
 	resp, err := c.httpClient.Do(req)
+	latencyMs := int(time.Since(startedAt).Milliseconds())
 	if err != nil {
 		return RelevanceVerdict{}, &RelevanceError{
 			Retryable: !errors.Is(err, context.Canceled) && !errors.Is(err, errBlockedRedirect) && !errors.Is(err, errSSRFBlocked),
@@ -303,6 +307,13 @@ STRICT RULES:
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata struct {
+			PromptTokenCount        int `json:"promptTokenCount"`
+			CachedContentTokenCount int `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+			TotalTokenCount         int `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
 		return RelevanceVerdict{}, &RelevanceError{Retryable: true, Message: "decode Gemini relevance response", Err: err}
@@ -336,11 +347,25 @@ STRICT RULES:
 		summary = "Semantic PR-diff relevance check completed."
 	}
 
+	usage := telemetry.LLMUsage{
+		Provider:          "gemini",
+		Model:             c.judgeModel,
+		PromptVersion:     promptVersion,
+		InputTokens:       parsed.UsageMetadata.PromptTokenCount,
+		CachedInputTokens: parsed.UsageMetadata.CachedContentTokenCount,
+		OutputTokens:      parsed.UsageMetadata.CandidatesTokenCount,
+		ThinkingTokens:    parsed.UsageMetadata.ThoughtsTokenCount,
+		TotalTokens:       parsed.UsageMetadata.TotalTokenCount,
+		LatencyMs:         latencyMs,
+		HTTPStatus:        http.StatusOK,
+	}.Normalize()
+
 	return RelevanceVerdict{
 		Verdict:    verdict,
 		Confidence: conf,
 		Summary:    summary,
 		Model:      c.judgeModel,
+		Usage:      usage,
 	}, nil
 }
 

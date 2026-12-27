@@ -526,6 +526,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "approval_request_expired", err.Error())
 	case errors.Is(err, quarantine.ErrExternalTenantAlreadyBound):
 		writeError(w, http.StatusConflict, "external_tenant_already_bound", err.Error())
+	case errors.Is(err, quarantine.ErrWasteAlertAlreadyResolved):
+		writeError(w, http.StatusConflict, "waste_alert_already_resolved", err.Error())
+	case errors.Is(err, quarantine.ErrMCPRateLimited):
+		writeError(w, http.StatusTooManyRequests, "mcp_rate_limited", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "job_queue_unavailable", err.Error())
 	case errors.Is(err, quarantine.ErrStorageUnconfigured):

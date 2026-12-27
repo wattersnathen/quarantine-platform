@@ -239,3 +239,39 @@ func TestResolve_AutoProposePolicyBoundsAndProvenance(t *testing.T) {
 		t.Fatalf("expected provenance=spec_override for auto_propose_enabled, got %+v", snap.Provenance["auto_propose_enabled"])
 	}
 }
+
+func TestResolve_AITelemetryBudgetsAndOrgHardCeiling(t *testing.T) {
+	orgRaw := []byte(`{
+		"hard_max_daily_agent_tokens": 500000,
+		"ai_monthly_token_budget": 1000000,
+		"ai_daily_cost_cap_usd": 12.5
+	}`)
+	repoRaw := []byte(`{
+		"mcp_daily_response_token_ceiling": 3000000,
+		"mcp_record_rate_limit_per_15m": 1,
+		"mcp_bundle_max_est_tokens": 120000,
+		"ai_auto_revoke_runaway_agent_token": true
+	}`)
+	snap := Resolve(orgRaw, "org:finops", repoRaw, "repo:web", nil)
+
+	if snap.Effective.MCPDailyResponseTokenCeiling != 500000 || snap.Provenance["mcp_daily_response_token_ceiling"].ClampedBy != "org_hard_limit" {
+		t.Fatalf("expected mcp_daily_response_token_ceiling clamped to 500000 by org_hard_limit, got %d (%+v)",
+			snap.Effective.MCPDailyResponseTokenCeiling, snap.Provenance["mcp_daily_response_token_ceiling"])
+	}
+	if snap.Effective.MCPRecordRateLimitPer15m != MinMCPRecordRateLimitPer15m {
+		t.Fatalf("expected mcp_record_rate_limit_per_15m clamped to %d, got %d", MinMCPRecordRateLimitPer15m, snap.Effective.MCPRecordRateLimitPer15m)
+	}
+	if snap.Effective.MCPBundleMaxEstTokens != MaxMCPBundleMaxEstTokens {
+		t.Fatalf("expected mcp_bundle_max_est_tokens clamped to %d, got %d", MaxMCPBundleMaxEstTokens, snap.Effective.MCPBundleMaxEstTokens)
+	}
+	if !snap.Effective.AIAutoRevokeRunawayAgentToken {
+		t.Fatalf("expected ai_auto_revoke_runaway_agent_token=true")
+	}
+	if snap.Effective.AIMonthlyTokenBudget != 1000000 || snap.Effective.AIDailyCostCapUSD != 12.5 {
+		t.Fatalf("unexpected AI budget fields: %+v", snap.Effective)
+	}
+
+	if _, err := ParseAndValidateYAML([]byte("hard_max_daily_agent_tokens: 50000\n"), "abc1234"); err == nil {
+		t.Fatalf("expected error for hard_max_daily_agent_tokens in repo quarantine.yaml")
+	}
+}

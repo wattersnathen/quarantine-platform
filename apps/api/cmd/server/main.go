@@ -22,6 +22,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/relevance"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -240,11 +241,47 @@ func main() {
 		logger.Warn("INTEGRATION_ENCRYPTION_KEY not set; per-tenant Slack/Jira credential endpoints will fail closed (503)")
 	}
 
+	// Configure optional low-cardinality Prometheus metrics & OTLP/HTTP trace exporter (Slice 6A).
+	promEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("PROMETHEUS_METRICS_ENABLED")), "true")
+	metricsToken := strings.TrimSpace(os.Getenv("METRICS_BEARER_TOKEN"))
+	var metricsReg *telemetry.MetricsRegistry
+	if promEnabled {
+		if metricsToken == "" {
+			logger.Error("PROMETHEUS_METRICS_ENABLED=true requires METRICS_BEARER_TOKEN (refusing to expose unauthenticated /metrics)")
+			os.Exit(1)
+		}
+		metricsReg = telemetry.NewMetricsRegistry()
+		logger.Info("low-cardinality Prometheus /metrics endpoint enabled")
+	}
+
+	var spanExporter telemetry.SpanExporter = telemetry.NoopSpanExporter{}
+	if otlpEndpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")); otlpEndpoint != "" {
+		allowLoopback := strings.EqualFold(strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ALLOW_INSECURE_LOOPBACK")), "true")
+		exp, err := telemetry.NewOTLPHTTPExporter(telemetry.OTLPConfig{
+			Endpoint:              otlpEndpoint,
+			Headers:               telemetry.ParseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")),
+			ServiceName:           strings.TrimSpace(os.Getenv("OTEL_SERVICE_NAME")),
+			AllowInsecureLoopback: allowLoopback,
+			Logger:                logger,
+		})
+		if err != nil {
+			logger.Error("invalid OTEL_EXPORTER_OTLP_ENDPOINT configuration", "error", err)
+			os.Exit(1)
+		}
+		spanExporter = exp
+		defer exp.Close()
+		logger.Info("OTLP/HTTP gen_ai.* and mcp.* span exporter enabled")
+	}
+
 	startWorkers := !strings.EqualFold(strings.TrimSpace(os.Getenv("RIVER_WORKERS_ENABLED")), "false")
 	qSvc := quarantine.NewService(pool)
 	qSvc.SetIntegrationCipher(integrationCipher)
 	qSvc.SetOwnershipClient(ownershipClient)
 	qSvc.SetPullRequestClient(prClient)
+	if metricsReg != nil {
+		qSvc.SetMetricsRegistry(metricsReg)
+	}
+	qSvc.SetSpanExporter(spanExporter)
 	riverClient, err := quarantine.NewRiverClient(pool, qSvc, dispatcher, quarantine.RiverConfig{
 		Schema:            db.RiverSchema,
 		StartWorkers:      startWorkers,
@@ -310,6 +347,10 @@ func main() {
 		GitHubGlobalWebhookSecret: strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET")),
 		OwnershipClient:           ownershipClient,
 		PullRequestClient:         prClient,
+		MetricsRegistry:           metricsReg,
+		SpanExporter:              spanExporter,
+		PrometheusMetricsEnabled:  promEnabled,
+		MetricsBearerToken:        strings.TrimSpace(os.Getenv("METRICS_BEARER_TOKEN")),
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string

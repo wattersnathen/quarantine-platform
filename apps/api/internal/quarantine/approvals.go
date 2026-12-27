@@ -1043,49 +1043,146 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		"status": "unconfigured",
 	}
 	if relevance.RelevanceJudgeConfigured(w.judge) {
-		relVerdict, relErr := w.judge.Evaluate(ctx, relevance.RelevanceInput{
-			SpecCanonicalName: evalCtx.CanonicalName,
-			SpecFilePath:      evalCtx.FilePath,
-			Suite:             evalCtx.Suite,
-			VariantKey:        evalCtx.VariantKey,
-			ErrorType:         fp.ErrorType,
-			NormalizedMessage: fp.NormalizedMessage,
-			FailedLocator:     fp.FailedLocator,
-			StackAnchor:       fp.StackAnchor,
-			TriggerPRNumber:   triggerPR,
-			TriggerPRFiles:    triggerOverlap.CheckedPRFiles,
-			DistinctPRCount:   len(cleanPRRecords),
-		})
-		if relErr != nil {
-			if ctx.Err() != nil {
-				return relErr
+		repoIDForTel := evalCtx.RepoID
+		llmBlocked := false
+		blockReason := ""
+		if w.svc != nil {
+			cbRes, cbErr := w.svc.CheckLLMBudgetAndCircuitBreaker(tenantCtx, &repoIDForTel)
+			if cbErr != nil {
+				if w.logger != nil {
+					w.logger.Warn("AI budget circuit-breaker check failed in proposal worker", "org_id", job.Args.OrgID, "error", cbErr)
+				}
+			} else if !cbRes.Allowed {
+				llmBlocked = true
+				blockReason = cbRes.Reason
 			}
-			if relevance.IsRetryable(relErr) && job.Attempt < job.MaxAttempts {
-				return relErr
-			}
+		}
+		if llmBlocked {
+			// Fail closed consistently with semantic_judge_unavailable when a semantic judge is configured
+			// and circuit-broken; CI ingestion remains 100% unaffected (Invariants #11/#12/#17).
 			semanticEvidence = map[string]any{
-				"status": "error",
+				"status": "circuit_broken",
+				"reason": blockReason,
 				"model":  w.judge.Model(),
 			}
-			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_judge_unavailable", evaluatedPRs, semanticEvidence)
-		}
+			if w.svc != nil {
+				if telErr := w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+					RepoID:        &repoIDForTel,
+					Provider:      "circuit_breaker",
+					Model:         w.judge.Model(),
+					Operation:     "pr_relevance_judge",
+					RetryAttempt:  job.Attempt,
+					ErrorCode:     blockReason,
+					CircuitBroken: true,
+				}); telErr != nil && w.logger != nil {
+					w.logger.Warn("failed to record circuit-broken relevance judge telemetry", "org_id", job.Args.OrgID, "error", telErr)
+				}
+			}
+			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_judge_circuit_broken", evaluatedPRs, semanticEvidence)
+		} else {
+			relStart := time.Now()
+			relVerdict, relErr := w.judge.Evaluate(ctx, relevance.RelevanceInput{
+				SpecCanonicalName: evalCtx.CanonicalName,
+				SpecFilePath:      evalCtx.FilePath,
+				Suite:             evalCtx.Suite,
+				VariantKey:        evalCtx.VariantKey,
+				ErrorType:         fp.ErrorType,
+				NormalizedMessage: fp.NormalizedMessage,
+				FailedLocator:     fp.FailedLocator,
+				StackAnchor:       fp.StackAnchor,
+				TriggerPRNumber:   triggerPR,
+				TriggerPRFiles:    triggerOverlap.CheckedPRFiles,
+				DistinctPRCount:   len(cleanPRRecords),
+			})
+			relLatMs := int(time.Since(relStart).Milliseconds())
+			if w.svc != nil {
+				if relErr != nil {
+					var re *relevance.RelevanceError
+					httpStatus := 500
+					errCode := "relevance_error"
+					if errors.As(relErr, &re) && re.StatusCode > 0 {
+						httpStatus = re.StatusCode
+						errCode = fmt.Sprintf("http_%d", re.StatusCode)
+					}
+					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+						RepoID:       &repoIDForTel,
+						Provider:     "gemini",
+						Model:        w.judge.Model(),
+						Operation:    "pr_relevance_judge",
+						LatencyMs:    relLatMs,
+						HTTPStatus:   httpStatus,
+						RetryAttempt: job.Attempt,
+						ErrorCode:    errCode,
+					})
+				} else {
+					u := relVerdict.Usage
+					if strings.TrimSpace(u.Provider) == "" {
+						u.Provider = "gemini"
+					}
+					if strings.TrimSpace(u.Model) == "" {
+						u.Model = relVerdict.Model
+						if strings.TrimSpace(u.Model) == "" {
+							u.Model = w.judge.Model()
+						}
+					}
+					if u.LatencyMs <= 0 {
+						u.LatencyMs = relLatMs
+					}
+					if u.HTTPStatus <= 0 {
+						u.HTTPStatus = 200
+					}
+					confCopy := relVerdict.Confidence
+					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+						RepoID:                 &repoIDForTel,
+						Provider:               u.Provider,
+						Model:                  u.Model,
+						PromptVersion:          u.PromptVersion,
+						Operation:              "pr_relevance_judge",
+						InputTokens:            u.InputTokens,
+						CachedInputTokens:      u.CachedInputTokens,
+						OutputTokens:           u.OutputTokens,
+						ThinkingTokens:         u.ThinkingTokens,
+						TotalTokens:            u.TotalTokens,
+						LatencyMs:              u.LatencyMs,
+						HTTPStatus:             u.HTTPStatus,
+						RetryAttempt:           job.Attempt,
+						EstimatedCostUSDMicros: u.EstimatedCostUSDMicros,
+						OutcomeVerdict:         string(relVerdict.Verdict),
+						Confidence:             &confCopy,
+					})
+				}
+			}
+			if relErr != nil {
+				if ctx.Err() != nil {
+					return relErr
+				}
+				if relevance.IsRetryable(relErr) && job.Attempt < job.MaxAttempts {
+					return relErr
+				}
+				semanticEvidence = map[string]any{
+					"status": "error",
+					"model":  w.judge.Model(),
+				}
+				return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_judge_unavailable", evaluatedPRs, semanticEvidence)
+			}
 
-		semanticEvidence = map[string]any{
-			"status":     "evaluated",
-			"model":      relVerdict.Model,
-			"verdict":    relVerdict.Verdict,
-			"confidence": relVerdict.Confidence,
-			"summary":    relVerdict.Summary,
-		}
-		switch relVerdict.Verdict {
-		case relevance.VerdictLikelyRelated:
-			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_relevance_related", evaluatedPRs, semanticEvidence)
-		case relevance.VerdictUnrelated:
-			if relVerdict.Confidence < relevance.DefaultSemanticUnrelatedConfidence {
+			semanticEvidence = map[string]any{
+				"status":     "evaluated",
+				"model":      relVerdict.Model,
+				"verdict":    relVerdict.Verdict,
+				"confidence": relVerdict.Confidence,
+				"summary":    relVerdict.Summary,
+			}
+			switch relVerdict.Verdict {
+			case relevance.VerdictLikelyRelated:
+				return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_relevance_related", evaluatedPRs, semanticEvidence)
+			case relevance.VerdictUnrelated:
+				if relVerdict.Confidence < relevance.DefaultSemanticUnrelatedConfidence {
+					return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_relevance_uncertain", evaluatedPRs, semanticEvidence)
+				}
+			default:
 				return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_relevance_uncertain", evaluatedPRs, semanticEvidence)
 			}
-		default:
-			return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_relevance_uncertain", evaluatedPRs, semanticEvidence)
 		}
 	}
 

@@ -33,9 +33,27 @@ type RepoActiveQuarantinesDTO struct {
 	GeneratedAt        time.Time             `json:"generated_at"`
 }
 
+// HumanOverrideContextDTO exposes prior human rejection/override decisions on a quarantine record
+// so /mcp agents immediately understand why a human rejected a proposal instead of looping.
+type HumanOverrideContextDTO struct {
+	Decision        string     `json:"decision"`
+	RequestType     string     `json:"request_type"`
+	DecidedByUser   string     `json:"decided_by_user"`
+	DecisionSurface string     `json:"decision_surface"`
+	Reason          string     `json:"reason"`
+	DecidedAt       *time.Time `json:"decided_at,omitempty"`
+	Guidance        string     `json:"guidance"`
+}
+
 // QuarantineDiagnosticBundleDTO is returned by MCP resource quarantine://records/{id}/bundle.
 type QuarantineDiagnosticBundleDTO struct {
 	UntrustedDataNotice string                            `json:"untrusted_data_notice"`
+	DetailLevel         string                            `json:"detail_level"`
+	ETag                string                            `json:"etag"`
+	BundleVersion       string                            `json:"bundle_version"`
+	Compacted           bool                              `json:"compacted"`
+	EstimatedTokens     int                               `json:"estimated_tokens"`
+	HumanOverride       *HumanOverrideContextDTO          `json:"human_override,omitempty"`
 	Quarantine          QuarantineDetailDTO               `json:"quarantine"`
 	RepoGithubFullName  string                            `json:"repo_github_full_name"`
 	RecentResults       []SpecRunResult                   `json:"recent_results"`
@@ -170,139 +188,7 @@ func (s *Service) GetRepoActiveQuarantines(ctx context.Context, repoRef string) 
 // (spec, failure signatures, recent run results with logs/stacks/diagnostic_context, presigned Playwright
 // trace/screenshot download URLs, drift history, reruns, and approvals) through WithTenantTx.
 func (s *Service) GetQuarantineDiagnosticBundle(ctx context.Context, recordID uuid.UUID) (QuarantineDiagnosticBundleDTO, error) {
-	tc, ok := tenant.FromContext(ctx)
-	if !ok {
-		return QuarantineDiagnosticBundleDTO{}, tenant.ErrMissingTenantContext
-	}
-	if !tc.AllowsQuarantineRecord(recordID) {
-		return QuarantineDiagnosticBundleDTO{}, ErrRecordScopeMismatch
-	}
-
-	detail, err := s.GetQuarantineDetail(ctx, recordID)
-	if err != nil {
-		return QuarantineDiagnosticBundleDTO{}, err
-	}
-
-	var (
-		repoFullName  string
-		recentResults []SpecRunResult
-	)
-	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		repo, rErr := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
-			OrgID: tc.OrgID,
-			ID:    detail.RepoID,
-		})
-		if rErr != nil {
-			if errors.Is(rErr, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			return rErr
-		}
-		repoFullName = repo.GithubFullName
-
-		if strings.TrimSpace(detail.VariantKey) == "*" {
-			wRows, qErr := q.ListRecentResultsByWildcardSpec(ctx, sqlcdb.ListRecentResultsByWildcardSpecParams{
-				OrgID:         tc.OrgID,
-				RepoID:        detail.RepoID,
-				Suite:         detail.Suite,
-				FilePath:      detail.FilePath,
-				CanonicalName: detail.CanonicalName,
-				Limit:         10,
-			})
-			if qErr != nil {
-				return qErr
-			}
-			recentResults = make([]SpecRunResult, 0, len(wRows))
-			for _, r := range wRows {
-				recentResults = append(recentResults, toSpecRunResult(sqlcdb.ListRecentResultsBySpecIDRow(r)))
-			}
-		} else {
-			resRows, qErr := q.ListRecentResultsBySpecID(ctx, sqlcdb.ListRecentResultsBySpecIDParams{
-				OrgID:      tc.OrgID,
-				TestSpecID: detail.TestSpecID,
-				Limit:      10,
-			})
-			if qErr != nil {
-				return qErr
-			}
-			recentResults = make([]SpecRunResult, 0, len(resRows))
-			for _, r := range resRows {
-				recentResults = append(recentResults, toSpecRunResult(r))
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return QuarantineDiagnosticBundleDTO{}, err
-	}
-
-	driftIncidents, err := s.ListDriftIncidentsByQuarantine(ctx, recordID)
-	if err != nil {
-		return QuarantineDiagnosticBundleDTO{}, err
-	}
-	if driftIncidents == nil {
-		driftIncidents = []DriftIncidentSummaryDTO{}
-	}
-
-	reruns, err := s.ListRerunsByQuarantine(ctx, recordID)
-	if err != nil {
-		return QuarantineDiagnosticBundleDTO{}, err
-	}
-	if reruns == nil {
-		reruns = []RerunJobDTO{}
-	}
-
-	approvals, err := s.ListApprovalsByQuarantine(ctx, recordID)
-	if err != nil {
-		return QuarantineDiagnosticBundleDTO{}, err
-	}
-	if approvals == nil {
-		approvals = []ApprovalRequestDTO{}
-	}
-
-	// Mint short-lived presigned SigV4 GET download URLs for attached artifacts (if storage is configured).
-	presigned := make([]PresignArtifactDownloadResponse, 0)
-	seenArt := make(map[uuid.UUID]bool)
-	for _, rr := range recentResults {
-		for _, att := range rr.ArtifactURLs {
-			if len(presigned) >= maxBundleArtifacts {
-				break
-			}
-			artIDStr := strings.TrimSpace(att.ArtifactID)
-			if artIDStr == "" {
-				continue
-			}
-			artID, parseErr := uuid.Parse(artIDStr)
-			if parseErr != nil || seenArt[artID] {
-				continue
-			}
-			seenArt[artID] = true
-			dl, dlErr := s.GetArtifactDownloadURL(ctx, artID)
-			if dlErr != nil {
-				if errors.Is(dlErr, ErrStorageUnconfigured) {
-					// Storage optional; omit presigned URLs cleanly.
-					break
-				}
-				continue
-			}
-			presigned = append(presigned, dl)
-		}
-		if len(presigned) >= maxBundleArtifacts {
-			break
-		}
-	}
-
-	return QuarantineDiagnosticBundleDTO{
-		UntrustedDataNotice: bundleUntrustedNotice,
-		Quarantine:          detail,
-		RepoGithubFullName:  repoFullName,
-		RecentResults:       recentResults,
-		PresignedArtifacts:  presigned,
-		DriftIncidents:      driftIncidents,
-		Reruns:              reruns,
-		Approvals:           approvals,
-		GeneratedAt:         time.Now().UTC(),
-	}, nil
+	return s.GetQuarantineDiagnosticBundleWithDetail(ctx, recordID, "full")
 }
 
 // SubmitDriftDiagnosis lets a tenant's human engineer or diagnostic agent record root-cause
