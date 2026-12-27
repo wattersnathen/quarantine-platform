@@ -10,6 +10,7 @@ const ALL_SCOPES = [
   { id: 'runs:ingest', label: 'runs:ingest (CI uploads)' },
   { id: 'quarantine:read', label: 'quarantine:read (manifests & queue)' },
   { id: 'repos:read', label: 'repos:read (effective policy)' },
+  { id: 'repos:write', label: 'repos:write (policy & integrations, human-only)' },
   { id: 'quarantine:propose', label: 'quarantine:propose (proposals)' },
   { id: 'quarantine:approve', label: 'quarantine:approve (human-only)' },
 ];
@@ -108,7 +109,12 @@ export function SettingsView() {
     onError: (err) => setFormError(err instanceof Error ? err.message : 'Failed to revoke key'),
   });
 
+  const isScopeDisabled = (actor: 'ci' | 'agent' | 'user', scope: string) =>
+    (actor === 'agent' && scope === 'quarantine:approve') ||
+    (actor !== 'user' && scope === 'repos:write');
+
   const toggleScope = (scope: string) => {
+    if (isScopeDisabled(actorType, scope)) return;
     setScopes((prev) =>
       prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope],
     );
@@ -116,10 +122,8 @@ export function SettingsView() {
 
   const handleActorTypeChange = (next: 'ci' | 'agent' | 'user') => {
     setActorType(next);
-    // Invariant #15: agents may never hold quarantine:approve.
-    if (next === 'agent') {
-      setScopes((prev) => prev.filter((s) => s !== 'quarantine:approve'));
-    }
+    // Invariant #15: agents may never hold quarantine:approve; repos:write is human-only.
+    setScopes((prev) => prev.filter((s) => !isScopeDisabled(next, s)));
   };
 
   const ghaSnippet = `- name: Run Playwright Tests with Quarantine Guard
@@ -437,7 +441,7 @@ export function SettingsView() {
 
           <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
             {ALL_SCOPES.map((s) => {
-              const disabled = actorType === 'agent' && s.id === 'quarantine:approve';
+              const disabled = isScopeDisabled(actorType, s.id);
               return (
                 <label
                   key={s.id}
