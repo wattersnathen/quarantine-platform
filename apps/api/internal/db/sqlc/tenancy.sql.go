@@ -167,6 +167,36 @@ func (q *Queries) GetOrganizationByID(ctx context.Context, id uuid.UUID) (Organi
 	return i, err
 }
 
+const getRepositoryByFullName = `-- name: GetRepositoryByFullName :one
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
+FROM repositories
+WHERE org_id = $1 AND lower(github_full_name) = lower($2)
+`
+
+type GetRepositoryByFullNameParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	Lower string    `json:"lower"`
+}
+
+func (q *Queries) GetRepositoryByFullName(ctx context.Context, arg GetRepositoryByFullNameParams) (Repository, error) {
+	row := q.db.QueryRow(ctx, getRepositoryByFullName, arg.OrgID, arg.Lower)
+	var i Repository
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.GithubFullName,
+		&i.GithubInstallationID,
+		&i.PolicyConfig,
+		&i.CreatedAt,
+		&i.DefaultBranch,
+		&i.RerunWorkflowFile,
+		&i.QuarantineYamlSha,
+		&i.QuarantineYamlSyncedAt,
+		&i.QuarantineYamlError,
+	)
+	return i, err
+}
+
 const getRepositoryByID = `-- name: GetRepositoryByID :one
 SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 FROM repositories

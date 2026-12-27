@@ -1325,6 +1325,125 @@ func (q *Queries) ListRecentResultsBySpecID(ctx context.Context, arg ListRecentR
 	return items, nil
 }
 
+const listRecentResultsByWildcardSpec = `-- name: ListRecentResultsByWildcardSpec :many
+SELECT
+    trr.id,
+    trr.test_run_id,
+    trr.test_spec_id,
+    trr.raw_outcome,
+    trr.effective_outcome,
+    trr.structural_hash,
+    trr.error_type,
+    trr.error_message,
+    trr.stack_trace,
+    trr.failed_locator,
+    trr.artifact_urls,
+    trr.diagnostic_context,
+    trr.duration_ms,
+    trr.retry_count,
+    trr.created_at,
+    tr.run_type,
+    tr.github_run_id,
+    tr.branch,
+    tr.commit_sha,
+    tr.pr_number,
+    tr.ci_verdict
+FROM test_run_results trr
+JOIN test_runs tr
+  ON tr.org_id = trr.org_id AND tr.id = trr.test_run_id
+JOIN test_specs ts
+  ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
+WHERE trr.org_id = $1
+  AND ts.repo_id = $2
+  AND ts.suite = $3
+  AND ts.file_path = $4
+  AND ts.canonical_name = $5
+ORDER BY trr.created_at DESC
+LIMIT $6
+`
+
+type ListRecentResultsByWildcardSpecParams struct {
+	OrgID         uuid.UUID `json:"org_id"`
+	RepoID        uuid.UUID `json:"repo_id"`
+	Suite         string    `json:"suite"`
+	FilePath      string    `json:"file_path"`
+	CanonicalName string    `json:"canonical_name"`
+	Limit         int32     `json:"limit"`
+}
+
+type ListRecentResultsByWildcardSpecRow struct {
+	ID                uuid.UUID   `json:"id"`
+	TestRunID         uuid.UUID   `json:"test_run_id"`
+	TestSpecID        uuid.UUID   `json:"test_spec_id"`
+	RawOutcome        string      `json:"raw_outcome"`
+	EffectiveOutcome  string      `json:"effective_outcome"`
+	StructuralHash    pgtype.Text `json:"structural_hash"`
+	ErrorType         string      `json:"error_type"`
+	ErrorMessage      string      `json:"error_message"`
+	StackTrace        string      `json:"stack_trace"`
+	FailedLocator     string      `json:"failed_locator"`
+	ArtifactUrls      []byte      `json:"artifact_urls"`
+	DiagnosticContext []byte      `json:"diagnostic_context"`
+	DurationMs        int32       `json:"duration_ms"`
+	RetryCount        int32       `json:"retry_count"`
+	CreatedAt         time.Time   `json:"created_at"`
+	RunType           string      `json:"run_type"`
+	GithubRunID       pgtype.Text `json:"github_run_id"`
+	Branch            string      `json:"branch"`
+	CommitSha         string      `json:"commit_sha"`
+	PrNumber          pgtype.Int4 `json:"pr_number"`
+	CiVerdict         string      `json:"ci_verdict"`
+}
+
+func (q *Queries) ListRecentResultsByWildcardSpec(ctx context.Context, arg ListRecentResultsByWildcardSpecParams) ([]ListRecentResultsByWildcardSpecRow, error) {
+	rows, err := q.db.Query(ctx, listRecentResultsByWildcardSpec,
+		arg.OrgID,
+		arg.RepoID,
+		arg.Suite,
+		arg.FilePath,
+		arg.CanonicalName,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentResultsByWildcardSpecRow{}
+	for rows.Next() {
+		var i ListRecentResultsByWildcardSpecRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TestRunID,
+			&i.TestSpecID,
+			&i.RawOutcome,
+			&i.EffectiveOutcome,
+			&i.StructuralHash,
+			&i.ErrorType,
+			&i.ErrorMessage,
+			&i.StackTrace,
+			&i.FailedLocator,
+			&i.ArtifactUrls,
+			&i.DiagnosticContext,
+			&i.DurationMs,
+			&i.RetryCount,
+			&i.CreatedAt,
+			&i.RunType,
+			&i.GithubRunID,
+			&i.Branch,
+			&i.CommitSha,
+			&i.PrNumber,
+			&i.CiVerdict,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRepoQuarantineManifest = `-- name: ListRepoQuarantineManifest :many
 SELECT
     qr.id AS quarantine_record_id,

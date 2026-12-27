@@ -238,6 +238,9 @@ func (s *Service) ListRepoRenames(ctx context.Context, repoID uuid.UUID, limit i
 	if !ok {
 		return nil, tenant.ErrMissingTenantContext
 	}
+	if tc.IsRecordScoped() {
+		return nil, ErrRecordScopeMismatch
+	}
 	if !tc.AllowsRepo(repoID) {
 		return nil, ErrRepoScopeMismatch
 	}

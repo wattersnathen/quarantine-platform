@@ -58,6 +58,9 @@ func TestAppUserHasNoBypassRLSAndTablesEnforceForceRLS(t *testing.T) {
 		"test_spec_renames",
 		"analytics_daily_repo_metrics",
 		"approval_requests",
+		"agent_webhooks",
+		"agent_webhook_deliveries",
+		"agent_scoped_tokens",
 	}
 	for _, table := range expectedTables {
 		var rlsEnabled, forceRLS bool
@@ -77,7 +80,7 @@ func TestAppUserHasNoBypassRLSAndTablesEnforceForceRLS(t *testing.T) {
 	}
 
 	// Invariant #10 DB-level defense: app_user must NOT have DELETE privilege on quarantine history or audit tables.
-	for _, immutableTable := range []string{"quarantine_records", "domain_events", "quarantine_manifest_snapshots", "rerun_jobs", "drift_incidents", "artifacts", "external_tickets", "processed_webhook_events", "test_spec_renames", "analytics_daily_repo_metrics", "approval_requests"} {
+	for _, immutableTable := range []string{"quarantine_records", "domain_events", "quarantine_manifest_snapshots", "rerun_jobs", "drift_incidents", "artifacts", "external_tickets", "processed_webhook_events", "test_spec_renames", "analytics_daily_repo_metrics", "approval_requests", "agent_webhook_deliveries", "agent_scoped_tokens"} {
 		var canDelete bool
 		if err := sharedEnv.appPool.QueryRow(
 			ctx,

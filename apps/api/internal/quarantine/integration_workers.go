@@ -174,34 +174,38 @@ func enqueueIntegrationNotificationsTx(
 			OrgID:    orgID,
 			Provider: IntegrationProviderJira,
 		})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
-			}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		// Reserve PENDING external_tickets row bound to the active Jira site atomically with
-		// create_ticket enqueue so concurrent add_comment jobs observe PENDING and snooze cleanly.
-		if jiraAction == JiraActionCreateTicket {
-			if _, err := q.UpsertPendingExternalTicket(ctx, sqlcdb.UpsertPendingExternalTicketParams{
+		if err == nil {
+			// Reserve PENDING external_tickets row bound to the active Jira site atomically with
+			// create_ticket enqueue so concurrent add_comment jobs observe PENDING and snooze cleanly.
+			if jiraAction == JiraActionCreateTicket {
+				if _, err := q.UpsertPendingExternalTicket(ctx, sqlcdb.UpsertPendingExternalTicketParams{
+					OrgID:              orgID,
+					QuarantineRecordID: in.RecordID,
+					Provider:           IntegrationProviderJira,
+					ExternalTenantID:   siteRow.ExternalTenantID,
+					SiteBaseUrl:        siteRow.BaseUrl,
+				}); err != nil {
+					return fmt.Errorf("reserve pending external_ticket: %w", err)
+				}
+			}
+			if _, err := jobs.InsertTx(ctx, tx, JiraSyncArgs{
 				OrgID:              orgID,
 				QuarantineRecordID: in.RecordID,
-				Provider:           IntegrationProviderJira,
-				ExternalTenantID:   siteRow.ExternalTenantID,
-				SiteBaseUrl:        siteRow.BaseUrl,
-			}); err != nil {
-				return fmt.Errorf("reserve pending external_ticket: %w", err)
+				Action:             jiraAction,
+				Comment:            jiraComment,
+				IdempotencyKey:     jiraIdem,
+			}, nil); err != nil {
+				return fmt.Errorf("enqueue jira.sync job: %w", err)
 			}
 		}
-		if _, err := jobs.InsertTx(ctx, tx, JiraSyncArgs{
-			OrgID:              orgID,
-			QuarantineRecordID: in.RecordID,
-			Action:             jiraAction,
-			Comment:            jiraComment,
-			IdempotencyKey:     jiraIdem,
-		}, nil); err != nil {
-			return fmt.Errorf("enqueue jira.sync job: %w", err)
-		}
+	}
+
+	// Signed outbound agent webhooks on drift detection and SLA breach escalations (Slice 4B).
+	if err := enqueueAgentWebhooksTx(ctx, q, tx, jobs, orgID, in, idem); err != nil {
+		return err
 	}
 
 	return nil
@@ -1018,7 +1022,7 @@ func (w *JiraSyncWorker) recordSyncError(
 var (
 	reAuthSchemeToken = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	reJWTToken        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	rePrefixedSecret  = regexp.MustCompile(`\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|qtk_live_[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b`)
+	rePrefixedSecret  = regexp.MustCompile(`\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|qtk_live_[A-Za-z0-9_-]{10,}|qtk_agt_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b`)
 	// Matches both unquoted (password=secret, cookie: abc) and quoted JSON/YAML keys and values
 	// ({"password":"secret"}, {'api_key': 'xyz'}).
 	reQuotedKVSecret = regexp.MustCompile(`(?i)(["'])(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|set-cookie)(["'])\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)

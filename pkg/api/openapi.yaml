@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.11.0
-  description: Multi-tenant Test Automation Quarantine Platform REST API (Slice 4A — PR-Diff Relevance & Built-In Proposal Worker).
+  version: 0.12.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 4B — Tenant-Scoped Go MCP Server & Signed Outbound Agent Webhooks).
 servers:
   - url: http://localhost:8080
 security:
@@ -1532,12 +1532,262 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /mcp:
+    post:
+      summary: Tenant-scoped Go MCP Server (Streamable HTTP JSON-RPC 2.0, stateless per-request auth)
+      description: |
+        Model Context Protocol (MCP) Streamable HTTP endpoint reusing standard auth middleware,
+        PostgreSQL FORCE ROW LEVEL SECURITY (`WithTenantTx`), and Go domain services (Invariant #18).
+        Supports persistent agent/user API keys (`qtk_live_...`), Clerk JWTs, and short-lived
+        single-record agent bearer tokens (`qtk_agt_...`).
+
+        Resources (`quarantine:read`):
+        - `quarantine://repos/{repo}/active`
+        - `quarantine://records/{id}/bundle`
+
+        Tools (`quarantine:propose` or `quarantine:approve`; agents can NEVER self-approve):
+        - `propose_quarantine`
+        - `submit_drift_diagnosis`
+        - `trigger_diagnostic_rerun`
+        - `link_remediation_pr`
+        - `request_unquarantine`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: MCP JSON-RPC 2.0 response payload
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "202":
+          description: Accepted (JSON-RPC notification with no response body)
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          description: Request body exceeds 1 MiB MCP payload limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/agent-webhooks:
+    get:
+      summary: List configured outbound agent webhooks in the authenticated organization
+      parameters:
+        - name: repo_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Outbound agent webhooks (signing secrets are never returned)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AgentWebhook"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      summary: Register a signed outbound agent webhook subscription (org-wide human approver only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAgentWebhookRequest"
+      responses:
+        "201":
+          description: Created agent webhook (plaintext signing_secret returned once)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateAgentWebhookResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/agent-webhooks/{id}:
+    get:
+      summary: Fetch a single outbound agent webhook configuration
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Outbound agent webhook metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentWebhook"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      summary: Update an outbound agent webhook configuration (org-wide human approver only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAgentWebhookRequest"
+      responses:
+        "200":
+          description: Updated agent webhook metadata (signing_secret included only when rotated)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateAgentWebhookResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete an outbound agent webhook subscription (preserves delivery audit logs)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Deleted
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/dispatch-agent:
+    post:
+      summary: Manually dispatch external coding agent webhooks for a quarantine record (human user only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DispatchAgentRequest"
+      responses:
+        "202":
+          description: Agent webhook deliveries enqueued asynchronously via River
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchAgentResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/quarantines/{id}/agent-deliveries:
+    get:
+      summary: List outbound agent webhook deliveries for a quarantine record
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Delivery audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AgentWebhookDelivery"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
 components:
   securitySchemes:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Scoped API key (qtk_live_...) or Clerk JWT
+      description: Scoped API key (qtk_live_...), short-lived single-record agent token (qtk_agt_...), or Clerk JWT
 
   responses:
     BadRequest:
@@ -3653,3 +3903,218 @@ components:
           $ref: "#/components/schemas/ApprovalRequest"
         detail:
           $ref: "#/components/schemas/QuarantineDetail"
+
+    AgentWebhookEventType:
+      type: string
+      enum:
+        - quarantine.drift.detected
+        - quarantine.sla.breached
+        - agent.dispatch.manual
+
+    AgentWebhook:
+      type: object
+      required:
+        - id
+        - org_id
+        - name
+        - endpoint_url
+        - subscribed_events
+        - token_ttl_minutes
+        - enabled
+        - signing_secret_configured
+        - created_by_actor
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+        endpoint_url:
+          type: string
+          format: uri
+        subscribed_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWebhookEventType"
+        token_ttl_minutes:
+          type: integer
+          minimum: 5
+          maximum: 240
+        enabled:
+          type: boolean
+        signing_secret_configured:
+          type: boolean
+        created_by_actor:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateAgentWebhookRequest:
+      type: object
+      required: [name, endpoint_url]
+      properties:
+        name:
+          type: string
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        endpoint_url:
+          type: string
+          format: uri
+        signing_secret:
+          type: string
+          description: Optional custom HMAC signing secret (>=16 chars); auto-generated if omitted
+        subscribed_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWebhookEventType"
+        token_ttl_minutes:
+          type: integer
+          minimum: 5
+          maximum: 240
+          default: 60
+        enabled:
+          type: boolean
+          default: true
+
+    CreateAgentWebhookResponse:
+      type: object
+      required: [webhook, signing_secret]
+      properties:
+        webhook:
+          $ref: "#/components/schemas/AgentWebhook"
+        signing_secret:
+          type: string
+          description: One-time plaintext HMAC signing secret for verifying X-Quarantine-Signature
+
+    UpdateAgentWebhookRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        endpoint_url:
+          type: string
+          format: uri
+        signing_secret:
+          type: string
+          description: Optional replacement HMAC signing secret (>=16 chars); required when changing endpoint_url
+        rotate_signing_secret:
+          type: boolean
+        subscribed_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWebhookEventType"
+        token_ttl_minutes:
+          type: integer
+          minimum: 5
+          maximum: 240
+        enabled:
+          type: boolean
+
+    UpdateAgentWebhookResponse:
+      type: object
+      required: [webhook]
+      properties:
+        webhook:
+          $ref: "#/components/schemas/AgentWebhook"
+        signing_secret:
+          type: string
+          description: Included once only when rotated or replaced
+
+    DispatchAgentRequest:
+      type: object
+      properties:
+        webhook_id:
+          type: [string, "null"]
+          format: uuid
+        drift_incident_id:
+          type: [string, "null"]
+          format: uuid
+        reason:
+          type: string
+
+    AgentWebhookDelivery:
+      type: object
+      required:
+        - id
+        - org_id
+        - webhook_name
+        - endpoint_url
+        - quarantine_record_id
+        - repo_id
+        - event_type
+        - idempotency_key
+        - status
+        - attempt_count
+        - last_error
+        - triggered_by_actor
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        webhook_id:
+          type: [string, "null"]
+          format: uuid
+        webhook_name:
+          type: string
+        endpoint_url:
+          type: string
+        quarantine_record_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        event_type:
+          $ref: "#/components/schemas/AgentWebhookEventType"
+        idempotency_key:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, DELIVERED, FAILED]
+        attempt_count:
+          type: integer
+        http_status:
+          type: [integer, "null"]
+        last_error:
+          type: string
+        triggered_by_actor:
+          type: string
+        delivered_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    DispatchAgentResponse:
+      type: object
+      required: [deliveries]
+      properties:
+        deliveries:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentWebhookDelivery"

@@ -113,6 +113,9 @@ func TestValidateTransition_AgentGovernanceBoundaries(t *testing.T) {
 	blockedForAgent := [][2]State{
 		{StateHealthy, StateQuarantined},
 		{StateProposedQuarantine, StateQuarantined},
+		{StateQuarantined, StateDriftDetected},
+		{StateCandidateRecovery, StateDriftDetected},
+		{StateProposedUnquarantine, StateDriftDetected},
 		{StateCandidateRecovery, StateProposedUnquarantine},
 		{StateProposedUnquarantine, StateHealthy},
 		{StateDiagnosing, StateRegressionEscalated},

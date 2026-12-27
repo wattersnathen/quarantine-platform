@@ -101,6 +101,9 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) (ListSp
 	if !ok {
 		return ListSpecsPage{}, tenant.ErrMissingTenantContext
 	}
+	if tc.IsRecordScoped() {
+		return ListSpecsPage{}, ErrRecordScopeMismatch
+	}
 
 	repoFilter := filter.RepoID
 	if tc.RepoID != nil {
@@ -207,6 +210,9 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 	if !ok {
 		return TestSpecDetail{}, tenant.ErrMissingTenantContext
 	}
+	if tc.IsRecordScoped() {
+		return TestSpecDetail{}, ErrRecordScopeMismatch
+	}
 
 	var detail TestSpecDetail
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
@@ -258,44 +264,7 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 
 		results := make([]SpecRunResult, 0, len(resRows))
 		for _, rr := range resRows {
-			artifactList := []report.AttachmentRef{}
-			if len(rr.ArtifactUrls) > 0 {
-				var decoded []report.AttachmentRef
-				if jsonErr := json.Unmarshal(rr.ArtifactUrls, &decoded); jsonErr == nil && decoded != nil {
-					artifactList = decoded
-				}
-			}
-			diagCtx := map[string]any{}
-			if len(rr.DiagnosticContext) > 0 {
-				var decoded map[string]any
-				if jsonErr := json.Unmarshal(rr.DiagnosticContext, &decoded); jsonErr == nil && decoded != nil {
-					diagCtx = decoded
-				}
-			}
-
-			results = append(results, SpecRunResult{
-				ID:                rr.ID,
-				TestRunID:         rr.TestRunID,
-				TestSpecID:        rr.TestSpecID,
-				RawOutcome:        rr.RawOutcome,
-				EffectiveOutcome:  rr.EffectiveOutcome,
-				StructuralHash:    pgTextPtr(rr.StructuralHash),
-				ErrorType:         rr.ErrorType,
-				ErrorMessage:      rr.ErrorMessage,
-				StackTrace:        rr.StackTrace,
-				FailedLocator:     rr.FailedLocator,
-				ArtifactURLs:      artifactList,
-				DiagnosticContext: diagCtx,
-				DurationMs:        rr.DurationMs,
-				RetryCount:        rr.RetryCount,
-				RunType:           rr.RunType,
-				GithubRunID:       pgTextPtr(rr.GithubRunID),
-				Branch:            rr.Branch,
-				CommitSHA:         rr.CommitSha,
-				PRNumber:          pgInt4Ptr(rr.PrNumber),
-				CIVerdict:         rr.CiVerdict,
-				CreatedAt:         rr.CreatedAt,
-			})
+			results = append(results, toSpecRunResult(rr))
 		}
 
 		summary := TestSpecSummary{
@@ -345,6 +314,46 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 		return nil
 	})
 	return detail, err
+}
+
+func toSpecRunResult(rr sqlcdb.ListRecentResultsBySpecIDRow) SpecRunResult {
+	artifactList := []report.AttachmentRef{}
+	if len(rr.ArtifactUrls) > 0 {
+		var decoded []report.AttachmentRef
+		if jsonErr := json.Unmarshal(rr.ArtifactUrls, &decoded); jsonErr == nil && decoded != nil {
+			artifactList = decoded
+		}
+	}
+	diagCtx := map[string]any{}
+	if len(rr.DiagnosticContext) > 0 {
+		var decoded map[string]any
+		if jsonErr := json.Unmarshal(rr.DiagnosticContext, &decoded); jsonErr == nil && decoded != nil {
+			diagCtx = decoded
+		}
+	}
+	return SpecRunResult{
+		ID:                rr.ID,
+		TestRunID:         rr.TestRunID,
+		TestSpecID:        rr.TestSpecID,
+		RawOutcome:        rr.RawOutcome,
+		EffectiveOutcome:  rr.EffectiveOutcome,
+		StructuralHash:    pgTextPtr(rr.StructuralHash),
+		ErrorType:         rr.ErrorType,
+		ErrorMessage:      rr.ErrorMessage,
+		StackTrace:        rr.StackTrace,
+		FailedLocator:     rr.FailedLocator,
+		ArtifactURLs:      artifactList,
+		DiagnosticContext: diagCtx,
+		DurationMs:        rr.DurationMs,
+		RetryCount:        rr.RetryCount,
+		RunType:           rr.RunType,
+		GithubRunID:       pgTextPtr(rr.GithubRunID),
+		Branch:            rr.Branch,
+		CommitSHA:         rr.CommitSha,
+		PRNumber:          pgInt4Ptr(rr.PrNumber),
+		CIVerdict:         rr.CiVerdict,
+		CreatedAt:         rr.CreatedAt,
+	}
 }
 
 func pgTextPtr(v pgtype.Text) *string {

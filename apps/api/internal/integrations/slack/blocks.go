@@ -16,6 +16,7 @@ const (
 	ActionApproveSkip          = "quarantine_approve_skip"
 	ActionRejectProposal       = "quarantine_reject"
 	ActionDriftClaim           = "drift_claim"
+	ActionDriftDispatchAgent   = "drift_dispatch_agent"
 	ActionDriftAppendSignature = "drift_append_signature"
 	ActionUnquarantineApprove  = "unquarantine_approve"
 	ActionUnquarantineReject   = "unquarantine_reject"
@@ -105,6 +106,7 @@ func BuildDriftCard(c CardContext) (string, []map[string]any) {
 	if hasIncident {
 		actionElems = append(actionElems,
 			buttonBlock("Claim Diagnosis", ActionDriftClaim, val, "primary"),
+			buttonBlock("Dispatch Agent", ActionDriftDispatchAgent, val, ""),
 			buttonBlock("Append Known Flake", ActionDriftAppendSignature, val, ""),
 		)
 	}

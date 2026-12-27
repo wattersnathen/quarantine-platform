@@ -110,6 +110,9 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 	if !ok {
 		return RerunJobDTO{}, tenant.ErrMissingTenantContext
 	}
+	if !tc.AllowsQuarantineRecord(in.QuarantineRecordID) {
+		return RerunJobDTO{}, ErrRecordScopeMismatch
+	}
 	if !ValidRerunMode(in.Mode) {
 		return RerunJobDTO{}, ErrInvalidRerunMode
 	}
@@ -267,6 +270,9 @@ func (s *Service) ListRerunsByQuarantine(ctx context.Context, recordID uuid.UUID
 	if !ok {
 		return nil, tenant.ErrMissingTenantContext
 	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return nil, ErrRecordScopeMismatch
+	}
 
 	var out []RerunJobDTO
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
@@ -322,6 +328,9 @@ func (s *Service) GetRerunJob(ctx context.Context, rerunID uuid.UUID) (RerunJobD
 		}
 		if !tc.AllowsRepo(row.RepoID) {
 			return ErrRepoScopeMismatch
+		}
+		if !tc.AllowsQuarantineRecord(row.QuarantineRecordID) {
+			return ErrRecordScopeMismatch
 		}
 		dto = toRerunJobDTO(row)
 		return nil
@@ -506,6 +515,14 @@ func transitionRecordSystemTx(
 	})
 	if err != nil {
 		return rec, spec, err
+	}
+	if IsTerminalRecordState(toState) {
+		if err := q.RevokeAgentScopedTokensByRecord(ctx, sqlcdb.RevokeAgentScopedTokensByRecordParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: rec.ID,
+		}); err != nil {
+			return rec, spec, err
+		}
 	}
 
 	payloadMap := map[string]any{

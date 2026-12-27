@@ -195,6 +195,9 @@ func (s *Service) ListApprovals(ctx context.Context, f ListApprovalsFilter) ([]A
 		}
 		items = make([]ApprovalRequestDTO, 0, len(rows))
 		for _, r := range rows {
+			if !tc.AllowsQuarantineRecord(r.QuarantineRecordID) {
+				continue
+			}
 			items = append(items, toApprovalRequestDTOFromList(r))
 		}
 		return nil
@@ -207,6 +210,9 @@ func (s *Service) ListApprovalsByQuarantine(ctx context.Context, recordID uuid.U
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return nil, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return nil, ErrRecordScopeMismatch
 	}
 
 	var items []ApprovalRequestDTO
@@ -249,6 +255,9 @@ func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalIn
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return DecideApprovalResponse{}, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsQuarantineRecord(in.QuarantineRecordID) {
+		return DecideApprovalResponse{}, ErrRecordScopeMismatch
 	}
 
 	// Hard Invariant #15: ONLY human principals (actor_type == 'user') with quarantine:approve
@@ -467,6 +476,14 @@ func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalIn
 			CurrentState: string(targetState),
 		}); err != nil {
 			return err
+		}
+		if IsTerminalRecordState(targetState) {
+			if err := q.RevokeAgentScopedTokensByRecord(ctx, sqlcdb.RevokeAgentScopedTokensByRecordParams{
+				OrgID:              tc.OrgID,
+				QuarantineRecordID: rec.ID,
+			}); err != nil {
+				return err
+			}
 		}
 
 		if _, err := q.DecideApprovalRequest(ctx, sqlcdb.DecideApprovalRequestParams{

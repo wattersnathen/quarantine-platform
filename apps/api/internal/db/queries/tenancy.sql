@@ -42,6 +42,11 @@ SELECT id, org_id, github_full_name, github_installation_id, policy_config, crea
 FROM repositories
 WHERE org_id = $1 AND id = $2;
 
+-- name: GetRepositoryByFullName :one
+SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
+FROM repositories
+WHERE org_id = $1 AND lower(github_full_name) = lower($2);
+
 -- name: ListRepositories :many
 SELECT id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
 FROM repositories

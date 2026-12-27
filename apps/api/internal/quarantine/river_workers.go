@@ -565,6 +565,12 @@ func NewRiverClient(
 		svc:    svc,
 		logger: cfg.Logger,
 	})
+	river.AddWorker(workers, &AgentWebhookDeliverWorker{
+		pool:          pool,
+		cipher:        intCipher,
+		allowLoopback: cfg.AllowInsecureIntegrationLoopback,
+		logger:        cfg.Logger,
+	})
 
 	rc := &river.Config{
 		Schema:   schema,

@@ -26,12 +26,13 @@ var (
 
 // Context holds the immutable, verified tenant and actor identity attached by auth middleware.
 type Context struct {
-	OrgID     uuid.UUID
-	RepoID    *uuid.UUID
-	ActorID   string
-	ActorType string
-	Role      string
-	Scopes    []string
+	OrgID              uuid.UUID
+	RepoID             *uuid.UUID
+	QuarantineRecordID *uuid.UUID
+	ActorID            string
+	ActorType          string
+	Role               string
+	Scopes             []string
 }
 
 // HasScope reports whether the principal holds the requested scope.
@@ -57,6 +58,23 @@ func (c Context) AllowsRepo(repoID uuid.UUID) bool {
 		return true
 	}
 	return *c.RepoID == repoID
+}
+
+// IsRecordScoped reports whether the principal is restricted to a single quarantine record
+// (e.g., a short-lived single-record agent token issued via an outbound agent webhook).
+func (c Context) IsRecordScoped() bool {
+	return c.QuarantineRecordID != nil
+}
+
+// AllowsQuarantineRecord reports whether the principal is allowed to access recordID.
+// Principals without a record binding (QuarantineRecordID == nil) may access any record
+// within their org/repo scope; single-record agent tokens are restricted strictly to
+// their bound quarantine_record_id.
+func (c Context) AllowsQuarantineRecord(recordID uuid.UUID) bool {
+	if c.QuarantineRecordID == nil {
+		return true
+	}
+	return *c.QuarantineRecordID == recordID
 }
 
 type contextKey struct{}

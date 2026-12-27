@@ -166,6 +166,13 @@ func (s *Service) ListDriftIncidents(ctx context.Context, f ListDriftIncidentsFi
 		}
 		repoFilter = tc.RepoID
 	}
+	recordFilter := f.QuarantineRecordID
+	if tc.QuarantineRecordID != nil {
+		if recordFilter != nil && *recordFilter != *tc.QuarantineRecordID {
+			return ListDriftIncidentsResponse{}, ErrRecordScopeMismatch
+		}
+		recordFilter = tc.QuarantineRecordID
+	}
 
 	var statusParam pgtype.Text
 	if f.Status != nil && strings.TrimSpace(*f.Status) != "" {
@@ -195,7 +202,7 @@ func (s *Service) ListDriftIncidents(ctx context.Context, f ListDriftIncidentsFi
 			Limit:              limit + 1,
 			Offset:             offset,
 			RepoID:             repoFilter,
-			QuarantineRecordID: f.QuarantineRecordID,
+			QuarantineRecordID: recordFilter,
 			DiagnosisStatus:    statusParam,
 			ActiveOnly:         f.ActiveOnly,
 		})
@@ -233,6 +240,9 @@ func (s *Service) ListDriftIncidentsByQuarantine(ctx context.Context, recordID u
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return nil, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return nil, ErrRecordScopeMismatch
 	}
 
 	var items []DriftIncidentSummaryDTO
@@ -288,6 +298,9 @@ func (s *Service) GetDriftIncidentDetail(ctx context.Context, incidentID uuid.UU
 		if !tc.AllowsRepo(d.RepoID) {
 			return ErrRepoScopeMismatch
 		}
+		if !tc.AllowsQuarantineRecord(d.QuarantineRecordID) {
+			return ErrRecordScopeMismatch
+		}
 		detail = d
 		return nil
 	})
@@ -300,6 +313,9 @@ func (s *Service) ClaimDriftIncident(ctx context.Context, recordID, incidentID u
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return DriftIncidentDetailDTO{}, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return DriftIncidentDetailDTO{}, ErrRecordScopeMismatch
 	}
 
 	var detail DriftIncidentDetailDTO
@@ -411,6 +427,9 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return ResolveDriftIncidentResponse{}, tenant.ErrMissingTenantContext
+	}
+	if !tc.AllowsQuarantineRecord(in.QuarantineRecordID) {
+		return ResolveDriftIncidentResponse{}, ErrRecordScopeMismatch
 	}
 
 	switch in.Action {

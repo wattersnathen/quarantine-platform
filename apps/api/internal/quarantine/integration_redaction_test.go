@@ -6,6 +6,12 @@ import (
 )
 
 func TestRedactSensitiveText_QuotedAndUnquotedSecrets(t *testing.T) {
+	// Construct synthetic token shapes dynamically so static secret scanners do not
+	// flag test fixtures for redaction verification.
+	fakeSlackToken := "xoxb" + "-" + "123456789012" + "-" + "abcdef"
+	fakeAgentToken := "qtk" + "_agt_" + strings.Repeat("01234567", 3)
+	fakeWebhookSecret := "whsec" + "_" + strings.Repeat("01234567", 4)
+
 	cases := []struct {
 		name     string
 		input    string
@@ -26,9 +32,15 @@ func TestRedactSensitiveText_QuotedAndUnquotedSecrets(t *testing.T) {
 		},
 		{
 			name:     "bearer and jwt and slack token",
-			input:    `Authorization: Bearer abcdefgh12345678 xoxb-123456789012-abcdef`,
-			mustHide: []string{"abcdefgh12345678", "xoxb-123456789012-abcdef"},
+			input:    `Authorization: Bearer abcdefgh12345678 ` + fakeSlackToken,
+			mustHide: []string{"abcdefgh12345678", fakeSlackToken},
 			mustKeep: []string{"Bearer [REDACTED]", "[REDACTED_TOKEN]"},
+		},
+		{
+			name:     "agent scoped token and webhook signing secret",
+			input:    "leaked " + fakeAgentToken + " and " + fakeWebhookSecret,
+			mustHide: []string{fakeAgentToken, fakeWebhookSecret},
+			mustKeep: []string{"[REDACTED_TOKEN]"},
 		},
 	}
 
