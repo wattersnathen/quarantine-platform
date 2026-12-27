@@ -118,7 +118,7 @@ Choose **Mode A** for fast single-tenant local pilot verification, or **Mode B**
    GITHUB_OWNERSHIP_ALLOWED_ORG_ID=<ORG_ID>
    GITHUB_OWNERSHIP_ALLOWED_REPOS=<owner>/<sandbox-repo>
    ```
-3. **Register per-tenant GitHub webhook config with `path_prefixes: ["tests"]`** (maps Git paths like `tests/flaky.spec.ts` to Playwright `testDir`-relative `flaky.spec.ts`). Mint a short-lived human `user` API key (with `repos:write`, `quarantine:approve`) in `/settings` or use a Clerk token:
+3. **Register per-tenant GitHub webhook config with `path_prefixes: ["tests"]`** (maps Git paths like `tests/flaky.spec.ts` to Playwright `testDir`-relative `flaky.spec.ts`). Mint a short-lived **org-wide** (`Repository Scope: All org repositories`) human `user` API key with **both** `repos:write` and `quarantine:approve` in `/settings` (or use a Clerk admin session token):
    ```bash
    WEBHOOK_SECRET="$(openssl rand -hex 32)"
    curl -sf -X PUT http://127.0.0.1:8080/api/v1/integrations/github \

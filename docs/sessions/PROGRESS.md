@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 5 — Post-MVP Pilot Verification (`5A` Wiring & Dev-Stack Prep Complete; Live Sandbox Execution Next!)
-- **Next Recommended Slice**: `5A — Live Pilot Verification` (execute Steps 1–5 live against sandbox GitHub repo per `docs/pilot-runbook.md`)
+- **Active Phase**: Phase 5 — Live Sandbox Pilot Verification **COMPLETE (`5A` Verified End-to-End!)**
+- **Next Recommended Slice**: Post-Pilot Production Hardening (e.g., Mode B GitHub App multi-tenant validation, strip ANSI escape codes from Playwright JSON messages in `qctl` Check Run annotations, or production deployment/IaC)
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`
 
 ---
@@ -34,11 +34,31 @@
 - [x] **`4C` — Approvals Inbox + Phase 4 Checkpoint**: Next.js Approvals Inbox (diff-overlap evidence + audit trail), end-to-end agentic smoke test, Phase 4 checkpoint, and `docs/adr/004-agent-governance-and-mcp.md`.
 
 ### Phase 5 — Live Sandbox Pilot Verification
-- [ ] **`5A` — Live Pilot Verification**: Prove end-to-end MVP (Steps 1–5) against a real sandbox GitHub repo running Playwright in GitHub Actions connected to local Docker Compose Postgres/MinIO + Go API + Next.js Web UI. *(Pre-pilot wiring & dev-stack fixes landed via `bugfix/5a-pilot-wiring-and-devstack`; live sandbox execution next.)*
+- [x] **`5A` — Live Pilot Verification**: Proved end-to-end MVP (Steps 1–5) live against sandbox GitHub repo (`wattersnathen/quarantine-pilot-sandbox`) running Playwright in GitHub Actions connected to local Docker Compose Postgres (`app_user` `FORCE RLS`) + Chainguard MinIO + Go API + Next.js Web UI over HTTPS `cloudflared` tunnels, isolating 3 live bugs onto dedicated PRs (#18, #19, #20).
 
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-26
+- **Completed (`5A` — Live Pilot Verification, Steps 1–5 End-to-End)**:
+  - Booted local Docker Compose storage stack (`make up-storage`), wired untracked `apps/api/.env` (Postgres `app_user` + migrations, Clerk RS256 JWKS/Issuer, AES-256-GCM integration encryption `v1`, MinIO HTTPS public tunnel endpoint, `GEMINI_API_KEY`, and single-org-pinned Fine-Grained GitHub PAT), built pinned `qctl-linux-amd64` + `@quarantine/playwright-reporter` tarball, created public sandbox repo `wattersnathen/quarantine-pilot-sandbox` (`pilot-tools-v1` release asset), registered per-tenant HMAC GitHub webhook (`path_prefixes: ["tests"]`), and set `burn_in_runs: 3` via repo policy.
+  - **Surfaced and isolated 3 real live bugs onto dedicated `bugfix/...` PRs**:
+    1. **PR #18 (`bugfix/5a-minio-chainguard-images`, merged)**: MinIO removed anonymous pulls on `quay.io/minio/*` and Docker Hub (`401 Unauthorized`); migrated `infra/docker-compose.yml` to distroless `cgr.dev/chainguard/minio:latest` and `cgr.dev/chainguard/minio-client:latest` using `MC_HOST_local` + `MC_CONFIG_DIR=/tmp/.mc` + `restart: "on-failure:15"`.
+    2. **PR #19 (`bugfix/5a-settings-repos-write-scope`, merged)**: `SettingsView.tsx` omitted `repos:write` from `ALL_SCOPES`, blocking operator creation of human `user` keys for `PUT /api/v1/integrations/{provider}` and `PUT /api/v1/repos/{id}/policy`; exposed `repos:write` restricted to `actor_type === 'user'` while preserving Invariant #15.
+    3. **PR #20 (`bugfix/5a-gemini-default-judge-model`, open for review)**: Google's Gemini API returned `HTTP 404` for retired `models/gemini-2.5-flash` on new keys; updated `DefaultGeminiJudgeModel` in `apps/api/internal/drift/gemini.go` and `apps/api/.env.example` to `gemini-flash-lite-latest` (verified live `200 OK` with `0.95` `UNRELATED` verdict in Step 4).
+  - **Verified all 5 Live Pilot Steps end-to-end**:
+    1. **Step 1 (Tier 0 `qctl` `soft_fail` + GitHub Check Run)**: Failing PR #1 (`tests/flaky.spec.ts`) exited `1`, attached `Quarantine Guard` Check Run onto PR head SHA with inline annotation and `/specs/{spec_id}` deep link + `burn_in_runs` policy override readout; after 1-click Quarantine (`soft_fail`) in Web UI, re-run exited `0` (`Passed — 1 passed, 1 quarantined masked`, `masked_ci_hits: 1`, collapsed `<details>` masked failure).
+    2. **Step 2 (Tier 1 Reporter + MinIO HTTPS Artifacts + Stage 2 Drift)**: Switched PR #1 to `@quarantine/playwright-reporter` + `withQuarantineSkip` and mutated `tests/flaky.spec.ts` to throw `TypeError`; reporter auto-detected `pr_number: 1`, uploaded 3 artifacts over HTTPS to MinIO (`test-failed-1.png`, `error-context.md`, `trace.zip` — verified full 14,096-byte presigned SigV4 download under `orgs/{org_id}/...`), `gemini-embedding-001` computed live `pgvector` similarity (`0.8397`), transitioned spec to `DRIFT_DETECTED`, and resolved via Drift Workbench (`/drift`, *Append Signature* → `QUARANTINED`).
+    3. **Step 3 (Discovery-Time `skip` Mode + Live `HEARTBEAT` `workflow_dispatch`)**: Toggled spec to `skip`; Tier 1 PR re-run executed only `1` test (`1 passed`, zero native `skipped` report rows) while ingesting `skipped_by_manifest=1` + `manifest_version`; triggered `HEARTBEAT` rerun → River `DispatchRerunWorker` dispatched `.github/workflows/quarantine-rerun.yml` on `main` (`QUARANTINE_SKIP_MANIFEST=false`), executed the skipped spec (`failed_iterations: 1/1`), and updated `last_confirmed_at`.
+    4. **Step 4 (Built-In PR-Diff Proposal Worker + Live Gemini Judge + Agent `403` Guard + Approvals Inbox)**: Added `tests/cross-pr-flake.spec.ts` on `main` and opened 2 unrelated docs PRs (#2 `README.md`, #3 `docs/pilot-note.md`); River `ProposalEvaluateWorker` auto-retried a transient Google 503, verified `commit_sha` + `deterministic_overlap: false` on both PRs, obtained live `gemini-flash-lite-latest` `UNRELATED` (`confidence: 0.95`), and opened `PROPOSED_QUARANTINE` + `PENDING` `QUARANTINE_PROPOSAL`; confirmed `SANDBOX_AGENT_KEY` approval attempt returned `HTTP 403 Forbidden` (`agent_approval_forbidden`, Invariant #15); approved as Clerk human user in `/approvals` → `QUARANTINED`.
+    5. **Step 5 (Fix PR Merge Webhook → 3-Shard Parallel `BURN_IN` → Unquarantine → Analytics)**: Merged fix PR #4 (`tests/flaky.spec.ts`); GitHub delivered live HMAC-SHA256 `pull_request` webhook (`200 OK`), matched `tests/flaky.spec.ts` via `path_prefixes: ["tests"]`, transitioned spec to `CANDIDATE_RECOVERY`, and automatically dispatched 3 parallel `BURN_IN` shards on `main` → `3/3` passes → `PROPOSED_UNQUARANTINE` + `PENDING` `UNQUARANTINE_PROPOSAL` (`recovery_cycle: 1`); approved in `/approvals` → `HEALTHY` (history preserved per Invariant #10); verified live `/api/v1/analytics/overview` (`ci_runs_total: 7`, `ci_runs_unblocked: 4`, `masked_known_failures: 2`, `skipped_by_manifest_count: 4`, `drift_detected_count: 1`, `mttu_mean_hours: 0.5`, `mttu_median_hours: 0.5`, `mttu_sample_size: 1`).
+- **Gotchas / Edge Cases Discovered**:
+  - **Org-wide `user` key required for `PUT /api/v1/integrations/{provider}`**: Repo-scoped API keys rightly return `403 repo_scope_mismatch`, and keys missing `quarantine:approve` return `403 missing_approval_scope`; documented in `docs/pilot-runbook.md` that the operator key must be **All org repositories** with both `repos:write` and `quarantine:approve`.
+  - **Playwright ANSI escape sequences in JSON report messages**: Playwright embeds raw ANSI color codes (`\x1b[2m`, `\x1b[31m`) inside its JSON report `error.message`, which render verbatim in `qctl` GitHub Check Run summaries/annotations (nice minor follow-up polish: strip ANSI codes in `packages/qctl/runner/summary.go` / `ghchecks.go`).
+  - **Pilot sequencing with active PR-merge webhook**: Merge the initial failing spec PR onto `main` before enabling the GitHub repo webhook (`auto_burn_in_on_pr_merge`), otherwise merging the initial broken spec PR triggers an immediate `BURN_IN` cycle before Step 3 Heartbeat.
+- **Next Session Prompt Suggestion**: *"Review and merge PR #20 (`bugfix/5a-gemini-default-judge-model`) and this handoff PR, then plan post-MVP production hardening (e.g., Mode B GitHub App multi-tenant verification, ANSI stripping in `qctl` Check Runs, or production deployment/IaC)."*
+
+### Previous Session (`5A` Prep) Summary
 - **Date**: 2026-12-26
 - **Completed (`5A` Prep — `bugfix/5a-pilot-wiring-and-devstack`)**:
   - Audited the local dev stack, CI wrappers, and Tier 1 Playwright reporter ahead of the live sandbox pilot and resolved 4 isolated pre-pilot wiring gaps on `bugfix/5a-pilot-wiring-and-devstack`:
