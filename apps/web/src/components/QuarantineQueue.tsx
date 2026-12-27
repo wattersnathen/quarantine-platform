@@ -105,6 +105,7 @@ export function QuarantineQueue() {
     onSuccess: async () => {
       setActionError(null);
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
+      await queryClient.invalidateQueries({ queryKey: ['approvals'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
     },
     onError: (err) => {
@@ -217,6 +218,7 @@ export function QuarantineQueue() {
       setFormErrorMessage('');
       setFormFailedLocator('');
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
+      await queryClient.invalidateQueries({ queryKey: ['approvals'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
     },
     onError: (err) => {
@@ -546,6 +548,15 @@ export function QuarantineQueue() {
                             >
                               Claim
                             </button>
+                          )}
+                          {(item.status === 'PROPOSED_QUARANTINE' ||
+                            item.status === 'PROPOSED_UNQUARANTINE') && (
+                            <Link
+                              href={`/approvals?record_id=${encodeURIComponent(item.id)}`}
+                              className="rounded-md bg-sky-500/20 px-2.5 py-1 text-xs font-medium text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30"
+                            >
+                              Review Approval
+                            </Link>
                           )}
                           {item.status === 'PROPOSED_QUARANTINE' && (
                             <button

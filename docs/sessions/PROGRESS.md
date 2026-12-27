@@ -3,9 +3,9 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance (`4B` Done; Next: `4C — Approvals Inbox + Phase 4 Checkpoint`)
-- **Next Recommended Slice**: `4C — Approvals Inbox + Phase 4 Checkpoint`
-- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`
+- **Active Phase**: Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance (`4C` Done — All Planned Phases `1A`–`4C` Complete!)
+- **Next Recommended Slice**: Post-Phase 4 Pilot Verification / Next Roadmap Planning (all slices `1A`–`4C` complete)
+- **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`
 
 ---
 
@@ -31,11 +31,33 @@
 ### Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance
 - [x] **`4A` — PR-Diff Relevance & Built-In Proposal Worker**: Deterministic PR-diff file/stack overlap guardrail + semantic relevance check + built-in Agent Quarantine Proposal River worker (`PROPOSED_QUARANTINE` + `approval_requests`).
 - [x] **`4B` — Tenant-Scoped Go MCP Server & Agent Webhooks**: `/mcp` resources & tools reusing Go domain services + `WithTenantTx`, signed outbound webhooks with short-lived single-record agent tokens, negative agent-RBAC integration tests.
-- [ ] **`4C` — Approvals Inbox + Phase 4 Checkpoint**: Next.js Approvals Inbox (diff-overlap evidence + audit trail), end-to-end agentic smoke test, Phase 4 checkpoint, and `docs/adr/004-agent-governance-and-mcp.md`.
+- [x] **`4C` — Approvals Inbox + Phase 4 Checkpoint**: Next.js Approvals Inbox (diff-overlap evidence + audit trail), end-to-end agentic smoke test, Phase 4 checkpoint, and `docs/adr/004-agent-governance-and-mcp.md`.
 
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-26
+- **Completed (`4C` — Approvals Inbox + Phase 4 Checkpoint)**:
+  - Added typed Approvals & Agent Delivery contracts (`ApprovalRequest`, `ApprovalEvidencePayload`, `EvaluatedPRDiffEvidence`, `SemanticCheckEvidence`, `DecideApprovalResponse`, `AgentWebhookDelivery`) to `apps/web/src/lib/types.ts` and client methods (`listApprovals`, `listApprovalsByQuarantine`, `decideApprovalRequest`, `listAgentDeliveriesByQuarantine`) to `apps/web/src/lib/api-client.ts`.
+  - Built the Next.js **Approvals Inbox** (`/approvals`, `apps/web/src/app/approvals/page.tsx`, `apps/web/src/components/ApprovalsInboxView.tsx`) and added an **Approvals** nav link with a live tenant-scoped pending count badge in `apps/web/src/components/AppShell.tsx` plus `"Review Approval"` deep links in `QuarantineQueue.tsx` (and `['approvals']` cache invalidation across `QuarantineQueue.tsx` and `SpecDetailView.tsx`):
+    - Filterable queue by decision (`PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`, `all`), proposal type (`QUARANTINE_PROPOSAL`, `UNQUARANTINE_PROPOSAL`), and repository, with pagination, explicit `?record_id=` deep-link scope banner + clear button, and legacy/0-approval record-level fallback.
+    - **PR Diff-Overlap Proof & Evidence Inspector**: renders deterministic zero-overlap verification banner, trigger PR & verified commit SHA, per-PR evaluated diff table (accurately distinguishing `Overlap (spec / stack / spec + stack)`, `Empty Diff (Excluded)`, `Stack Truncated (Excluded)`, `diff_error`, and `No Overlap`), checked in-repo stack files, semantic relevance verdict/confidence/unconfigured status, Burn-In verification proof (`passed_iterations / required_burn_in`, `recovery_cycle`, `rerun_job_id`), strictly `https://`-sanitized `evidence_links`, Resolved Policy provenance snapshot, and collapsible raw JSON disclosure.
+    - **Human-Only HITL Decision Controls**: per-approval-ID scoped draft state (`notes`, `enforcementMode`), in-flight origin selection & filter ref guards, persistent feedback banners outside the detail pane (never vanishing when the last `PENDING` item clears), `409` conflict auto-invalidation, and TTL expiry handling (`surface: "web"`).
+    - **Full Human & Agent Audit Trail**: chronological `domain_events` with `AGENT`/`USER`/`CI` actor badges, record approval history, and outbound `agent_webhook_deliveries`.
+  - Added end-to-end Phase 4 agentic smoke coverage across both Go and Playwright:
+    - Go `testcontainers-go` + River + MCP SDK integration test (`apps/api/test/integration/phase4_agentic_smoke_test.go`, `TestPhase4_EndToEndAgenticGovernanceSmoke`): exercises unrelated PR failures -> `ProposalEvaluateWorker` -> negative agent `403` & Org B cross-tenant RLS isolation -> human web approval -> drift detection -> HMAC-signed outbound webhook with short-lived single-record `qtk_agt_` token -> `/mcp` bundle read + `submit_drift_diagnosis` + `link_remediation_pr` + `request_unquarantine` -> Burn-In passes -> `UNQUARANTINE_PROPOSAL` -> scoped agent `403` -> human web approval -> `HEALTHY` + automatic token revocation (`401` on both REST and `/mcp`).
+    - Live Playwright E2E smoke test (`apps/web/e2e/smoke.spec.ts` against real Go API + `app_user` Postgres `FORCE RLS`): mints an `actor_type="agent"` key (verifying `quarantine:approve` is disabled in UI), invokes live `/mcp` `propose_quarantine`, asserts `403 Forbidden` on agent self-approval, inspects evidence & audit trail in the Approvals Inbox and approves as a human user (`APPROVED via web`, `quarantine.activated`), and verifies zero cross-tenant leakage in Globex Corp.
+  - Completed Phase 4 Checkpoint:
+    - Authored `docs/adr/004-agent-governance-and-mcp.md` and appended Invariant #26 (`Least-Privilege Single-Record Agent Tokens, Revision-Bound Diff Guardrails & Untrusted Evidence Isolation`) to `docs/invariants.md`.
+    - Executed fresh read-only `Adversarial PR Auditor` review across all 8 domains and resolved all 12 confirmed findings (2 HIGH: `409` conflict recovery in `decideMutation.onError`, persistent feedback banners outside detail pane + `originFilterKey` guard eliminating last-item unmount & E2E flake; 4 MEDIUM: full `handleRefresh`, explicit `scopedRecordId` banner + 0-approval fallback, accurate `empty_diff`/`stack_truncated`/`spec+stack` PR-diff badges, LIFO `t.Cleanup` teardown order in `phase4_agentic_smoke_test.go`; 6 LOW: empty page pagination copy, `semantic_check.status=unconfigured` readout, `['approvals']` invalidation on queue/spec mutations, `formatExpiry` `NaN` guard + `detailError` display + `encodeURIComponent`, deterministic River event wait + `/mcp` `401` revocation check, and ADR 004 guard accuracy).
+    - Verified `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...` (all 16 Go packages), `pnpm --dir apps/web typecheck`, `pnpm --dir apps/web build`, and `make test-web-e2e` 100% green.
+- **Gotchas / Edge Cases Discovered**:
+  - **Feedback banners mounted inside detail panels vanish on last-item queue actions**: In master-detail inbox UIs (where approving the sole `PENDING` item removes it from the active `PENDING` list on cache invalidation), rendering success/error banners inside `{!activeItem ? ... : ...}` unmounts the banner immediately on refetch—breaking UX confirmation and flaking E2E assertions. Keep decision feedback banners mounted above the master-detail grid and include the decided spec's name.
+  - **Go `defer` vs. `t.Cleanup` teardown ordering with River & MCP clients**: Go executes `defer` before `t.Cleanup`; combining `defer srv.Close()` / `defer cancelRun()` with `t.Cleanup(riverClient.Stop)` closes stub receivers and cancels contexts while River workers are still draining. Register server/receiver/context/River teardowns consistently via `t.Cleanup` in strict LIFO order.
+  - **Next.js `run-e2e.mjs` `NEXT_DIST_DIR=.next-e2e` auto-editing `tsconfig.json`**: Running `next dev` with a custom `NEXT_DIST_DIR` auto-appends `.next-e2e/types/**/*.ts` to `apps/web/tsconfig.json` and `next-env.d.ts`; always check `git status` after running `make test-web-e2e` before committing.
+- **Next Session Prompt Suggestion**: *"Plan post-Phase 4 production hardening or live pilot repo verification from docs/architecture.md."*
+
+### Previous Session (`4B`) Summary
 - **Date**: 2026-12-26
 - **Completed (`4B` — Tenant-Scoped Go MCP Server & Agent Webhooks)**:
   - Added migration `apps/api/internal/db/migrations/00013_agent_webhooks_and_scoped_tokens.sql`: created tenant-isolated `agent_webhooks` (AES-256-GCM encrypted `encrypted_signing_secret` with per-webhook AAD `<org_id>:agent_webhook:<webhook_id>`, `token_ttl_minutes` bounded `[5, 240]`, `subscribed_events` check constraint), `agent_webhook_deliveries` (`ON DELETE SET NULL (webhook_id)` + snapshotted `webhook_name`/`endpoint_url`, partial unique idempotency index, zero `DELETE` grant for `app_user`), `agent_scoped_tokens` (`chk_agent_scoped_token_cannot_approve` forbidding `quarantine:approve`, bounded `expires_at <= created_at + 24h`, composite tenant FKs, zero `DELETE` grant for `app_user`), and narrow `SECURITY DEFINER` `auth_lookup_agent_scoped_token(p_token_hash)` enforcing `revoked_at IS NULL AND expires_at > now()`; all 3 tables enforce `ENABLE + FORCE ROW LEVEL SECURITY` with `org_id`-leading indexes and forward-only rollback guard.
