@@ -571,8 +571,9 @@ JOIN test_specs ts
   ON ts.org_id = ar.org_id AND ts.id = ar.test_spec_id
 WHERE ar.org_id = $1
   AND ($4::uuid IS NULL OR ar.repo_id = $4)
-  AND ($5::text IS NULL OR ar.decision = $5)
-  AND ($6::text IS NULL OR ar.request_type = $6)
+  AND ($5::uuid IS NULL OR ar.quarantine_record_id = $5)
+  AND ($6::text IS NULL OR ar.decision = $6)
+  AND ($7::text IS NULL OR ar.request_type = $7)
 ORDER BY
     CASE WHEN ar.decision = 'PENDING' THEN 0 ELSE 1 END ASC,
     ar.created_at DESC,
@@ -582,12 +583,13 @@ OFFSET $3
 `
 
 type ListApprovalRequestsParams struct {
-	OrgID       uuid.UUID   `json:"org_id"`
-	Limit       int32       `json:"limit"`
-	Offset      int32       `json:"offset"`
-	RepoID      *uuid.UUID  `json:"repo_id"`
-	Decision    pgtype.Text `json:"decision"`
-	RequestType pgtype.Text `json:"request_type"`
+	OrgID              uuid.UUID   `json:"org_id"`
+	Limit              int32       `json:"limit"`
+	Offset             int32       `json:"offset"`
+	RepoID             *uuid.UUID  `json:"repo_id"`
+	QuarantineRecordID *uuid.UUID  `json:"quarantine_record_id"`
+	Decision           pgtype.Text `json:"decision"`
+	RequestType        pgtype.Text `json:"request_type"`
 }
 
 type ListApprovalRequestsRow struct {
@@ -628,6 +630,7 @@ func (q *Queries) ListApprovalRequests(ctx context.Context, arg ListApprovalRequ
 		arg.Limit,
 		arg.Offset,
 		arg.RepoID,
+		arg.QuarantineRecordID,
 		arg.Decision,
 		arg.RequestType,
 	)

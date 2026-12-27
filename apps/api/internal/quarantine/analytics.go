@@ -119,6 +119,9 @@ func (s *Service) GetAnalyticsOverview(ctx context.Context, in AnalyticsOverview
 	if !ok {
 		return AnalyticsOverviewDTO{}, tenant.ErrMissingTenantContext
 	}
+	if tc.IsRecordScoped() {
+		return AnalyticsOverviewDTO{}, ErrRecordScopeMismatch
+	}
 
 	days := in.Days
 	if days == 0 {

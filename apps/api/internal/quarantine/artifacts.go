@@ -258,6 +258,19 @@ func (s *Service) GetArtifactDownloadURL(ctx context.Context, artifactID uuid.UU
 		if !tc.AllowsRepo(row.RepoID) {
 			return ErrRepoScopeMismatch
 		}
+		if tc.QuarantineRecordID != nil {
+			belongs, bErr := q.ArtifactBelongsToQuarantineRecord(ctx, sqlcdb.ArtifactBelongsToQuarantineRecordParams{
+				OrgID: tc.OrgID,
+				ID:    row.ID,
+				ID_2:  *tc.QuarantineRecordID,
+			})
+			if bErr != nil {
+				return bErr
+			}
+			if !belongs {
+				return ErrRecordScopeMismatch
+			}
+		}
 		art = row
 		return nil
 	})

@@ -40,6 +40,7 @@ var (
 	ErrInvalidEnforcementMode        = errors.New("invalid enforcement_mode (must be soft_fail or skip)")
 	ErrBudgetExceeded                = errors.New("repository active quarantine budget exceeded")
 	ErrRepoScopeMismatch             = errors.New("API key is scoped to a different repository")
+	ErrRecordScopeMismatch           = errors.New("agent token is scoped to a different quarantine record")
 	ErrActiveQuarantineExists        = errors.New("spec already has an active quarantine record")
 	ErrRecordAlreadyResolved         = errors.New("quarantine record is already resolved")
 	ErrBurnInNotVerified             = errors.New("verified burn-in rerun meeting resolved_policy.burn_in_runs is required before proposing unquarantine")
@@ -202,6 +203,10 @@ func requiresHumanApproval(from, to State) bool {
 		return true
 	case from == StateDiagnosing && to == StateRegressionEscalated:
 		// Invariant #16: platform/agents never unilaterally declare product regressions.
+		return true
+	case to == StateDriftDetected:
+		// Drift transitions are system-driven via Stage 2 / ingestion (ValidateSystemTransition)
+		// or human-initiated; agents cannot manually fabricate drift events or trigger webhook/token loops.
 		return true
 	case to == StateRetired:
 		return true

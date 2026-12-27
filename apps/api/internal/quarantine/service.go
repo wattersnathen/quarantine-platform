@@ -271,6 +271,9 @@ func (s *Service) GetEffectivePolicy(ctx context.Context, repoID uuid.UUID) (pol
 	if !ok {
 		return policy.ResolvedPolicySnapshot{}, tenant.ErrMissingTenantContext
 	}
+	if tc.IsRecordScoped() {
+		return policy.ResolvedPolicySnapshot{}, ErrRecordScopeMismatch
+	}
 	if !tc.AllowsRepo(repoID) {
 		return policy.ResolvedPolicySnapshot{}, ErrRepoScopeMismatch
 	}
@@ -290,6 +293,9 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return ManifestResponse{}, tenant.ErrMissingTenantContext
+	}
+	if tc.IsRecordScoped() {
+		return ManifestResponse{}, ErrRecordScopeMismatch
 	}
 	if !tc.AllowsRepo(repoID) {
 		return ManifestResponse{}, ErrRepoScopeMismatch
@@ -389,6 +395,9 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return QuarantineDetailDTO{}, tenant.ErrMissingTenantContext
+	}
+	if tc.IsRecordScoped() {
+		return QuarantineDetailDTO{}, ErrRecordScopeMismatch
 	}
 
 	action := strings.TrimSpace(in.Action)
@@ -686,6 +695,9 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 	if !ok {
 		return QuarantineDetailDTO{}, tenant.ErrMissingTenantContext
 	}
+	if !tc.AllowsQuarantineRecord(in.RecordID) {
+		return QuarantineDetailDTO{}, ErrRecordScopeMismatch
+	}
 
 	if in.EnforcementMode != nil {
 		m := strings.TrimSpace(*in.EnforcementMode)
@@ -931,6 +943,14 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			}); err != nil {
 				return err
 			}
+			if IsTerminalRecordState(toState) {
+				if err := q.RevokeAgentScopedTokensByRecord(ctx, sqlcdb.RevokeAgentScopedTokensByRecordParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+				}); err != nil {
+					return err
+				}
+			}
 			// If abandoning CANDIDATE_RECOVERY (e.g. returning to QUARANTINED or DRIFT_DETECTED),
 			// cancel any active BURN_IN job for the abandoned cycle so future cycles aren't blocked.
 			if fromState == StateCandidateRecovery && toState != StateProposedUnquarantine {
@@ -1109,6 +1129,9 @@ func (s *Service) GetQuarantineDetail(ctx context.Context, recordID uuid.UUID) (
 	if !ok {
 		return QuarantineDetailDTO{}, tenant.ErrMissingTenantContext
 	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return QuarantineDetailDTO{}, ErrRecordScopeMismatch
+	}
 
 	var detail QuarantineDetailDTO
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
@@ -1162,6 +1185,9 @@ func (s *Service) ListQuarantines(ctx context.Context, f ListQuarantinesFilter) 
 		}
 		out = make([]QuarantineDetailDTO, 0, len(rows))
 		for _, r := range rows {
+			if !tc.AllowsQuarantineRecord(r.ID) {
+				continue
+			}
 			sigs, err := listSignaturesDTOTx(ctx, q, tc.OrgID, r.ID)
 			if err != nil {
 				return err

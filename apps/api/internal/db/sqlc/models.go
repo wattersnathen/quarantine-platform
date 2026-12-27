@@ -12,6 +12,60 @@ import (
 	"github.com/pgvector/pgvector-go"
 )
 
+type AgentScopedToken struct {
+	ID                 uuid.UUID  `json:"id"`
+	OrgID              uuid.UUID  `json:"org_id"`
+	RepoID             uuid.UUID  `json:"repo_id"`
+	QuarantineRecordID uuid.UUID  `json:"quarantine_record_id"`
+	DeliveryID         *uuid.UUID `json:"delivery_id"`
+	TokenPrefix        string     `json:"token_prefix"`
+	TokenHash          string     `json:"token_hash"`
+	Scopes             []string   `json:"scopes"`
+	IssuedForEvent     string     `json:"issued_for_event"`
+	IssuedByActor      string     `json:"issued_by_actor"`
+	ExpiresAt          time.Time  `json:"expires_at"`
+	LastUsedAt         *time.Time `json:"last_used_at"`
+	RevokedAt          *time.Time `json:"revoked_at"`
+	CreatedAt          time.Time  `json:"created_at"`
+}
+
+type AgentWebhook struct {
+	ID                     uuid.UUID  `json:"id"`
+	OrgID                  uuid.UUID  `json:"org_id"`
+	RepoID                 *uuid.UUID `json:"repo_id"`
+	Name                   string     `json:"name"`
+	EndpointUrl            string     `json:"endpoint_url"`
+	EncryptedSigningSecret []byte     `json:"encrypted_signing_secret"`
+	KeyVersion             string     `json:"key_version"`
+	SubscribedEvents       []string   `json:"subscribed_events"`
+	TokenTtlMinutes        int32      `json:"token_ttl_minutes"`
+	Enabled                bool       `json:"enabled"`
+	CreatedByActor         string     `json:"created_by_actor"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
+}
+
+type AgentWebhookDelivery struct {
+	ID                 uuid.UUID   `json:"id"`
+	OrgID              uuid.UUID   `json:"org_id"`
+	WebhookID          *uuid.UUID  `json:"webhook_id"`
+	WebhookName        string      `json:"webhook_name"`
+	EndpointUrl        string      `json:"endpoint_url"`
+	QuarantineRecordID uuid.UUID   `json:"quarantine_record_id"`
+	RepoID             uuid.UUID   `json:"repo_id"`
+	EventType          string      `json:"event_type"`
+	IdempotencyKey     string      `json:"idempotency_key"`
+	TriggerPayload     []byte      `json:"trigger_payload"`
+	Status             string      `json:"status"`
+	AttemptCount       int32       `json:"attempt_count"`
+	HttpStatus         pgtype.Int4 `json:"http_status"`
+	LastError          string      `json:"last_error"`
+	TriggeredByActor   string      `json:"triggered_by_actor"`
+	DeliveredAt        *time.Time  `json:"delivered_at"`
+	CreatedAt          time.Time   `json:"created_at"`
+	UpdatedAt          time.Time   `json:"updated_at"`
+}
+
 type AnalyticsDailyRepoMetric struct {
 	OrgID                          uuid.UUID   `json:"org_id"`
 	RepoID                         uuid.UUID   `json:"repo_id"`

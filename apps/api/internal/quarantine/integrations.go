@@ -640,6 +640,9 @@ func (s *Service) ListExternalTicketsByQuarantine(ctx context.Context, recordID 
 	if !ok {
 		return nil, tenant.ErrMissingTenantContext
 	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return nil, ErrRecordScopeMismatch
+	}
 
 	var rows []sqlcdb.ExternalTicket
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
@@ -1223,6 +1226,31 @@ func (s *Service) HandleSlackInteractionWebhook(
 			return SlackInteractionResult{}, err
 		}
 		return SlackInteractionResult{ResponseType: "ephemeral", Text: "Claimed drift diagnosis; record moved to DIAGNOSING."}, nil
+
+	case slack.ActionDriftDispatchAgent:
+		if err := ValidateApprovalAuthority(tc, "dispatch agent from Slack"); err != nil {
+			return SlackInteractionResult{}, err
+		}
+		var incidentIDPtr *uuid.UUID
+		if rawInc := strings.TrimSpace(actionVal.DriftIncidentID); rawInc != "" {
+			parsed, pErr := uuid.Parse(rawInc)
+			if pErr != nil || parsed == uuid.Nil {
+				return SlackInteractionResult{}, fmt.Errorf("%w: invalid drift_incident_id in slack action", ErrValidation)
+			}
+			incidentIDPtr = &parsed
+		}
+		res, err := s.DispatchAgentForQuarantine(tenantCtx, DispatchAgentInput{
+			QuarantineRecordID: recordID,
+			DriftIncidentID:    incidentIDPtr,
+			Reason:             fmt.Sprintf("Dispatched via Slack (%s)", tc.ActorID),
+		})
+		if err != nil {
+			return SlackInteractionResult{}, err
+		}
+		return SlackInteractionResult{
+			ResponseType: "ephemeral",
+			Text:         fmt.Sprintf("Dispatched %d signed agent webhook(s) with short-lived single-record token(s).", len(res.Deliveries)),
+		}, nil
 
 	case slack.ActionDriftAppendSignature:
 		incidentID, err := uuid.Parse(strings.TrimSpace(actionVal.DriftIncidentID))

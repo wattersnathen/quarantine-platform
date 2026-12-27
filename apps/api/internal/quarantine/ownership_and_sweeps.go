@@ -105,6 +105,9 @@ func (s *Service) ResolveQuarantineOwnership(ctx context.Context, recordID uuid.
 	if !ok {
 		return ResolveOwnershipResponse{}, tenant.ErrMissingTenantContext
 	}
+	if !tc.AllowsQuarantineRecord(recordID) {
+		return ResolveOwnershipResponse{}, ErrRecordScopeMismatch
+	}
 	if force {
 		// Overwriting an existing manual owner requires human approval authority.
 		if err := ValidateApprovalAuthority(tc, "force resolve quarantine ownership"); err != nil {

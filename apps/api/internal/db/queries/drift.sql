@@ -281,6 +281,17 @@ WHERE org_id = $1
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
 RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at;
 
+-- name: AnnotateDriftIncidentDiagnosis :one
+UPDATE drift_incidents
+SET diagnosis_status = 'DIAGNOSING',
+    assigned_actor = $3,
+    resolution_notes = $4,
+    updated_at = now()
+WHERE org_id = $1
+  AND id = $2
+  AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at;
+
 -- name: ResolveDriftIncident :one
 UPDATE drift_incidents
 SET diagnosis_status = 'RESOLVED',

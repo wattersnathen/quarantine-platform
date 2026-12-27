@@ -56,6 +56,9 @@ func (s *Service) GetEffectivePolicyWithBudget(ctx context.Context, repoID uuid.
 	if !ok {
 		return EffectivePolicyWithBudget{}, tenant.ErrMissingTenantContext
 	}
+	if tc.IsRecordScoped() {
+		return EffectivePolicyWithBudget{}, ErrRecordScopeMismatch
+	}
 	if !tc.AllowsRepo(repoID) {
 		return EffectivePolicyWithBudget{}, ErrRepoScopeMismatch
 	}

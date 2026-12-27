@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	// APIKeyTokenPrefix identifies Quarantine Platform API keys.
+	// APIKeyTokenPrefix identifies long-lived Quarantine Platform API keys.
 	APIKeyTokenPrefix = "qtk_live_"
+	// AgentTokenPrefix identifies short-lived, single-record-scoped agent bearer tokens.
+	AgentTokenPrefix  = "qtk_agt_"
 	apiKeyRandomBytes = 24
 	apiKeyPrefixLen   = 16
 )
@@ -18,11 +20,21 @@ const (
 // GenerateAPIKey creates a new cryptographically random API key and returns
 // its one-time plaintext value, non-secret display prefix, and SHA-256 hex digest.
 func GenerateAPIKey() (plaintext, prefix, hash string, err error) {
+	return generatePrefixedToken(APIKeyTokenPrefix)
+}
+
+// GenerateAgentScopedToken creates a cryptographically random short-lived single-record
+// agent bearer token and returns its one-time plaintext value, display prefix, and SHA-256 hex digest.
+func GenerateAgentScopedToken() (plaintext, prefix, hash string, err error) {
+	return generatePrefixedToken(AgentTokenPrefix)
+}
+
+func generatePrefixedToken(tokenPrefix string) (plaintext, prefix, hash string, err error) {
 	buf := make([]byte, apiKeyRandomBytes)
 	if _, err := rand.Read(buf); err != nil {
-		return "", "", "", fmt.Errorf("generate api key randomness: %w", err)
+		return "", "", "", fmt.Errorf("generate token randomness: %w", err)
 	}
-	plaintext = APIKeyTokenPrefix + hex.EncodeToString(buf)
+	plaintext = tokenPrefix + hex.EncodeToString(buf)
 	prefix = plaintext[:apiKeyPrefixLen]
 	hash = HashAPIKey(plaintext)
 	return plaintext, prefix, hash, nil

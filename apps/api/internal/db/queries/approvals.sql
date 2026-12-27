@@ -109,6 +109,7 @@ JOIN test_specs ts
   ON ts.org_id = ar.org_id AND ts.id = ar.test_spec_id
 WHERE ar.org_id = $1
   AND (sqlc.narg('repo_id')::uuid IS NULL OR ar.repo_id = sqlc.narg('repo_id'))
+  AND (sqlc.narg('quarantine_record_id')::uuid IS NULL OR ar.quarantine_record_id = sqlc.narg('quarantine_record_id'))
   AND (sqlc.narg('decision')::text IS NULL OR ar.decision = sqlc.narg('decision'))
   AND (sqlc.narg('request_type')::text IS NULL OR ar.request_type = sqlc.narg('request_type'))
 ORDER BY

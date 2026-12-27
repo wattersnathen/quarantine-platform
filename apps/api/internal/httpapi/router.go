@@ -10,6 +10,7 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/mcpserver"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
@@ -72,6 +73,9 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 
 	r.Get("/healthz", h.handleHealthz)
 
+	// Tenant-scoped Go MCP Server (Streamable HTTP, stateless per-request auth; Invariant #18).
+	r.With(tenant.AuthMiddlewareWithVerifier(pool, cfg.JWTVerifier)).Handle("/mcp", mcpserver.NewHTTPHandler(qSvc))
+
 	// Inbound webhooks authenticate strictly via raw-body HMAC-SHA256 signatures
 	// BEFORE parsing payloads or resolving org_id (Invariant #19).
 	r.Route("/api/v1/webhooks", func(r chi.Router) {
@@ -131,6 +135,16 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/resolve-owner", h.handleResolveQuarantineOwner)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/approvals", h.handleListApprovalsByQuarantine)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/approvals/{approval_id}", h.handleDecideApprovalRequest)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/dispatch-agent", h.handleDispatchAgent)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/agent-deliveries", h.handleListAgentDeliveriesByQuarantine)
+		})
+
+		r.Route("/agent-webhooks", func(r chi.Router) {
+			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/", h.handleListAgentWebhooks)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove)).Post("/", h.handleCreateAgentWebhook)
+			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetAgentWebhook)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove)).Put("/{id}", h.handleUpdateAgentWebhook)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove)).Delete("/{id}", h.handleDeleteAgentWebhook)
 		})
 
 		r.Route("/approvals", func(r chi.Router) {

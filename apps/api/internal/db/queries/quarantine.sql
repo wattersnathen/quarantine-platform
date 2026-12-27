@@ -527,3 +527,39 @@ JOIN test_runs tr
 WHERE trr.org_id = $1 AND trr.test_spec_id = $2
 ORDER BY trr.created_at DESC
 LIMIT $3;
+
+-- name: ListRecentResultsByWildcardSpec :many
+SELECT
+    trr.id,
+    trr.test_run_id,
+    trr.test_spec_id,
+    trr.raw_outcome,
+    trr.effective_outcome,
+    trr.structural_hash,
+    trr.error_type,
+    trr.error_message,
+    trr.stack_trace,
+    trr.failed_locator,
+    trr.artifact_urls,
+    trr.diagnostic_context,
+    trr.duration_ms,
+    trr.retry_count,
+    trr.created_at,
+    tr.run_type,
+    tr.github_run_id,
+    tr.branch,
+    tr.commit_sha,
+    tr.pr_number,
+    tr.ci_verdict
+FROM test_run_results trr
+JOIN test_runs tr
+  ON tr.org_id = trr.org_id AND tr.id = trr.test_run_id
+JOIN test_specs ts
+  ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
+WHERE trr.org_id = $1
+  AND ts.repo_id = $2
+  AND ts.suite = $3
+  AND ts.file_path = $4
+  AND ts.canonical_name = $5
+ORDER BY trr.created_at DESC
+LIMIT $6;

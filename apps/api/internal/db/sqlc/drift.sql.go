@@ -14,6 +14,65 @@ import (
 	"github.com/pgvector/pgvector-go"
 )
 
+const annotateDriftIncidentDiagnosis = `-- name: AnnotateDriftIncidentDiagnosis :one
+UPDATE drift_incidents
+SET diagnosis_status = 'DIAGNOSING',
+    assigned_actor = $3,
+    resolution_notes = $4,
+    updated_at = now()
+WHERE org_id = $1
+  AND id = $2
+  AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+`
+
+type AnnotateDriftIncidentDiagnosisParams struct {
+	OrgID           uuid.UUID `json:"org_id"`
+	ID              uuid.UUID `json:"id"`
+	AssignedActor   string    `json:"assigned_actor"`
+	ResolutionNotes string    `json:"resolution_notes"`
+}
+
+func (q *Queries) AnnotateDriftIncidentDiagnosis(ctx context.Context, arg AnnotateDriftIncidentDiagnosisParams) (DriftIncident, error) {
+	row := q.db.QueryRow(ctx, annotateDriftIncidentDiagnosis,
+		arg.OrgID,
+		arg.ID,
+		arg.AssignedActor,
+		arg.ResolutionNotes,
+	)
+	var i DriftIncident
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.RepoID,
+		&i.QuarantineRecordID,
+		&i.TestSpecID,
+		&i.TriggerResultID,
+		&i.ObservedHash,
+		&i.ObservedErrorType,
+		&i.ObservedNormalizedMessage,
+		&i.ObservedStackAnchor,
+		&i.ObservedFailedLocator,
+		&i.ClosestSignatureID,
+		&i.VectorSimilarity,
+		&i.EmbeddingModel,
+		&i.JudgeModel,
+		&i.LlmVerdict,
+		&i.Confidence,
+		&i.Explanation,
+		&i.DiagnosisStatus,
+		&i.AssignedActor,
+		&i.ResolutionAction,
+		&i.ResolutionNotes,
+		&i.FixPrUrl,
+		&i.ResolvedByActor,
+		&i.ResolvedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const claimDriftIncident = `-- name: ClaimDriftIncident :one
 UPDATE drift_incidents
 SET diagnosis_status = 'DIAGNOSING',

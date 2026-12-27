@@ -62,6 +62,39 @@ func AuthMiddlewareWithVerifier(pool *pgxpool.Pool, verifier JWTVerifier) func(h
 				return
 			}
 
+			if strings.HasPrefix(token, AgentTokenPrefix) {
+				tokenHash := HashAPIKey(token)
+				row, err := queries.LookupAgentScopedTokenByHash(r.Context(), tokenHash)
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						writeAuthError(w, http.StatusUnauthorized, "unauthorized", "invalid, expired, or revoked agent token")
+						return
+					}
+					writeAuthError(w, http.StatusInternalServerError, "internal_error", "authentication lookup failed")
+					return
+				}
+
+				// Defense-in-depth (Invariant #15): short-lived agent tokens always execute as
+				// actor_type='agent' and can NEVER hold quarantine:approve.
+				if err := ValidateActorAndScopes(ActorTypeAgent, row.Scopes); err != nil {
+					writeAuthError(w, http.StatusForbidden, "forbidden", err.Error())
+					return
+				}
+
+				repoID := row.RepoID
+				recID := row.QuarantineRecordID
+				tc := Context{
+					OrgID:              row.OrgID,
+					RepoID:             &repoID,
+					QuarantineRecordID: &recID,
+					ActorID:            "agent_token:" + row.ID.String(),
+					ActorType:          ActorTypeAgent,
+					Scopes:             row.Scopes,
+				}
+				next.ServeHTTP(w, r.WithContext(WithContext(r.Context(), tc)))
+				return
+			}
+
 			if verifier == nil {
 				writeAuthError(w, http.StatusUnauthorized, "unauthorized", "unsupported or invalid token format")
 				return

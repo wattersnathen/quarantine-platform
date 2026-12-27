@@ -316,6 +316,9 @@ func (w *HeartbeatSweepWorker) Work(ctx context.Context, job *river.Job[Heartbea
 			if err := repairOrphanedPendingRerunsTx(tenantCtx, tx, w.schema, orgID); err != nil {
 				return err
 			}
+			if err := repairOrphanedPendingAgentDeliveriesTx(tenantCtx, tx, w.schema, orgID); err != nil {
+				return err
+			}
 
 			candidates, err := q.ListHeartbeatCandidatesForOrg(tenantCtx, orgID)
 			if err != nil {
@@ -402,6 +405,52 @@ func repairOrphanedPendingRerunsTx(ctx context.Context, tx pgx.Tx, riverSchema s
 	`, pgx.Identifier{schema}.Sanitize(), pgx.Identifier{schema}.Sanitize())
 
 	_, err := tx.Exec(ctx, query, orgID, JobKindDispatchRerun)
+	return err
+}
+
+// repairOrphanedPendingAgentDeliveriesTx finalizes any PENDING agent_webhook_deliveries whose
+// River delivery job reached discarded/cancelled (e.g., due to a DB blip on the final attempt)
+// and atomically revokes any unrevoked agent_scoped_tokens belonging to those failed deliveries.
+func repairOrphanedPendingAgentDeliveriesTx(ctx context.Context, tx pgx.Tx, riverSchema string, orgID uuid.UUID) error {
+	schema := strings.TrimSpace(riverSchema)
+	if schema == "" {
+		schema = db.RiverSchema
+	}
+	// Runs inside tenant.WithTenantTx (FORCE ROW LEVEL SECURITY on agent_webhook_deliveries & agent_scoped_tokens).
+	sanitized := pgx.Identifier{schema}.Sanitize()
+	query := fmt.Sprintf(`
+		WITH finalized AS (
+			UPDATE agent_webhook_deliveries d
+			SET status = 'FAILED',
+			    last_error = COALESCE(NULLIF(d.last_error, ''), 'agent webhook delivery job exhausted retries or was cancelled'),
+			    updated_at = now()
+			WHERE d.org_id = $1
+			  AND d.status = 'PENDING'
+			  AND EXISTS (
+			      SELECT 1
+			      FROM %s.river_job j
+			      WHERE j.kind = $2
+			        AND j.args->>'delivery_id' = d.id::text
+			        AND j.state IN ('discarded', 'cancelled')
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1
+			      FROM %s.river_job j2
+			      WHERE j2.kind = $2
+			        AND j2.args->>'delivery_id' = d.id::text
+			        AND j2.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
+			  )
+			RETURNING d.org_id, d.id
+		)
+		UPDATE agent_scoped_tokens t
+		SET revoked_at = now()
+		FROM finalized f
+		WHERE t.org_id = f.org_id
+		  AND t.delivery_id = f.id
+		  AND t.revoked_at IS NULL
+	`, sanitized, sanitized)
+
+	_, err := tx.Exec(ctx, query, orgID, JobKindAgentWebhookDeliver)
 	return err
 }
 
@@ -564,6 +613,12 @@ func NewRiverClient(
 		pool:   pool,
 		svc:    svc,
 		logger: cfg.Logger,
+	})
+	river.AddWorker(workers, &AgentWebhookDeliverWorker{
+		pool:          pool,
+		cipher:        intCipher,
+		allowLoopback: cfg.AllowInsecureIntegrationLoopback,
+		logger:        cfg.Logger,
 	})
 
 	rc := &river.Config{
