@@ -28,7 +28,7 @@ The Phase 1–4 Next.js UI (`apps/web`) proved every backend capability end-to-e
    - Replace generic text-filled cards with **scannable tables, structured key-value inspection rails, visual state steppers, and progressive disclosure** (raw JSON and deep technical metadata stay tucked behind drawers/tabs, never dumped inline).
 2. **Action-First, Self-Explanatory Screens (Zero Tribal Knowledge)**:
    - Every detail view answers three questions in under 3 seconds:
-     1. **Where is this spec right now?** (Visual lifecycle stepper: `HEALTHY → PROPOSED → QUARANTINED → DRIFT/DIAGNOSING → CANDIDATE_RECOVERY → BURN-IN → HEALTHY`.)
+     1. **Where is this spec right now?** (Visual lifecycle stepper covering the main recovery path `HEALTHY → PROPOSED_QUARANTINE → QUARANTINED → CANDIDATE_RECOVERY (Burn-In) → PROPOSED_UNQUARANTINE → HEALTHY` plus explicit side branches for `DRIFT_DETECTED → DIAGNOSING → REGRESSION_ESCALATED` and terminal `RETIRED`.)
      2. **Why is it here?** (Concise visual evidence summary: inline screenshot, error diff, PR-overlap badge, or `3/3` Burn-In progress bar.)
      3. **What is the single recommended next action, and what will happen if I click it?** (One clear primary CTA with plain-language consequence text; secondary actions grouped cleanly.)
 3. **Zero-Friction Internal Onboarding & Live Rule Editing**:
@@ -77,7 +77,7 @@ Replace the current raw `/settings` form dump with a **First-Run Guided Setup & 
   - Replace text status badges with a clean horizontal lifecycle bar showing current stage and completed gates.
   - Auto-poll in-flight `HEARTBEAT` / `BURN_IN` / `DIAGNOSE` jobs (`PENDING → DISPATCHED → 2/3 shards passed`) with direct links to GitHub Actions runs.
 - **Plain-Language Resolution Cards**:
-  - Explain clearly what each Drift resolution does before clicking (*"Append Signature: keeps spec quarantined and masks this new error too"* vs. *"Escalate Regression: blocks CI until fixed"* vs. *"Link Fix PR: moves to recovery & triggers Burn-In on merge"*).
+  - Explain clearly what each Drift resolution does before clicking (*"Append Signature: keeps spec quarantined and masks this new error too"* vs. *"Escalate Regression: moves to `REGRESSION_ESCALATED` and blocks CI until fixed"* vs. *"Link Fix PR: moves to `CANDIDATE_RECOVERY`; automatically starts Burn-In on merge when GitHub merge automation is enabled and the PR targets the repo's default branch—or immediately starts Burn-In for an already-merged PR via `trigger_burn_in` / manual Burn-In trigger"*).
 
 ### C. Approvals Inbox (`/approvals`)
 - Scannable 2-pane layout with generous whitespace and visual proof chips:
