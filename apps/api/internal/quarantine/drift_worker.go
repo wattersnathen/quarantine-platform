@@ -236,6 +236,25 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		repoIDForTel     = recDetail.RepoID
 		recordIDForTel   = recDetail.ID
 	)
+	isShadowModeNow := func() bool {
+		var shadow bool
+		if sErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+			p, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, recDetail.RepoID, &policy.SpecMatchContext{
+				FilePath: recDetail.FilePath,
+				Suite:    recDetail.Suite,
+				Variant:  recDetail.VariantKey,
+			})
+			if err != nil {
+				return err
+			}
+			shadow = p.Effective.ShadowMode
+			return nil
+		}); sErr != nil {
+			return false
+		}
+		return shadow
+	}
+
 	checkBudgetBeforeCall := func() bool {
 		if llmCircuitBroken {
 			return false
@@ -291,6 +310,9 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			text := drift.RenderSignatureEmbeddingText(sig.ErrorType, sig.NormalizedMessage, sig.FailedLocator, stackAnchor)
 			if text == "" {
 				continue
+			}
+			if isShadowModeNow() {
+				return nil
 			}
 			if !checkBudgetBeforeCall() {
 				embedFailedNonRetryable = true
@@ -353,7 +375,7 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				observedFP.FailedLocator,
 				observedFP.StackAnchor,
 			)
-			if obsText != "" && checkBudgetBeforeCall() {
+			if obsText != "" && !isShadowModeNow() && checkBudgetBeforeCall() {
 				embStart := time.Now()
 				vec, embErr := w.embedder.Embed(ctx, obsText)
 				embLatMs := int(time.Since(embStart).Milliseconds())
@@ -404,7 +426,18 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		// Step 2b: Short tenant-scoped tx to persist backfilled baseline embeddings and run
 		// real PostgreSQL pgvector cosine similarity (<=>) under FORCE ROW LEVEL SECURITY.
 		if len(newlyEmbedded) > 0 || len(obsEmbedding) == drift.EmbeddingDimensions {
+			var abortedByShadow bool
 			if err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+				if p, _, pErr := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, recDetail.RepoID, &policy.SpecMatchContext{
+					FilePath: recDetail.FilePath,
+					Suite:    recDetail.Suite,
+					Variant:  recDetail.VariantKey,
+				}); pErr != nil {
+					return pErr
+				} else if p.Effective.ShadowMode {
+					abortedByShadow = true
+					return nil
+				}
 				for _, item := range newlyEmbedded {
 					if err := q.UpdateFailureSignatureEmbedding(tenantCtx, sqlcdb.UpdateFailureSignatureEmbeddingParams{
 						OrgID:          job.Args.OrgID,
@@ -440,6 +473,9 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				return nil
 			}); err != nil {
 				return err
+			}
+			if abortedByShadow {
+				return nil
 			}
 		}
 	}
@@ -489,14 +525,18 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 	}
 
 	// Step 2c: Outbound Stage 2 DriftJudge strictly outside any DB transaction (Invariant #12).
-	// Recheck budget immediately before invoking judge in case earlier embedding calls hit the cap.
+	// Recheck shadow mode and budget immediately before invoking judge in case policy changed mid-flight.
+	if isShadowModeNow() {
+		return nil
+	}
 	if judgeConfigured {
 		_ = checkBudgetBeforeCall()
 	}
 	var (
-		verdict            drift.JudgeVerdict
-		judgeErr           error
-		cancelAfterPersist error
+		verdict                drift.JudgeVerdict
+		judgeErr               error
+		cancelAfterPersist     error
+		driftJudgeUsageEventID *uuid.UUID
 	)
 	if llmCircuitBroken && judgeConfigured {
 		verdict = drift.JudgeVerdict{
@@ -580,7 +620,7 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 					u.HTTPStatus = 200
 				}
 				confCopy := verdict.Confidence
-				_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+				if evID, telErr := w.svc.RecordLLMUsageEventReturningID(tenantCtx, RecordLLMUsageInput{
 					RepoID:                 &repoIDForTel,
 					QuarantineRecordID:     &recordIDForTel,
 					Provider:               u.Provider,
@@ -598,7 +638,9 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 					EstimatedCostUSDMicros: u.EstimatedCostUSDMicros,
 					OutcomeVerdict:         string(verdict.Verdict),
 					Confidence:             &confCopy,
-				})
+				}); telErr == nil && evID != uuid.Nil {
+					driftJudgeUsageEventID = &evID
+				}
 			}
 		}
 	}
@@ -824,6 +866,7 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			FixPrUrl:                  "",
 			ResolvedByActor:           resBy,
 			ResolvedAt:                resolvedAt,
+			LlmUsageEventID:           driftJudgeUsageEventID,
 		})
 		if err != nil {
 			_ = sp.Rollback(tenantCtx)

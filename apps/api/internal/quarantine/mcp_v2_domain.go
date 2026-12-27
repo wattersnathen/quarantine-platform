@@ -382,32 +382,35 @@ func enrichHumanOverrideFromSpec(
 			Guidance:      "Human reverted automated quarantine — do not re-propose while cooldown is active.",
 		}
 	}
-	if hasActiveCooldown || specMeta.HumanLocked {
+	if hasActiveCooldown {
 		decider := ""
 		if specMeta.LastHumanOverrideBy.Valid {
 			decider = specMeta.LastHumanOverrideBy.String
-		} else if specMeta.HumanLockedBy.Valid {
-			decider = specMeta.HumanLockedBy.String
-		}
-		reason := strings.TrimSpace(specMeta.LastHumanOverrideReason)
-		if reason == "" {
-			reason = strings.TrimSpace(specMeta.HumanLockReason)
-		}
-		decision := "HUMAN_LOCKED"
-		guidance := "Spec is human-locked — automated quarantine and auto-unquarantine are disabled."
-		if hasActiveCooldown {
-			decision = "COOLDOWN_ACTIVE"
-			guidance = "Human override cooldown is active — do not re-propose until cooldown_until passes."
 		}
 		return &HumanOverrideContextDTO{
-			Decision:      decision,
+			Decision:      "COOLDOWN_ACTIVE",
 			RequestType:   "HUMAN_OVERRIDE",
 			DecidedByUser: decider,
-			Reason:        reason,
+			Reason:        strings.TrimSpace(specMeta.LastHumanOverrideReason),
 			DecidedAt:     specMeta.LastHumanOverrideAt,
 			CooldownUntil: specMeta.ReproposeCooldownUntil,
 			HumanLocked:   specMeta.HumanLocked,
-			Guidance:      guidance,
+			Guidance:      "Human override cooldown is active — do not re-propose until cooldown_until passes.",
+		}
+	}
+	if specMeta.HumanLocked {
+		decider := ""
+		if specMeta.HumanLockedBy.Valid {
+			decider = specMeta.HumanLockedBy.String
+		}
+		return &HumanOverrideContextDTO{
+			Decision:      "HUMAN_LOCKED",
+			RequestType:   "HUMAN_OVERRIDE",
+			DecidedByUser: decider,
+			Reason:        strings.TrimSpace(specMeta.HumanLockReason),
+			DecidedAt:     specMeta.HumanLockedAt,
+			HumanLocked:   true,
+			Guidance:      "Spec is human-locked — automated quarantine and auto-unquarantine are disabled.",
 		}
 	}
 	return nil

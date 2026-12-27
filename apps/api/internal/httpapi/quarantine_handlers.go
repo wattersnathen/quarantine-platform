@@ -115,6 +115,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		ManifestVersion   string                   `json:"manifest_version"`
 		RerunJobID        *uuid.UUID               `json:"rerun_job_id"`
 		RerunExecutionKey string                   `json:"rerun_execution_key"`
+		NativeExitCode    *int                     `json:"native_exit_code"`
 		Suite             string                   `json:"suite"`
 		ReportFormat      string                   `json:"report_format"`
 		RawReport         string                   `json:"raw_report"`
@@ -163,6 +164,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		ManifestVersion:   req.ManifestVersion,
 		RerunJobID:        req.RerunJobID,
 		RerunExecutionKey: req.RerunExecutionKey,
+		NativeExitCode:    req.NativeExitCode,
 		Observations:      observations,
 		RunErrors:         runErrors,
 	})

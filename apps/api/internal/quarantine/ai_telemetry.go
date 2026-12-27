@@ -276,9 +276,16 @@ type ListAIWasteAlertsResponse struct {
 // RecordLLMUsageEvent persists a single LLM/embedding usage event and updates daily AI rollups
 // atomically inside WithTenantTx, then emits low-cardinality Prometheus metrics and optional OTLP spans.
 func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInput) error {
+	_, err := s.RecordLLMUsageEventReturningID(ctx, in)
+	return err
+}
+
+// RecordLLMUsageEventReturningID persists a single LLM/embedding usage event and returns its
+// inserted UUID so downstream records/incidents can bind Layer 3 feedback to the exact evaluation.
+func (s *Service) RecordLLMUsageEventReturningID(ctx context.Context, in RecordLLMUsageInput) (uuid.UUID, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
-		return tenant.ErrMissingTenantContext
+		return uuid.Nil, tenant.ErrMissingTenantContext
 	}
 	provider := strings.TrimSpace(in.Provider)
 	if provider == "" {
@@ -292,7 +299,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 	switch op {
 	case "drift_embed", "drift_judge", "pr_relevance_judge", "ui_assistant":
 	default:
-		return fmt.Errorf("%w: invalid llm operation %q", ErrValidation, op)
+		return uuid.Nil, fmt.Errorf("%w: invalid llm operation %q", ErrValidation, op)
 	}
 	retryAttempt := in.RetryAttempt
 	if retryAttempt < 1 {
@@ -338,8 +345,9 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 	}
 
 	todayUTC := utcDateOnly(time.Now().UTC())
+	var insertedID uuid.UUID
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		if _, err := q.InsertLLMUsageEvent(ctx, sqlcdb.InsertLLMUsageEventParams{
+		evRow, err := q.InsertLLMUsageEvent(ctx, sqlcdb.InsertLLMUsageEventParams{
 			OrgID:                  tc.OrgID,
 			RepoID:                 in.RepoID,
 			QuarantineRecordID:     in.QuarantineRecordID,
@@ -361,9 +369,11 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 			Confidence:             confParam,
 			ErrorCode:              errCode,
 			CircuitBroken:          in.CircuitBroken,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		insertedID = evRow.ID
 
 		return q.UpsertAnalyticsDailyAIMetricsLLM(ctx, sqlcdb.UpsertAnalyticsDailyAIMetricsLLMParams{
 			OrgID:                     tc.OrgID,
@@ -381,7 +391,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 		})
 	})
 	if err != nil {
-		return err
+		return uuid.Nil, err
 	}
 
 	metricStatus := "ok"
@@ -415,7 +425,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 			ErrorCode:      errCode,
 		})
 	}
-	return nil
+	return insertedID, nil
 }
 
 // CheckLLMBudgetAndCircuitBreaker evaluates org/repo monthly token budget, daily USD cap,

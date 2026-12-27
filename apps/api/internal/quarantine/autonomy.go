@@ -52,45 +52,50 @@ type ShadowROISummaryInput struct {
 
 // ShadowROIMetricsDTO summarizes counterfactual Shadow Mode ROI & autonomy execution counts.
 type ShadowROIMetricsDTO struct {
-	ShadowRunsTotal            int64   `json:"shadow_runs_total"`
-	ShadowRunsWouldUnblock     int64   `json:"shadow_runs_would_unblock"`
-	ShadowWouldUnblockRatePct  float64 `json:"shadow_would_unblock_rate_pct"`
-	ShadowMaskedKnownFailures  int64   `json:"shadow_masked_known_failures"`
-	ShadowSkippedWouldCount    int64   `json:"shadow_skipped_would_count"`
-	ShadowTotalNoiseSaved      int64   `json:"shadow_total_noise_saved"`
-	WouldAutoQuarantineCount   int64   `json:"would_auto_quarantine_count"`
-	WouldAutoUnquarantineCount int64   `json:"would_auto_unquarantine_count"`
-	AutoQuarantinesActivated   int64   `json:"auto_quarantines_activated"`
-	AutoQuarantinesReverted    int64   `json:"auto_quarantines_reverted"`
-	AutoUnquarantinesCompleted int64   `json:"auto_unquarantines_completed"`
+	ShadowRunsTotal             int64   `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock      int64   `json:"shadow_runs_would_unblock"`
+	ShadowWouldUnblockRatePct   float64 `json:"shadow_would_unblock_rate_pct"`
+	ShadowMaskedKnownFailures   int64   `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount     int64   `json:"shadow_skipped_would_count"`
+	ShadowTotalNoiseSaved       int64   `json:"shadow_total_noise_saved"`
+	ShadowDriftUnevaluatedCount int64   `json:"shadow_drift_unevaluated_count"`
+	Stage2DriftEvaluated        bool    `json:"stage2_drift_evaluated"`
+	Stage2DriftNote             string  `json:"stage2_drift_note"`
+	WouldAutoQuarantineCount    int64   `json:"would_auto_quarantine_count"`
+	WouldAutoUnquarantineCount  int64   `json:"would_auto_unquarantine_count"`
+	AutoQuarantinesActivated    int64   `json:"auto_quarantines_activated"`
+	AutoQuarantinesReverted     int64   `json:"auto_quarantines_reverted"`
+	AutoUnquarantinesCompleted  int64   `json:"auto_unquarantines_completed"`
 }
 
 // ShadowROIDailyPointDTO is one UTC day bucket in GET /api/v1/analytics/shadow-roi.
 type ShadowROIDailyPointDTO struct {
-	Date                       string `json:"date"`
-	ShadowRunsTotal            int64  `json:"shadow_runs_total"`
-	ShadowRunsWouldUnblock     int64  `json:"shadow_runs_would_unblock"`
-	ShadowMaskedKnownFailures  int64  `json:"shadow_masked_known_failures"`
-	ShadowSkippedWouldCount    int64  `json:"shadow_skipped_would_count"`
-	AutoQuarantinesActivated   int64  `json:"auto_quarantines_activated"`
-	AutoQuarantinesReverted    int64  `json:"auto_quarantines_reverted"`
-	AutoUnquarantinesCompleted int64  `json:"auto_unquarantines_completed"`
+	Date                        string `json:"date"`
+	ShadowRunsTotal             int64  `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock      int64  `json:"shadow_runs_would_unblock"`
+	ShadowMaskedKnownFailures   int64  `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount     int64  `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount int64  `json:"shadow_drift_unevaluated_count"`
+	AutoQuarantinesActivated    int64  `json:"auto_quarantines_activated"`
+	AutoQuarantinesReverted     int64  `json:"auto_quarantines_reverted"`
+	AutoUnquarantinesCompleted  int64  `json:"auto_unquarantines_completed"`
 }
 
 // ShadowROIRepoRollupDTO breaks down shadow & autonomy metrics by repository.
 type ShadowROIRepoRollupDTO struct {
-	RepoID                     uuid.UUID `json:"repo_id"`
-	GithubFullName             string    `json:"github_full_name"`
-	ShadowModeActive           bool      `json:"shadow_mode_active"`
-	AutonomyTemplate           string    `json:"autonomy_template"`
-	AutonomyPaused             bool      `json:"autonomy_paused"`
-	ShadowRunsTotal            int64     `json:"shadow_runs_total"`
-	ShadowRunsWouldUnblock     int64     `json:"shadow_runs_would_unblock"`
-	ShadowMaskedKnownFailures  int64     `json:"shadow_masked_known_failures"`
-	ShadowSkippedWouldCount    int64     `json:"shadow_skipped_would_count"`
-	AutoQuarantinesActivated   int64     `json:"auto_quarantines_activated"`
-	AutoQuarantinesReverted    int64     `json:"auto_quarantines_reverted"`
-	AutoUnquarantinesCompleted int64     `json:"auto_unquarantines_completed"`
+	RepoID                      uuid.UUID `json:"repo_id"`
+	GithubFullName              string    `json:"github_full_name"`
+	ShadowModeActive            bool      `json:"shadow_mode_active"`
+	AutonomyTemplate            string    `json:"autonomy_template"`
+	AutonomyPaused              bool      `json:"autonomy_paused"`
+	ShadowRunsTotal             int64     `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock      int64     `json:"shadow_runs_would_unblock"`
+	ShadowMaskedKnownFailures   int64     `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount     int64     `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount int64     `json:"shadow_drift_unevaluated_count"`
+	AutoQuarantinesActivated    int64     `json:"auto_quarantines_activated"`
+	AutoQuarantinesReverted     int64     `json:"auto_quarantines_reverted"`
+	AutoUnquarantinesCompleted  int64     `json:"auto_unquarantines_completed"`
 }
 
 // ShadowROISummaryDTO is returned by GET /api/v1/analytics/shadow-roi.
@@ -411,9 +416,9 @@ func (s *Service) RevertQuarantine(ctx context.Context, in RevertQuarantineInput
 		surface = "api"
 	}
 	switch surface {
-	case "api", "web":
+	case "api", "web", "slack":
 	default:
-		return RevertQuarantineResponse{}, fmt.Errorf("%w: surface must be api or web", ErrValidation)
+		return RevertQuarantineResponse{}, fmt.Errorf("%w: surface must be api, web, or slack", ErrValidation)
 	}
 	reason := truncateError(strings.TrimSpace(in.Reason), 1000)
 	if reason == "" {
@@ -716,11 +721,14 @@ func (s *Service) GetShadowROISummary(ctx context.Context, in ShadowROISummaryIn
 			summary.ShadowRunsWouldUnblock += r.ShadowRunsWouldUnblock
 			summary.ShadowMaskedKnownFailures += r.ShadowMaskedKnownFailures
 			summary.ShadowSkippedWouldCount += r.ShadowSkippedWouldCount
+			summary.ShadowDriftUnevaluatedCount += r.ShadowDriftUnevaluatedCount
 			summary.AutoQuarantinesActivated += r.AutoQuarantinesActivated
 			summary.AutoQuarantinesReverted += r.AutoQuarantinesReverted
 			summary.AutoUnquarantinesCompleted += r.AutoUnquarantinesCompleted
 		}
 		summary.ShadowTotalNoiseSaved = summary.ShadowMaskedKnownFailures + summary.ShadowSkippedWouldCount
+		summary.Stage2DriftEvaluated = false
+		summary.Stage2DriftNote = "Stage 2 drift LLM classification is intentionally suppressed in Shadow Mode to avoid live state mutations and external LLM spend; shadow_drift_unevaluated_count reports Stage 1 signature mismatches observed during shadow runs."
 		summary.WouldAutoQuarantineCount = shadowEvs.WouldAutoQuarantineCount
 		summary.WouldAutoUnquarantineCount = shadowEvs.WouldAutoUnquarantineCount
 		if summary.ShadowRunsTotal > 0 {
@@ -736,6 +744,7 @@ func (s *Service) GetShadowROISummary(ctx context.Context, in ShadowROISummaryIn
 				pt.ShadowRunsWouldUnblock = row.ShadowRunsWouldUnblock
 				pt.ShadowMaskedKnownFailures = row.ShadowMaskedKnownFailures
 				pt.ShadowSkippedWouldCount = row.ShadowSkippedWouldCount
+				pt.ShadowDriftUnevaluatedCount = row.ShadowDriftUnevaluatedCount
 				pt.AutoQuarantinesActivated = row.AutoQuarantinesActivated
 				pt.AutoQuarantinesReverted = row.AutoQuarantinesReverted
 				pt.AutoUnquarantinesCompleted = row.AutoUnquarantinesCompleted
@@ -753,18 +762,19 @@ func (s *Service) GetShadowROISummary(ctx context.Context, in ShadowROISummaryIn
 			snap := resolveSnapshotFromRows(orgRow, repoRow, nil)
 			rr := rollupByRepo[repoRow.ID]
 			repoDTOs = append(repoDTOs, ShadowROIRepoRollupDTO{
-				RepoID:                     repoRow.ID,
-				GithubFullName:             repoRow.GithubFullName,
-				ShadowModeActive:           snap.Effective.ShadowMode,
-				AutonomyTemplate:           snap.Effective.AutonomyTemplate,
-				AutonomyPaused:             snap.Effective.AutonomyPaused,
-				ShadowRunsTotal:            rr.ShadowRunsTotal,
-				ShadowRunsWouldUnblock:     rr.ShadowRunsWouldUnblock,
-				ShadowMaskedKnownFailures:  rr.ShadowMaskedKnownFailures,
-				ShadowSkippedWouldCount:    rr.ShadowSkippedWouldCount,
-				AutoQuarantinesActivated:   rr.AutoQuarantinesActivated,
-				AutoQuarantinesReverted:    rr.AutoQuarantinesReverted,
-				AutoUnquarantinesCompleted: rr.AutoUnquarantinesCompleted,
+				RepoID:                      repoRow.ID,
+				GithubFullName:              repoRow.GithubFullName,
+				ShadowModeActive:            snap.Effective.ShadowMode,
+				AutonomyTemplate:            snap.Effective.AutonomyTemplate,
+				AutonomyPaused:              snap.Effective.AutonomyPaused,
+				ShadowRunsTotal:             rr.ShadowRunsTotal,
+				ShadowRunsWouldUnblock:      rr.ShadowRunsWouldUnblock,
+				ShadowMaskedKnownFailures:   rr.ShadowMaskedKnownFailures,
+				ShadowSkippedWouldCount:     rr.ShadowSkippedWouldCount,
+				ShadowDriftUnevaluatedCount: rr.ShadowDriftUnevaluatedCount,
+				AutoQuarantinesActivated:    rr.AutoQuarantinesActivated,
+				AutoQuarantinesReverted:     rr.AutoQuarantinesReverted,
+				AutoUnquarantinesCompleted:  rr.AutoUnquarantinesCompleted,
 			})
 		}
 
@@ -783,9 +793,8 @@ func (s *Service) GetShadowROISummary(ctx context.Context, in ShadowROISummaryIn
 	return out, err
 }
 
-// recordProposalHumanFeedbackTx records a Layer 3 human-agreement feedback row linked to the
-// originating pr_relevance_judge LLM usage event for rec (strictly for records originated by
-// ProposalEvaluateWorker / policy-engine, bounded by rec.CreatedAt, and deduplicated per usage event).
+// recordProposalHumanFeedbackTx records a Layer 3 human-agreement feedback row strictly bound
+// to the exact originating pr_relevance_judge llm_usage_event_id persisted on rec.
 func recordProposalHumanFeedbackTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -794,17 +803,13 @@ func recordProposalHumanFeedbackTx(
 	specID uuid.UUID,
 	humanDecision, surface, notes, decidedBy string,
 ) error {
-	// Only attribute pr_relevance_judge feedback to records originated by the built-in proposal
-	// worker or policy engine; manual human or external MCP proposals do not invoke pr_relevance_judge.
-	if rec.CreatedByActor != "agent:proposal-worker" && rec.AutonomyOrigin != AutonomyOriginPolicyEngine {
+	if rec.LlmUsageEventID == nil || *rec.LlmUsageEventID == uuid.Nil {
 		return nil
 	}
 
-	ev, err := q.GetLatestLLMUsageBySpecAndOperation(ctx, sqlcdb.GetLatestLLMUsageBySpecAndOperationParams{
-		OrgID:      orgID,
-		TestSpecID: &specID,
-		Operation:  "pr_relevance_judge",
-		CreatedAt:  rec.CreatedAt.Add(2 * time.Second),
+	ev, err := q.GetLLMUsageEventByID(ctx, sqlcdb.GetLLMUsageEventByIDParams{
+		OrgID: orgID,
+		ID:    *rec.LlmUsageEventID,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -812,9 +817,7 @@ func recordProposalHumanFeedbackTx(
 		}
 		return err
 	}
-
-	// Only attribute recent relevance judge evaluations (within 14 days of record creation).
-	if rec.CreatedAt.Sub(ev.CreatedAt) > 14*24*time.Hour {
+	if ev.CircuitBroken || ev.Operation != "pr_relevance_judge" || strings.TrimSpace(ev.OutcomeVerdict) == "" {
 		return nil
 	}
 
@@ -851,9 +854,8 @@ func recordProposalHumanFeedbackTx(
 	})
 }
 
-// recordDriftHumanFeedbackTx records a Layer 3 human-agreement feedback row linked to the
-// originating drift_judge LLM usage event for inc (skipping unjudged/circuit-broken incidents
-// and deduplicating per usage event).
+// recordDriftHumanFeedbackTx records a Layer 3 human-agreement feedback row strictly bound
+// to the exact originating drift_judge llm_usage_event_id persisted on inc.
 func recordDriftHumanFeedbackTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -872,17 +874,13 @@ func recordDriftHumanFeedbackTx(
 		return nil
 	}
 
-	// Skip incidents that were never classified by a real drift LLM judge.
-	jm := strings.ToLower(strings.TrimSpace(inc.JudgeModel))
-	if jm == "" || jm == "unconfigured" || jm == "circuit_breaker" || jm == "none" {
+	if inc.LlmUsageEventID == nil || *inc.LlmUsageEventID == uuid.Nil {
 		return nil
 	}
 
-	ev, err := q.GetLatestLLMUsageByRecordAndOperation(ctx, sqlcdb.GetLatestLLMUsageByRecordAndOperationParams{
-		OrgID:              orgID,
-		QuarantineRecordID: &recordID,
-		Operation:          "drift_judge",
-		CreatedAt:          inc.CreatedAt.Add(2 * time.Second),
+	ev, err := q.GetLLMUsageEventByID(ctx, sqlcdb.GetLLMUsageEventByIDParams{
+		OrgID: orgID,
+		ID:    *inc.LlmUsageEventID,
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -890,8 +888,7 @@ func recordDriftHumanFeedbackTx(
 		}
 		return err
 	}
-
-	if inc.CreatedAt.Sub(ev.CreatedAt) > 14*24*time.Hour {
+	if ev.CircuitBroken || ev.Operation != "drift_judge" || strings.TrimSpace(ev.OutcomeVerdict) == "" {
 		return nil
 	}
 

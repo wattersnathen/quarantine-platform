@@ -1103,6 +1103,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	}
 	semanticEvaluated := false
 	semanticConfidence := 0.0
+	var relevanceUsageEventID *uuid.UUID
 	if relevance.RelevanceJudgeConfigured(w.judge) {
 		repoIDForTel := evalCtx.RepoID
 		specIDForTel := evalCtx.TestSpecID
@@ -1213,7 +1214,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 						u.HTTPStatus = 200
 					}
 					confCopy := relVerdict.Confidence
-					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+					if evID, telErr := w.svc.RecordLLMUsageEventReturningID(tenantCtx, RecordLLMUsageInput{
 						RepoID:                 &repoIDForTel,
 						TestSpecID:             &specIDForTel,
 						Provider:               u.Provider,
@@ -1231,7 +1232,9 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 						EstimatedCostUSDMicros: u.EstimatedCostUSDMicros,
 						OutcomeVerdict:         string(relVerdict.Verdict),
 						Confidence:             &confCopy,
-					})
+					}); telErr == nil && evID != uuid.Nil {
+						relevanceUsageEventID = &evID
+					}
 				}
 			}
 			if relErr != nil {
@@ -1271,9 +1274,17 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	}
 
 	// Phase 3: Short tenant-scoped write transaction (canonical lock order:
-	// repositories -> test_specs -> quarantine_records -> approval_requests -> domain_events -> River).
+	// organizations FOR SHARE -> repositories FOR NO KEY UPDATE -> test_specs -> quarantine_records -> approval_requests -> domain_events -> River).
+	// Acquiring FOR SHARE on organizations serializes cleanly with PauseOrgAutonomy (FOR NO KEY UPDATE)
+	// so an in-flight auto_soft_fail activation can never commit on a stale unpaused org snapshot.
 	var restartErr error
 	txErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+		if _, err := q.LockOrganizationForShare(tenantCtx, job.Args.OrgID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
 		if _, err := q.LockRepositoryForUpdate(tenantCtx, sqlcdb.LockRepositoryForUpdateParams{
 			OrgID: job.Args.OrgID,
 			ID:    evalCtx.RepoID,
@@ -1475,6 +1486,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 				ResolvedAt:      nil,
 				OwnerSource:     "",
 				AutonomyOrigin:  AutonomyOriginPolicyEngine,
+				LlmUsageEventID: relevanceUsageEventID,
 			})
 			if err != nil {
 				return err
@@ -1534,9 +1546,9 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 				return err
 			}
 			if err := enqueueIntegrationNotificationsTx(tenantCtx, q, tx, w.svc.jobInserter(), job.Args.OrgID, integrationNotificationInput{
-				EventType:      "quarantine.activated",
+				EventType:      "quarantine.autonomy.activated",
 				RecordID:       rec.ID,
-				IdempotencyKey: fmt.Sprintf("quarantine.activated:%s", ev.EventID),
+				IdempotencyKey: fmt.Sprintf("quarantine.autonomy.activated:%s", ev.EventID),
 			}); err != nil {
 				return err
 			}
@@ -1603,6 +1615,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			ResolvedAt:      nil,
 			OwnerSource:     "",
 			AutonomyOrigin:  AutonomyOriginAgentProposal,
+			LlmUsageEventID: relevanceUsageEventID,
 		})
 		if err != nil {
 			return err

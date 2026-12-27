@@ -1,9 +1,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -74,5 +77,66 @@ func TestAPIClient_RejectsCrossHostRedirect(t *testing.T) {
 	_, err := client.FetchSkipManifest(context.Background(), uuid.New())
 	if err == nil {
 		t.Fatalf("expected cross-host redirect to be rejected")
+	}
+}
+
+func TestExecute_ShadowModePreservesNonZeroNativeExitWithPassingObservations(t *testing.T) {
+	tmpDir := t.TempDir()
+	reportPath := filepath.Join(tmpDir, "junit.xml")
+	junitXML := `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="suite" tests="1" failures="0">
+  <testcase classname="tests/ok.spec.ts" name="passes fine" time="0.1"/>
+</testsuite>`
+
+	var gotReq IngestRunRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/ingest/runs" {
+			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+				t.Errorf("decode ingest request: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{
+				"run_id":"11111111-1111-1111-1111-111111111111",
+				"repo_id":"22222222-2222-2222-2222-222222222222",
+				"ci_verdict":"fail",
+				"shadow_mode":true,
+				"shadow_verdict":"pass",
+				"summary":{"total":1,"passed":1}
+			}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	outcome, err := Execute(context.Background(), Config{
+		APIURL:       srv.URL,
+		APIKey:       "qtk_live_test",
+		RepoID:       uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+		ReportFormat: "junit",
+		ReportPath:   reportPath,
+		Suite:        "default",
+		RunType:      DefaultRunType,
+		SkipManifest: false,
+		APITimeout:   2 * time.Second,
+		Command: []string{
+			"sh", "-c",
+			"cat <<'EOF' > \"$1\"\n" + junitXML + "\nEOF\nexit 2",
+			"_", reportPath,
+		},
+		Stdout:     &stdout,
+		Stderr:     &stderr,
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+	if gotReq.NativeExitCode == nil || *gotReq.NativeExitCode != 2 {
+		t.Fatalf("expected ingest request to carry native_exit_code=2, got %v", gotReq.NativeExitCode)
+	}
+	if outcome.NativeExitCode != 2 || outcome.ExitCode != 2 {
+		t.Fatalf("expected Shadow Mode to preserve native exit code 2, got ExitCode=%d NativeExitCode=%d", outcome.ExitCode, outcome.NativeExitCode)
 	}
 }

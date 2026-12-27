@@ -4,6 +4,22 @@ FROM organizations
 WHERE id = $1
 FOR NO KEY UPDATE;
 
+-- name: LockOrganizationForShare :one
+-- Conflicts with FOR NO KEY UPDATE taken by PauseOrgAutonomy / UpdateOrganizationPolicy
+-- while allowing concurrent readers across repositories in the same org.
+SELECT id
+FROM organizations
+WHERE id = $1
+FOR SHARE;
+
+-- name: LockRepositoryForShare :one
+-- Conflicts with FOR NO KEY UPDATE taken by PauseRepoAutonomy / UpdateRepositoryPolicy
+-- while allowing concurrent readers on the same repository.
+SELECT id
+FROM repositories
+WHERE org_id = $1 AND id = $2
+FOR SHARE;
+
 -- name: SetOrganizationAutonomyPaused :one
 UPDATE organizations
 SET plan_limits = jsonb_set(
@@ -78,7 +94,7 @@ SET status = 'HEALTHY',
     revert_reason = $5,
     updated_at = now()
 WHERE org_id = $1 AND id = $2 AND resolved_at IS NULL
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason;
+RETURNING *;
 
 -- name: UpsertAnalyticsDailyShadowMetrics :exec
 INSERT INTO analytics_daily_repo_metrics (
@@ -88,15 +104,17 @@ INSERT INTO analytics_daily_repo_metrics (
     shadow_runs_total,
     shadow_runs_would_unblock,
     shadow_masked_known_failures,
-    shadow_skipped_would_count
+    shadow_skipped_would_count,
+    shadow_drift_unevaluated_count
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8
 )
 ON CONFLICT (org_id, repo_id, bucket_date) DO UPDATE SET
     shadow_runs_total = analytics_daily_repo_metrics.shadow_runs_total + EXCLUDED.shadow_runs_total,
     shadow_runs_would_unblock = analytics_daily_repo_metrics.shadow_runs_would_unblock + EXCLUDED.shadow_runs_would_unblock,
     shadow_masked_known_failures = analytics_daily_repo_metrics.shadow_masked_known_failures + EXCLUDED.shadow_masked_known_failures,
     shadow_skipped_would_count = analytics_daily_repo_metrics.shadow_skipped_would_count + EXCLUDED.shadow_skipped_would_count,
+    shadow_drift_unevaluated_count = analytics_daily_repo_metrics.shadow_drift_unevaluated_count + EXCLUDED.shadow_drift_unevaluated_count,
     updated_at = now();
 
 -- name: UpsertAnalyticsDailyAutonomyMetrics :exec
@@ -123,6 +141,7 @@ SELECT
     COALESCE(SUM(shadow_runs_would_unblock), 0)::bigint AS shadow_runs_would_unblock,
     COALESCE(SUM(shadow_masked_known_failures), 0)::bigint AS shadow_masked_known_failures,
     COALESCE(SUM(shadow_skipped_would_count), 0)::bigint AS shadow_skipped_would_count,
+    COALESCE(SUM(shadow_drift_unevaluated_count), 0)::bigint AS shadow_drift_unevaluated_count,
     COALESCE(SUM(auto_quarantines_activated), 0)::bigint AS auto_quarantines_activated,
     COALESCE(SUM(auto_quarantines_reverted), 0)::bigint AS auto_quarantines_reverted,
     COALESCE(SUM(auto_unquarantines_completed), 0)::bigint AS auto_unquarantines_completed
@@ -141,6 +160,7 @@ SELECT
     COALESCE(SUM(shadow_runs_would_unblock), 0)::bigint AS shadow_runs_would_unblock,
     COALESCE(SUM(shadow_masked_known_failures), 0)::bigint AS shadow_masked_known_failures,
     COALESCE(SUM(shadow_skipped_would_count), 0)::bigint AS shadow_skipped_would_count,
+    COALESCE(SUM(shadow_drift_unevaluated_count), 0)::bigint AS shadow_drift_unevaluated_count,
     COALESCE(SUM(auto_quarantines_activated), 0)::bigint AS auto_quarantines_activated,
     COALESCE(SUM(auto_quarantines_reverted), 0)::bigint AS auto_quarantines_reverted,
     COALESCE(SUM(auto_unquarantines_completed), 0)::bigint AS auto_unquarantines_completed
@@ -183,6 +203,12 @@ INSERT INTO llm_human_feedback (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 )
 ON CONFLICT (org_id, llm_usage_event_id) WHERE llm_usage_event_id IS NOT NULL DO NOTHING;
+
+-- name: GetLLMUsageEventByID :one
+SELECT *
+FROM llm_usage_events
+WHERE org_id = $1
+  AND id = $2;
 
 -- name: GetLatestLLMUsageByRecordAndOperation :one
 SELECT e.*

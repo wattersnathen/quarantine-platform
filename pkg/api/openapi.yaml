@@ -2530,6 +2530,9 @@ components:
         rerun_execution_key:
           type: string
           description: Required unique shard/execution idempotency key when rerun_job_id is provided (prevents duplicate iteration credit)
+        native_exit_code:
+          type: [integer, "null"]
+          description: Optional native exit code from the test runner process; used in Shadow Mode to guarantee observe-only ci_verdict preserves nonzero runner exits even when parsed observations passed
         suite:
           type: string
           description: Suite name when supplying raw_report
@@ -4692,7 +4695,7 @@ components:
           type: string
         surface:
           type: string
-          enum: [api, web]
+          enum: [api, web, slack]
           default: api
 
     RevertQuarantineResponse:

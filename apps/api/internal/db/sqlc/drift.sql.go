@@ -23,7 +23,7 @@ SET diagnosis_status = 'DIAGNOSING',
 WHERE org_id = $1
   AND id = $2
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 `
 
 type AnnotateDriftIncidentDiagnosisParams struct {
@@ -69,6 +69,7 @@ func (q *Queries) AnnotateDriftIncidentDiagnosis(ctx context.Context, arg Annota
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }
@@ -81,7 +82,7 @@ SET diagnosis_status = 'DIAGNOSING',
 WHERE org_id = $1
   AND id = $2
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 `
 
 type ClaimDriftIncidentParams struct {
@@ -121,6 +122,7 @@ func (q *Queries) ClaimDriftIncident(ctx context.Context, arg ClaimDriftIncident
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }
@@ -170,16 +172,17 @@ INSERT INTO drift_incidents (
     resolution_notes,
     fix_pr_url,
     resolved_by_actor,
-    resolved_at
+    resolved_at,
+    llm_usage_event_id
 )
 VALUES (
     $1, $2, $3, $4, $5,
     $6, $7, $8, $9, $10,
     $11, $12, $13, $14, $15,
     $16, $17, $18, $19, $20,
-    $21, $22, $23, $24
+    $21, $22, $23, $24, $25
 )
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 `
 
 type CreateDriftIncidentParams struct {
@@ -207,6 +210,7 @@ type CreateDriftIncidentParams struct {
 	FixPrUrl                  string        `json:"fix_pr_url"`
 	ResolvedByActor           pgtype.Text   `json:"resolved_by_actor"`
 	ResolvedAt                *time.Time    `json:"resolved_at"`
+	LlmUsageEventID           *uuid.UUID    `json:"llm_usage_event_id"`
 }
 
 func (q *Queries) CreateDriftIncident(ctx context.Context, arg CreateDriftIncidentParams) (DriftIncident, error) {
@@ -235,6 +239,7 @@ func (q *Queries) CreateDriftIncident(ctx context.Context, arg CreateDriftIncide
 		arg.FixPrUrl,
 		arg.ResolvedByActor,
 		arg.ResolvedAt,
+		arg.LlmUsageEventID,
 	)
 	var i DriftIncident
 	err := row.Scan(
@@ -265,6 +270,7 @@ func (q *Queries) CreateDriftIncident(ctx context.Context, arg CreateDriftIncide
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }
@@ -358,7 +364,7 @@ func (q *Queries) FindSimilarFailureSignatures(ctx context.Context, arg FindSimi
 }
 
 const getDriftIncidentByID = `-- name: GetDriftIncidentByID :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 FROM drift_incidents
 WHERE org_id = $1 AND id = $2
 `
@@ -399,12 +405,13 @@ func (q *Queries) GetDriftIncidentByID(ctx context.Context, arg GetDriftIncident
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }
 
 const getDriftIncidentByIDForUpdate = `-- name: GetDriftIncidentByIDForUpdate :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 FROM drift_incidents
 WHERE org_id = $1 AND id = $2
 FOR UPDATE
@@ -446,12 +453,13 @@ func (q *Queries) GetDriftIncidentByIDForUpdate(ctx context.Context, arg GetDrif
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }
 
 const getDriftIncidentByTriggerResultID = `-- name: GetDriftIncidentByTriggerResultID :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 FROM drift_incidents
 WHERE org_id = $1 AND trigger_result_id = $2
 `
@@ -492,6 +500,7 @@ func (q *Queries) GetDriftIncidentByTriggerResultID(ctx context.Context, arg Get
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }
@@ -1113,7 +1122,7 @@ SET diagnosis_status = 'RESOLVED',
 WHERE org_id = $1
   AND id = $2
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at, llm_usage_event_id
 `
 
 type ResolveDriftIncidentParams struct {
@@ -1163,6 +1172,7 @@ func (q *Queries) ResolveDriftIncident(ctx context.Context, arg ResolveDriftInci
 		&i.ResolvedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LlmUsageEventID,
 	)
 	return i, err
 }

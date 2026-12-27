@@ -249,6 +249,7 @@ type IngestRunInput struct {
 	ManifestVersion   string
 	RerunJobID        *uuid.UUID
 	RerunExecutionKey string
+	NativeExitCode    *int
 	Observations      []report.TestObservation
 	RunErrors         []report.RunError
 }
@@ -1355,15 +1356,10 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 
 	var resp IngestRunResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
-		// 1. Resolve repository & effective policy snapshot with provenance.
-		// Final resolvedPolicyBytes is marshaled after evaluating observations so any
-		// per-spec overrides affecting CI verdicts are persisted on test_runs.resolved_policy (Invariant #7).
-		resolvedPolicy, orgRow, repoRow, err := resolveSpecPolicyWithOrgRepoTx(ctx, q, tc.OrgID, in.RepoID, nil)
-		if err != nil {
-			return err
-		}
-
 		// 1a. Validate optional rerun_job_id belongs to (org_id, repo_id) under RLS (fail closed).
+		// Checked before resolving policy so BURN_IN runs can take FOR SHARE locks on
+		// organizations -> repositories in strict top-down canonical order (Invariant #25),
+		// serializing auto-unquarantine cleanly with concurrent PauseOrgAutonomy / PauseRepoAutonomy.
 		var boundRerun *sqlcdb.RerunJob
 		if in.RerunJobID != nil {
 			rj, err := q.GetRerunJobByID(ctx, sqlcdb.GetRerunJobByIDParams{
@@ -1380,6 +1376,31 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				return fmt.Errorf("%w: rerun_job_id does not belong to repository %s", ErrValidation, in.RepoID)
 			}
 			boundRerun = &rj
+			if RerunMode(rj.Mode) == RerunModeBurnIn {
+				if _, err := q.LockOrganizationForShare(ctx, tc.OrgID); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return ErrNotFound
+					}
+					return err
+				}
+				if _, err := q.LockRepositoryForShare(ctx, sqlcdb.LockRepositoryForShareParams{
+					OrgID: tc.OrgID,
+					ID:    in.RepoID,
+				}); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return ErrNotFound
+					}
+					return err
+				}
+			}
+		}
+
+		// 1. Resolve repository & effective policy snapshot with provenance.
+		// Final resolvedPolicyBytes is marshaled after evaluating observations so any
+		// per-spec overrides affecting CI verdicts are persisted on test_runs.resolved_policy (Invariant #7).
+		resolvedPolicy, orgRow, repoRow, err := resolveSpecPolicyWithOrgRepoTx(ctx, q, tc.OrgID, in.RepoID, nil)
+		if err != nil {
+			return err
 		}
 
 		// 1b. If any observation claims skipped_by_manifest, load the exact server-issued
@@ -1419,6 +1440,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			quarantineRecordID  *uuid.UUID
 			originRecoveryCycle int32
 			fingerprintMiss     bool
+			shadowWouldSkip     bool
 			specPolicy          policy.ResolvedPolicySnapshot
 		}
 
@@ -1434,8 +1456,12 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			ciVerdict = VerdictFail
 			nativeVerdict = VerdictFail
 		}
+		if in.NativeExitCode != nil && *in.NativeExitCode != 0 {
+			nativeVerdict = VerdictFail
+		}
 		shadowWouldSkipCount := 0
 		shadowMaskedSoftFailCount := 0
+		shadowDriftUnevaluatedCount := 0
 
 		var tally rerunTally
 		if len(in.RunErrors) > 0 {
@@ -1547,6 +1573,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				if obs.RawOutcome == report.OutcomePassed {
 					// Strictly clean pass (zero failed attempts): eligible for burn-in / recovery credit.
 					if isShadowRun && activeRec != nil && IsActiveQuarantineState(matchedSpecState) && activeRec.EnforcementMode == policy.ModeSkip {
+						ev.shadowWouldSkip = true
 						shadowWouldSkipCount++
 					}
 					if matchesBoundRerun {
@@ -1556,6 +1583,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					}
 				} else {
 					if isShadowRun && activeRec != nil && IsActiveQuarantineState(matchedSpecState) && activeRec.EnforcementMode == policy.ModeSkip {
+						ev.shadowWouldSkip = true
 						shadowWouldSkipCount++
 					}
 					// OutcomeFlaky passed only on retry: keep CI verdict green, but NEVER credit as
@@ -1659,6 +1687,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 						summary.QuarantinedKnown++
 						if isShadowRun {
 							if activeRec.EnforcementMode == policy.ModeSkip {
+								ev.shadowWouldSkip = true
 								shadowWouldSkipCount++
 							} else {
 								shadowMaskedSoftFailCount++
@@ -1684,29 +1713,39 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 						ev.effectiveOutcome = EffectiveQuarantinedDrift
 						ev.fingerprintMiss = true
 						summary.QuarantinedDrift++
-						if specPolicy.Effective.DriftBlocksCI {
-							ciVerdict = VerdictFail
-						}
 						if isShadowRun {
 							if activeRec.EnforcementMode == policy.ModeSkip {
+								// In active enforcement mode this skip-mode spec would be excluded
+								// by the manifest (SKIPPED_BY_MANIFEST) and would never block CI.
+								ev.shadowWouldSkip = true
 								shadowWouldSkipCount++
+							} else {
+								shadowDriftUnevaluatedCount++
+								if specPolicy.Effective.DriftBlocksCI {
+									ciVerdict = VerdictFail
+								}
 							}
-						} else if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
-							tally.Failed++
-							tally.SawDriftFailure = true
-							if activeRec.ID == boundRerun.QuarantineRecordID {
-								tally.BoundResetConsecutive = true
+						} else {
+							if specPolicy.Effective.DriftBlocksCI {
+								ciVerdict = VerdictFail
+							}
+							if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
+								tally.Failed++
+								tally.SawDriftFailure = true
+								if activeRec.ID == boundRerun.QuarantineRecordID {
+									tally.BoundResetConsecutive = true
+								} else if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
+									OrgID: tc.OrgID,
+									ID:    activeRec.ID,
+								}); err != nil {
+									return err
+								}
 							} else if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
 								OrgID: tc.OrgID,
 								ID:    activeRec.ID,
 							}); err != nil {
 								return err
 							}
-						} else if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
-							OrgID: tc.OrgID,
-							ID:    activeRec.ID,
-						}); err != nil {
-							return err
 						}
 					}
 
@@ -1896,6 +1935,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				DiagnosticContext: diagBytes,
 				DurationMs:        int32(ev.obs.DurationMs),
 				RetryCount:        int32(ev.obs.RetryCount),
+				ShadowWouldSkip:   ev.shadowWouldSkip,
 			})
 			if err != nil {
 				return err
@@ -2140,17 +2180,21 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		// 6. Atomically update daily CI or Shadow ROI analytics rollup (strictly leaf-ordered inside WithTenantTx).
 		if isShadowRun {
 			wouldUnblock := int32(0)
-			if nativeVerdict == VerdictFail && shadowVerdictPtr != nil && *shadowVerdictPtr == VerdictPass {
+			if nativeVerdict == VerdictFail &&
+				shadowVerdictPtr != nil &&
+				*shadowVerdictPtr == VerdictPass &&
+				(shadowMaskedSoftFailCount+shadowWouldSkipCount+shadowDriftUnevaluatedCount) > 0 {
 				wouldUnblock = 1
 			}
 			if err := q.UpsertAnalyticsDailyShadowMetrics(ctx, sqlcdb.UpsertAnalyticsDailyShadowMetricsParams{
-				OrgID:                     tc.OrgID,
-				RepoID:                    in.RepoID,
-				BucketDate:                pgtype.Date{Time: utcDayFloor(run.CreatedAt), Valid: true},
-				ShadowRunsTotal:           1,
-				ShadowRunsWouldUnblock:    wouldUnblock,
-				ShadowMaskedKnownFailures: int32(shadowMaskedSoftFailCount),
-				ShadowSkippedWouldCount:   int32(shadowWouldSkipCount),
+				OrgID:                       tc.OrgID,
+				RepoID:                      in.RepoID,
+				BucketDate:                  pgtype.Date{Time: utcDayFloor(run.CreatedAt), Valid: true},
+				ShadowRunsTotal:             1,
+				ShadowRunsWouldUnblock:      wouldUnblock,
+				ShadowMaskedKnownFailures:   int32(shadowMaskedSoftFailCount),
+				ShadowSkippedWouldCount:     int32(shadowWouldSkipCount),
+				ShadowDriftUnevaluatedCount: int32(shadowDriftUnevaluatedCount),
 			}); err != nil {
 				return err
 			}

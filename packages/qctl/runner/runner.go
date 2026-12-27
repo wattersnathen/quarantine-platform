@@ -183,6 +183,7 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 	}
 
 	// 6. Upload raw observations to POST /api/v1/ingest/runs and obey server ci_verdict.
+	nativeExitCopy := nativeExitCode
 	ingestReq := IngestRunRequest{
 		RepoID:            cfg.RepoID,
 		RunType:           cfg.RunType,
@@ -193,6 +194,7 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 		ManifestVersion:   manifestVersion,
 		RerunJobID:        cfg.RerunJobID,
 		RerunExecutionKey: cfg.RerunExecutionKey,
+		NativeExitCode:    &nativeExitCopy,
 		Observations:      allObservations,
 		RunErrors:         parsedReport.RunErrors,
 	}
@@ -221,7 +223,10 @@ func Execute(ctx context.Context, cfg Config) (RunOutcome, error) {
 	}
 
 	outcome.IngestResponse = ingestResp
-	if ingestResp.CIVerdict == VerdictPass {
+	if ingestResp.ShadowMode {
+		// Observe-only Shadow Mode contract: ALWAYS preserve the test runner's exact native exit code.
+		outcome.ExitCode = nativeExitCode
+	} else if ingestResp.CIVerdict == VerdictPass {
 		outcome.ExitCode = 0
 	} else {
 		if nativeExitCode != 0 {

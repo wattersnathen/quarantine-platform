@@ -93,6 +93,49 @@ func (q *Queries) CountTrackedSpecsByRepo(ctx context.Context, arg CountTrackedS
 	return column_1, err
 }
 
+const getLLMUsageEventByID = `-- name: GetLLMUsageEventByID :one
+SELECT id, org_id, repo_id, quarantine_record_id, provider, model, prompt_version, operation, input_tokens, cached_input_tokens, output_tokens, thinking_tokens, total_tokens, latency_ms, http_status, retry_attempt, estimated_cost_usd_micros, outcome_verdict, confidence, error_code, circuit_broken, created_at, test_spec_id
+FROM llm_usage_events
+WHERE org_id = $1
+  AND id = $2
+`
+
+type GetLLMUsageEventByIDParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	ID    uuid.UUID `json:"id"`
+}
+
+func (q *Queries) GetLLMUsageEventByID(ctx context.Context, arg GetLLMUsageEventByIDParams) (LlmUsageEvent, error) {
+	row := q.db.QueryRow(ctx, getLLMUsageEventByID, arg.OrgID, arg.ID)
+	var i LlmUsageEvent
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.RepoID,
+		&i.QuarantineRecordID,
+		&i.Provider,
+		&i.Model,
+		&i.PromptVersion,
+		&i.Operation,
+		&i.InputTokens,
+		&i.CachedInputTokens,
+		&i.OutputTokens,
+		&i.ThinkingTokens,
+		&i.TotalTokens,
+		&i.LatencyMs,
+		&i.HttpStatus,
+		&i.RetryAttempt,
+		&i.EstimatedCostUsdMicros,
+		&i.OutcomeVerdict,
+		&i.Confidence,
+		&i.ErrorCode,
+		&i.CircuitBroken,
+		&i.CreatedAt,
+		&i.TestSpecID,
+	)
+	return i, err
+}
+
 const getLatestLLMUsageByRecordAndOperation = `-- name: GetLatestLLMUsageByRecordAndOperation :one
 SELECT e.id, e.org_id, e.repo_id, e.quarantine_record_id, e.provider, e.model, e.prompt_version, e.operation, e.input_tokens, e.cached_input_tokens, e.output_tokens, e.thinking_tokens, e.total_tokens, e.latency_ms, e.http_status, e.retry_attempt, e.estimated_cost_usd_micros, e.outcome_verdict, e.confidence, e.error_code, e.circuit_broken, e.created_at, e.test_spec_id
 FROM llm_usage_events e
@@ -422,6 +465,7 @@ SELECT
     COALESCE(SUM(shadow_runs_would_unblock), 0)::bigint AS shadow_runs_would_unblock,
     COALESCE(SUM(shadow_masked_known_failures), 0)::bigint AS shadow_masked_known_failures,
     COALESCE(SUM(shadow_skipped_would_count), 0)::bigint AS shadow_skipped_would_count,
+    COALESCE(SUM(shadow_drift_unevaluated_count), 0)::bigint AS shadow_drift_unevaluated_count,
     COALESCE(SUM(auto_quarantines_activated), 0)::bigint AS auto_quarantines_activated,
     COALESCE(SUM(auto_quarantines_reverted), 0)::bigint AS auto_quarantines_reverted,
     COALESCE(SUM(auto_unquarantines_completed), 0)::bigint AS auto_unquarantines_completed
@@ -442,14 +486,15 @@ type ListShadowROIDailySeriesParams struct {
 }
 
 type ListShadowROIDailySeriesRow struct {
-	BucketDate                 pgtype.Date `json:"bucket_date"`
-	ShadowRunsTotal            int64       `json:"shadow_runs_total"`
-	ShadowRunsWouldUnblock     int64       `json:"shadow_runs_would_unblock"`
-	ShadowMaskedKnownFailures  int64       `json:"shadow_masked_known_failures"`
-	ShadowSkippedWouldCount    int64       `json:"shadow_skipped_would_count"`
-	AutoQuarantinesActivated   int64       `json:"auto_quarantines_activated"`
-	AutoQuarantinesReverted    int64       `json:"auto_quarantines_reverted"`
-	AutoUnquarantinesCompleted int64       `json:"auto_unquarantines_completed"`
+	BucketDate                  pgtype.Date `json:"bucket_date"`
+	ShadowRunsTotal             int64       `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock      int64       `json:"shadow_runs_would_unblock"`
+	ShadowMaskedKnownFailures   int64       `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount     int64       `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount int64       `json:"shadow_drift_unevaluated_count"`
+	AutoQuarantinesActivated    int64       `json:"auto_quarantines_activated"`
+	AutoQuarantinesReverted     int64       `json:"auto_quarantines_reverted"`
+	AutoUnquarantinesCompleted  int64       `json:"auto_unquarantines_completed"`
 }
 
 func (q *Queries) ListShadowROIDailySeries(ctx context.Context, arg ListShadowROIDailySeriesParams) ([]ListShadowROIDailySeriesRow, error) {
@@ -472,6 +517,7 @@ func (q *Queries) ListShadowROIDailySeries(ctx context.Context, arg ListShadowRO
 			&i.ShadowRunsWouldUnblock,
 			&i.ShadowMaskedKnownFailures,
 			&i.ShadowSkippedWouldCount,
+			&i.ShadowDriftUnevaluatedCount,
 			&i.AutoQuarantinesActivated,
 			&i.AutoQuarantinesReverted,
 			&i.AutoUnquarantinesCompleted,
@@ -493,6 +539,7 @@ SELECT
     COALESCE(SUM(shadow_runs_would_unblock), 0)::bigint AS shadow_runs_would_unblock,
     COALESCE(SUM(shadow_masked_known_failures), 0)::bigint AS shadow_masked_known_failures,
     COALESCE(SUM(shadow_skipped_would_count), 0)::bigint AS shadow_skipped_would_count,
+    COALESCE(SUM(shadow_drift_unevaluated_count), 0)::bigint AS shadow_drift_unevaluated_count,
     COALESCE(SUM(auto_quarantines_activated), 0)::bigint AS auto_quarantines_activated,
     COALESCE(SUM(auto_quarantines_reverted), 0)::bigint AS auto_quarantines_reverted,
     COALESCE(SUM(auto_unquarantines_completed), 0)::bigint AS auto_unquarantines_completed
@@ -512,14 +559,15 @@ type ListShadowROIRepoRollupsParams struct {
 }
 
 type ListShadowROIRepoRollupsRow struct {
-	RepoID                     uuid.UUID `json:"repo_id"`
-	ShadowRunsTotal            int64     `json:"shadow_runs_total"`
-	ShadowRunsWouldUnblock     int64     `json:"shadow_runs_would_unblock"`
-	ShadowMaskedKnownFailures  int64     `json:"shadow_masked_known_failures"`
-	ShadowSkippedWouldCount    int64     `json:"shadow_skipped_would_count"`
-	AutoQuarantinesActivated   int64     `json:"auto_quarantines_activated"`
-	AutoQuarantinesReverted    int64     `json:"auto_quarantines_reverted"`
-	AutoUnquarantinesCompleted int64     `json:"auto_unquarantines_completed"`
+	RepoID                      uuid.UUID `json:"repo_id"`
+	ShadowRunsTotal             int64     `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock      int64     `json:"shadow_runs_would_unblock"`
+	ShadowMaskedKnownFailures   int64     `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount     int64     `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount int64     `json:"shadow_drift_unevaluated_count"`
+	AutoQuarantinesActivated    int64     `json:"auto_quarantines_activated"`
+	AutoQuarantinesReverted     int64     `json:"auto_quarantines_reverted"`
+	AutoUnquarantinesCompleted  int64     `json:"auto_unquarantines_completed"`
 }
 
 func (q *Queries) ListShadowROIRepoRollups(ctx context.Context, arg ListShadowROIRepoRollupsParams) ([]ListShadowROIRepoRollupsRow, error) {
@@ -542,6 +590,7 @@ func (q *Queries) ListShadowROIRepoRollups(ctx context.Context, arg ListShadowRO
 			&i.ShadowRunsWouldUnblock,
 			&i.ShadowMaskedKnownFailures,
 			&i.ShadowSkippedWouldCount,
+			&i.ShadowDriftUnevaluatedCount,
 			&i.AutoQuarantinesActivated,
 			&i.AutoQuarantinesReverted,
 			&i.AutoUnquarantinesCompleted,
@@ -554,6 +603,22 @@ func (q *Queries) ListShadowROIRepoRollups(ctx context.Context, arg ListShadowRO
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockOrganizationForShare = `-- name: LockOrganizationForShare :one
+SELECT id
+FROM organizations
+WHERE id = $1
+FOR SHARE
+`
+
+// Conflicts with FOR NO KEY UPDATE taken by PauseOrgAutonomy / UpdateOrganizationPolicy
+// while allowing concurrent readers across repositories in the same org.
+func (q *Queries) LockOrganizationForShare(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockOrganizationForShare, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
 }
 
 const lockOrganizationForUpdate = `-- name: LockOrganizationForUpdate :one
@@ -577,6 +642,27 @@ func (q *Queries) LockOrganizationForUpdate(ctx context.Context, id uuid.UUID) (
 	return i, err
 }
 
+const lockRepositoryForShare = `-- name: LockRepositoryForShare :one
+SELECT id
+FROM repositories
+WHERE org_id = $1 AND id = $2
+FOR SHARE
+`
+
+type LockRepositoryForShareParams struct {
+	OrgID uuid.UUID `json:"org_id"`
+	ID    uuid.UUID `json:"id"`
+}
+
+// Conflicts with FOR NO KEY UPDATE taken by PauseRepoAutonomy / UpdateRepositoryPolicy
+// while allowing concurrent readers on the same repository.
+func (q *Queries) LockRepositoryForShare(ctx context.Context, arg LockRepositoryForShareParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockRepositoryForShare, arg.OrgID, arg.ID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const revertQuarantineRecord = `-- name: RevertQuarantineRecord :one
 UPDATE quarantine_records
 SET status = 'HEALTHY',
@@ -586,7 +672,7 @@ SET status = 'HEALTHY',
     revert_reason = $5,
     updated_at = now()
 WHERE org_id = $1 AND id = $2 AND resolved_at IS NULL
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, llm_usage_event_id, reverted_by_user, reverted_at, revert_reason
 `
 
 type RevertQuarantineRecordParams struct {
@@ -631,6 +717,7 @@ func (q *Queries) RevertQuarantineRecord(ctx context.Context, arg RevertQuaranti
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
 		&i.AutonomyOrigin,
+		&i.LlmUsageEventID,
 		&i.RevertedByUser,
 		&i.RevertedAt,
 		&i.RevertReason,
@@ -848,26 +935,29 @@ INSERT INTO analytics_daily_repo_metrics (
     shadow_runs_total,
     shadow_runs_would_unblock,
     shadow_masked_known_failures,
-    shadow_skipped_would_count
+    shadow_skipped_would_count,
+    shadow_drift_unevaluated_count
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
+    $1, $2, $3, $4, $5, $6, $7, $8
 )
 ON CONFLICT (org_id, repo_id, bucket_date) DO UPDATE SET
     shadow_runs_total = analytics_daily_repo_metrics.shadow_runs_total + EXCLUDED.shadow_runs_total,
     shadow_runs_would_unblock = analytics_daily_repo_metrics.shadow_runs_would_unblock + EXCLUDED.shadow_runs_would_unblock,
     shadow_masked_known_failures = analytics_daily_repo_metrics.shadow_masked_known_failures + EXCLUDED.shadow_masked_known_failures,
     shadow_skipped_would_count = analytics_daily_repo_metrics.shadow_skipped_would_count + EXCLUDED.shadow_skipped_would_count,
+    shadow_drift_unevaluated_count = analytics_daily_repo_metrics.shadow_drift_unevaluated_count + EXCLUDED.shadow_drift_unevaluated_count,
     updated_at = now()
 `
 
 type UpsertAnalyticsDailyShadowMetricsParams struct {
-	OrgID                     uuid.UUID   `json:"org_id"`
-	RepoID                    uuid.UUID   `json:"repo_id"`
-	BucketDate                pgtype.Date `json:"bucket_date"`
-	ShadowRunsTotal           int32       `json:"shadow_runs_total"`
-	ShadowRunsWouldUnblock    int32       `json:"shadow_runs_would_unblock"`
-	ShadowMaskedKnownFailures int32       `json:"shadow_masked_known_failures"`
-	ShadowSkippedWouldCount   int32       `json:"shadow_skipped_would_count"`
+	OrgID                       uuid.UUID   `json:"org_id"`
+	RepoID                      uuid.UUID   `json:"repo_id"`
+	BucketDate                  pgtype.Date `json:"bucket_date"`
+	ShadowRunsTotal             int32       `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock      int32       `json:"shadow_runs_would_unblock"`
+	ShadowMaskedKnownFailures   int32       `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount     int32       `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount int32       `json:"shadow_drift_unevaluated_count"`
 }
 
 func (q *Queries) UpsertAnalyticsDailyShadowMetrics(ctx context.Context, arg UpsertAnalyticsDailyShadowMetricsParams) error {
@@ -879,6 +969,7 @@ func (q *Queries) UpsertAnalyticsDailyShadowMetrics(ctx context.Context, arg Ups
 		arg.ShadowRunsWouldUnblock,
 		arg.ShadowMaskedKnownFailures,
 		arg.ShadowSkippedWouldCount,
+		arg.ShadowDriftUnevaluatedCount,
 	)
 	return err
 }

@@ -109,9 +109,10 @@ func enqueueIntegrationNotificationsTx(
 		idem = in.EventType + ":" + in.RecordID.String()
 	}
 
-	// Slack interactive Block Kit cards on proposal, drift detection, burn-in approval, and SLA breach escalations.
+	// Slack interactive Block Kit cards on proposal, policy-engine auto-activation (1-click Undo),
+	// drift detection, burn-in approval, and SLA breach escalations.
 	switch in.EventType {
-	case "quarantine.proposed", "quarantine.drift.detected", "quarantine.burnin.passed", "quarantine.sla.breached":
+	case "quarantine.proposed", "quarantine.autonomy.activated", "quarantine.drift.detected", "quarantine.burnin.passed", "quarantine.sla.breached":
 		enabled, err := q.HasEnabledIntegrationConfig(ctx, sqlcdb.HasEnabledIntegrationConfigParams{
 			OrgID:    orgID,
 			Provider: IntegrationProviderSlack,
@@ -143,7 +144,7 @@ func enqueueIntegrationNotificationsTx(
 		jiraIdem    string
 	)
 	switch in.EventType {
-	case "quarantine.activated":
+	case "quarantine.activated", "quarantine.autonomy.activated":
 		jiraAction = JiraActionCreateTicket
 		// Fixed per-record idempotency key guarantees River collapses duplicate activation enqueues.
 		jiraIdem = "create:" + in.RecordID.String()
@@ -308,6 +309,9 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 	if job.Args.EventType == "quarantine.proposed" && State(cardCtx.Status) != StateProposedQuarantine {
 		return nil
 	}
+	if job.Args.EventType == "quarantine.autonomy.activated" && State(cardCtx.Status) != StateQuarantined {
+		return nil
+	}
 	if job.Args.EventType == "quarantine.burnin.passed" && State(cardCtx.Status) != StateProposedUnquarantine {
 		return nil
 	}
@@ -374,6 +378,8 @@ func (w *SlackNotifyWorker) Work(ctx context.Context, job *river.Job[SlackNotify
 	switch job.Args.EventType {
 	case "quarantine.proposed":
 		fallbackText, blocks = slack.BuildProposalCard(c)
+	case "quarantine.autonomy.activated":
+		fallbackText, blocks = slack.BuildAutoQuarantinedCard(c)
 	case "quarantine.drift.detected":
 		fallbackText, blocks = slack.BuildDriftCard(c)
 	case "quarantine.burnin.passed":

@@ -62,13 +62,14 @@ INSERT INTO quarantine_records (
     quarantined_at,
     resolved_at,
     owner_source,
-    autonomy_origin
+    autonomy_origin,
+    llm_usage_event_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING *;
 
 -- name: GetActiveQuarantineBySpecID :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
+SELECT *
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL;
 
@@ -94,7 +95,7 @@ JOIN test_specs ts
 WHERE qr.org_id = $1 AND qr.id = $2;
 
 -- name: GetQuarantineRecordByIDForUpdate :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
+SELECT *
 FROM quarantine_records
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
@@ -202,7 +203,7 @@ SET status = $3,
     fix_pr_url = $13,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason;
+RETURNING *;
 
 -- name: IncrementQuarantineMaskedCIHits :exec
 UPDATE quarantine_records
@@ -344,13 +345,14 @@ INSERT INTO test_run_results (
     artifact_urls,
     diagnostic_context,
     duration_ms,
-    retry_count
+    retry_count,
+    shadow_would_skip
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-RETURNING id, org_id, test_run_id, test_spec_id, raw_outcome, effective_outcome, structural_hash, error_type, error_message, stack_trace, failed_locator, artifact_urls, diagnostic_context, duration_ms, retry_count, created_at;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+RETURNING *;
 
 -- name: ListTestRunResultsByRun :many
-SELECT id, org_id, test_run_id, test_spec_id, raw_outcome, effective_outcome, structural_hash, error_type, error_message, stack_trace, failed_locator, artifact_urls, diagnostic_context, duration_ms, retry_count, created_at
+SELECT *
 FROM test_run_results
 WHERE org_id = $1 AND test_run_id = $2
 ORDER BY created_at ASC;

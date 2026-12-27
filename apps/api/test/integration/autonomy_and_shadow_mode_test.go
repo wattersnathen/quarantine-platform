@@ -857,6 +857,26 @@ func TestSlice6B_AutoUnquarantineHonorsHumanLockAndPause(t *testing.T) {
 	if st3 != "PROPOSED_UNQUARANTINE" {
 		t.Fatalf("expected paused autonomy to stop at PROPOSED_UNQUARANTINE, got %s", st3)
 	}
+
+	// 4. Minor #2: Wipe analytics_daily_repo_metrics and verify reconcile_analytics_daily_repo_metrics()
+	//    reconstructs auto_unquarantines_completed == 1 from domain_events.
+	if _, err := sharedEnv.adminPool.Exec(context.Background(), `DELETE FROM analytics_daily_repo_metrics WHERE org_id = $1 AND repo_id = $2`, org.ID, repo); err != nil {
+		t.Fatalf("delete analytics_daily_repo_metrics: %v", err)
+	}
+	if _, err := sharedEnv.adminPool.Exec(context.Background(), `SELECT reconcile_analytics_daily_repo_metrics(NULL, NULL)`); err != nil {
+		t.Fatalf("reconcile_analytics_daily_repo_metrics: %v", err)
+	}
+	var reconciledAutoUnq int
+	if err := sharedEnv.adminPool.QueryRow(
+		context.Background(),
+		`SELECT COALESCE(SUM(auto_unquarantines_completed), 0) FROM analytics_daily_repo_metrics WHERE org_id = $1 AND repo_id = $2`,
+		org.ID, repo,
+	).Scan(&reconciledAutoUnq); err != nil {
+		t.Fatalf("query reconciled auto_unquarantines_completed: %v", err)
+	}
+	if reconciledAutoUnq != 1 {
+		t.Fatalf("Minor #2 regression: expected reconciled auto_unquarantines_completed=1, got %d", reconciledAutoUnq)
+	}
 }
 
 func TestSlice6B_ShadowMode_Manifest_Ingest_AndShadowROI_CrossTenantIsolation(t *testing.T) {
@@ -1390,4 +1410,402 @@ func TestSlice6B_Layer3HumanFeedback_ApprovalRejectionCooldownAndDrift(t *testin
 
 	// Suppress unused json import if needed.
 	var _ json.RawMessage
+}
+
+func TestSlice6B_ReviewFixes_ShadowNativeExit_SkipDrift_PolicyPause_Reconcile_AndExactFeedback(t *testing.T) {
+	prStub := &stubPRFilesMap{}
+	judge := &spyRelevanceJudge{
+		model: "gemini-flash-lite-latest",
+		verdict: relevance.RelevanceVerdict{
+			Verdict:    relevance.VerdictUnrelated,
+			Confidence: 0.94,
+			Summary:    "Unrelated docs edit",
+			Usage: telemetry.LLMUsage{
+				Provider:      "gemini",
+				Model:         "gemini-flash-lite-latest",
+				PromptVersion: "rel-v1",
+				InputTokens:   150,
+				OutputTokens:  12,
+				TotalTokens:   162,
+				HTTPStatus:    200,
+			},
+		},
+	}
+
+	srv, _, cleanup := newAutonomyTestServer(t, prStub, judge, nil, nil)
+	defer cleanup()
+
+	org := seedOrg(t, "review-fixes-6b")
+	repo := seedRepo(t, org.ID, "acme/review-fixes")
+	_, humanKey := seedAPIKey(t, org.ID, nil, "human", "user", []string{
+		"repos:read", "repos:write", "quarantine:read", "quarantine:propose", "quarantine:approve", "runs:ingest",
+	})
+
+	// -------------------------------------------------------------------------
+	// 1. Major #8: PUT /orgs/current/policy and PUT /repos/{id}/policy omitting
+	//    autonomy_paused MUST preserve stored autonomy_paused=true.
+	// -------------------------------------------------------------------------
+	res := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/orgs/current/autonomy/pause", humanKey, map[string]any{
+		"paused": true,
+		"reason": "incident freeze",
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("pause org expected 200, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	res.Body.Close()
+
+	res = doAuthedJSON(t, srv, http.MethodPut, "/api/v1/orgs/current/policy", humanKey, map[string]any{
+		"recovery_pass_threshold": 5,
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT org policy omitting autonomy_paused expected 200, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	var orgPolResp struct {
+		ResolvedPolicy struct {
+			Effective struct {
+				AutonomyPaused bool `json:"autonomy_paused"`
+			} `json:"effective"`
+		} `json:"resolved_policy"`
+	}
+	decodeJSON(t, res, &orgPolResp)
+	if !orgPolResp.ResolvedPolicy.Effective.AutonomyPaused {
+		t.Fatalf("Major #8 regression: PUT /orgs/current/policy omitting autonomy_paused cleared org pause")
+	}
+
+	// Unpause org so we can verify repo-level pause preservation independently.
+	res = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/orgs/current/autonomy/pause", humanKey, map[string]any{"paused": false})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("unpause org expected 200, got %d", res.StatusCode)
+	}
+	res.Body.Close()
+
+	res = doAuthedJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/autonomy/pause", repo), humanKey, map[string]any{
+		"paused": true,
+		"reason": "repo freeze",
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("pause repo expected 200, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	res.Body.Close()
+
+	res = doAuthedJSON(t, srv, http.MethodPut, fmt.Sprintf("/api/v1/repos/%s/policy", repo), humanKey, map[string]any{
+		"shadow_mode":     true,
+		"drift_blocks_ci": true,
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("PUT repo policy omitting autonomy_paused expected 200, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	var repoPolResp struct {
+		Effective struct {
+			AutonomyPaused bool `json:"autonomy_paused"`
+			ShadowMode     bool `json:"shadow_mode"`
+			DriftBlocksCI  bool `json:"drift_blocks_ci"`
+		} `json:"effective"`
+	}
+	decodeJSON(t, res, &repoPolResp)
+	if !repoPolResp.Effective.AutonomyPaused || !repoPolResp.Effective.ShadowMode || !repoPolResp.Effective.DriftBlocksCI {
+		t.Fatalf("Major #8 regression: PUT /repos/{id}/policy omitting autonomy_paused cleared repo pause: %+v", repoPolResp.Effective)
+	}
+
+	// -------------------------------------------------------------------------
+	// 2. Seed one soft_fail quarantine and one skip quarantine for Shadow Mode checks.
+	// -------------------------------------------------------------------------
+	for _, spec := range []struct {
+		file, title, mode string
+	}{
+		{"tests/rv-soft.spec.ts", "rv soft flake", "soft_fail"},
+		{"tests/rv-skip.spec.ts", "rv skip flake", "skip"},
+	} {
+		qr := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/quarantines", humanKey, map[string]any{
+			"action":           "quarantine",
+			"repo_id":          repo,
+			"enforcement_mode": spec.mode,
+			"reason_summary":   "known flake",
+			"identity": map[string]any{
+				"suite":      "playwright",
+				"file_path":  spec.file,
+				"test_title": spec.title,
+				"variant":    "chromium",
+			},
+			"failure": map[string]any{
+				"error_type":    "TimeoutError",
+				"error_message": "Timeout 30000ms exceeded",
+			},
+		})
+		if qr.StatusCode != http.StatusCreated {
+			t.Fatalf("seed quarantine %s expected 201, got %d: %s", spec.file, qr.StatusCode, readBody(t, qr))
+		}
+		qr.Body.Close()
+	}
+
+	// -------------------------------------------------------------------------
+	// 3. Major #11: Shadow Mode run with passing observations + native_exit_code=1
+	//    MUST return ci_verdict="fail" and shadow_verdict="pass" (and NOT inflate
+	//    shadow_runs_would_unblock since zero quarantined specs were masked/skipped).
+	// -------------------------------------------------------------------------
+	res = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/ingest/runs", humanKey, map[string]any{
+		"repo_id":          repo,
+		"run_type":         "ci",
+		"branch":           "pr-601",
+		"commit_sha":       "sha-601",
+		"pr_number":        601,
+		"native_exit_code": 1,
+		"observations": []map[string]any{
+			{
+				"suite":       "playwright",
+				"file_path":   "tests/healthy-pass.spec.ts",
+				"test_title":  "passes fine",
+				"variant":     "chromium",
+				"raw_outcome": "passed",
+			},
+		},
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("shadow native_exit_code ingest expected 201, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	var nativeExitResp struct {
+		CIVerdict     string  `json:"ci_verdict"`
+		ShadowMode    bool    `json:"shadow_mode"`
+		ShadowVerdict *string `json:"shadow_verdict"`
+	}
+	decodeJSON(t, res, &nativeExitResp)
+	if !nativeExitResp.ShadowMode || nativeExitResp.CIVerdict != "fail" || nativeExitResp.ShadowVerdict == nil || *nativeExitResp.ShadowVerdict != "pass" {
+		t.Fatalf("Major #11 regression: expected shadow_mode=true ci_verdict=fail shadow_verdict=pass, got %+v", nativeExitResp)
+	}
+
+	// -------------------------------------------------------------------------
+	// 4. Minor #10: skip-mode quarantined spec failing with UNKNOWN signature under
+	//    drift_blocks_ci=true in Shadow Mode MUST produce shadow_verdict="pass"
+	//    (excluded from counterfactual blocking since manifest would skip it).
+	// -------------------------------------------------------------------------
+	res = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/ingest/runs", humanKey, map[string]any{
+		"repo_id":          repo,
+		"run_type":         "ci",
+		"branch":           "pr-602",
+		"commit_sha":       "sha-602",
+		"pr_number":        602,
+		"native_exit_code": 1,
+		"observations": []map[string]any{
+			{
+				"suite":         "playwright",
+				"file_path":     "tests/rv-skip.spec.ts",
+				"test_title":    "rv skip flake",
+				"variant":       "chromium",
+				"raw_outcome":   "failed",
+				"error_type":    "BrandNewSkipError",
+				"error_message": "unknown signature on skip-mode spec",
+			},
+		},
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("shadow skip-mode drift ingest expected 201, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	var skipDriftResp struct {
+		CIVerdict     string  `json:"ci_verdict"`
+		ShadowMode    bool    `json:"shadow_mode"`
+		ShadowVerdict *string `json:"shadow_verdict"`
+	}
+	decodeJSON(t, res, &skipDriftResp)
+	if !skipDriftResp.ShadowMode || skipDriftResp.CIVerdict != "fail" || skipDriftResp.ShadowVerdict == nil || *skipDriftResp.ShadowVerdict != "pass" {
+		t.Fatalf("Minor #10 regression: skip-mode unknown signature in shadow mode should have shadow_verdict=pass, got %+v", skipDriftResp)
+	}
+
+	// -------------------------------------------------------------------------
+	// 5. Arch Minor #2 + Minor #1/#2: soft_fail known failure + soft_fail unknown
+	//    signature in Shadow Mode; verify live Shadow ROI AND full parity after
+	//    deleting analytics_daily_repo_metrics and running reconcile_analytics_daily_repo_metrics().
+	// -------------------------------------------------------------------------
+	res = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/ingest/runs", humanKey, map[string]any{
+		"repo_id":          repo,
+		"run_type":         "ci",
+		"branch":           "pr-603",
+		"commit_sha":       "sha-603",
+		"pr_number":        603,
+		"native_exit_code": 1,
+		"observations": []map[string]any{
+			{
+				"suite":         "playwright",
+				"file_path":     "tests/rv-soft.spec.ts",
+				"test_title":    "rv soft flake",
+				"variant":       "chromium",
+				"raw_outcome":   "failed",
+				"error_type":    "TimeoutError",
+				"error_message": "Timeout 30000ms exceeded",
+			},
+			{
+				"suite":         "playwright",
+				"file_path":     "tests/rv-skip.spec.ts",
+				"test_title":    "rv skip flake",
+				"variant":       "chromium",
+				"raw_outcome":   "failed",
+				"error_type":    "TimeoutError",
+				"error_message": "Timeout 30000ms exceeded",
+			},
+		},
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("shadow soft+skip known ingest expected 201, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	res.Body.Close()
+
+	res = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/ingest/runs", humanKey, map[string]any{
+		"repo_id":          repo,
+		"run_type":         "ci",
+		"branch":           "pr-604",
+		"commit_sha":       "sha-604",
+		"pr_number":        604,
+		"native_exit_code": 1,
+		"observations": []map[string]any{
+			{
+				"suite":         "playwright",
+				"file_path":     "tests/rv-soft.spec.ts",
+				"test_title":    "rv soft flake",
+				"variant":       "chromium",
+				"raw_outcome":   "failed",
+				"error_type":    "SoftFailUnknownError",
+				"error_message": "unevaluated stage 2 drift in shadow mode",
+			},
+		},
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("shadow soft_fail unknown ingest expected 201, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	res.Body.Close()
+
+	type shadowROIPayload struct {
+		Summary struct {
+			ShadowRunsTotal             int64  `json:"shadow_runs_total"`
+			ShadowRunsWouldUnblock      int64  `json:"shadow_runs_would_unblock"`
+			ShadowMaskedKnownFailures   int64  `json:"shadow_masked_known_failures"`
+			ShadowSkippedWouldCount     int64  `json:"shadow_skipped_would_count"`
+			ShadowTotalNoiseSaved       int64  `json:"shadow_total_noise_saved"`
+			ShadowDriftUnevaluatedCount int64  `json:"shadow_drift_unevaluated_count"`
+			Stage2DriftEvaluated        bool   `json:"stage2_drift_evaluated"`
+			Stage2DriftNote             string `json:"stage2_drift_note"`
+		} `json:"summary"`
+	}
+
+	assertShadowROI := func(phase string) {
+		t.Helper()
+		r := doAuthedJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/analytics/shadow-roi?days=7&repo_id=%s", repo), humanKey, nil)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("%s GET shadow-roi expected 200, got %d: %s", phase, r.StatusCode, readBody(t, r))
+		}
+		var p shadowROIPayload
+		decodeJSON(t, r, &p)
+		// 4 shadow runs total:
+		//  - pr-601: native_exit=1, passing obs, 0 quarantined -> NOT would_unblock
+		//  - pr-602: skip-mode unknown sig -> shadow_verdict=pass, shadow_would_skip=1 -> would_unblock (+1)
+		//  - pr-603: soft_fail known (+1 masked) + skip-mode known (+1 skip) -> would_unblock (+1)
+		//  - pr-604: soft_fail unknown sig -> drift_blocks_ci=true -> shadow_verdict=fail, shadow_drift_unevaluated=1
+		if p.Summary.ShadowRunsTotal != 4 ||
+			p.Summary.ShadowRunsWouldUnblock != 2 ||
+			p.Summary.ShadowMaskedKnownFailures != 1 ||
+			p.Summary.ShadowSkippedWouldCount != 2 ||
+			p.Summary.ShadowTotalNoiseSaved != 3 ||
+			p.Summary.ShadowDriftUnevaluatedCount != 1 ||
+			p.Summary.Stage2DriftEvaluated ||
+			strings.TrimSpace(p.Summary.Stage2DriftNote) == "" {
+			t.Fatalf("%s unexpected shadow ROI summary: %+v", phase, p.Summary)
+		}
+	}
+
+	assertShadowROI("live")
+
+	// Wipe analytics_daily_repo_metrics for this repo and reconstruct via reconcile_analytics_daily_repo_metrics().
+	if _, err := sharedEnv.adminPool.Exec(context.Background(), `DELETE FROM analytics_daily_repo_metrics WHERE org_id = $1 AND repo_id = $2`, org.ID, repo); err != nil {
+		t.Fatalf("delete analytics_daily_repo_metrics: %v", err)
+	}
+	if _, err := sharedEnv.adminPool.Exec(context.Background(), `SELECT reconcile_analytics_daily_repo_metrics(NULL, NULL)`); err != nil {
+		t.Fatalf("reconcile_analytics_daily_repo_metrics: %v", err)
+	}
+	assertShadowROI("post-reconcile")
+
+	// -------------------------------------------------------------------------
+	// 6. Minor #5: Manual proposal (no llm_usage_event_id) MUST NOT misattribute
+	//    human feedback to an unrelated prior llm_usage_events row on the same spec.
+	// -------------------------------------------------------------------------
+	// Disable shadow_mode & unpause repo, then create a manual proposal.
+	res = doAuthedJSON(t, srv, http.MethodPut, fmt.Sprintf("/api/v1/repos/%s/policy", repo), humanKey, map[string]any{
+		"shadow_mode":     false,
+		"autonomy_paused": false,
+	})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("disable shadow_mode expected 200, got %d: %s", res.StatusCode, readBody(t, res))
+	}
+	res.Body.Close()
+
+	// Create a manual proposal (llm_usage_event_id = NULL).
+	propRes := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/quarantines", humanKey, map[string]any{
+		"action":         "propose",
+		"repo_id":        repo,
+		"reason_summary": "Manual human proposal (not LLM-generated)",
+		"identity": map[string]any{
+			"suite":      "playwright",
+			"file_path":  "tests/manual-prop.spec.ts",
+			"test_title": "manual proposal test",
+			"variant":    "chromium",
+		},
+	})
+	if propRes.StatusCode != http.StatusCreated {
+		t.Fatalf("manual propose expected 201, got %d: %s", propRes.StatusCode, readBody(t, propRes))
+	}
+	var manualProp struct {
+		ID         uuid.UUID `json:"id"`
+		TestSpecID uuid.UUID `json:"test_spec_id"`
+	}
+	decodeJSON(t, propRes, &manualProp)
+
+	// Insert an unrelated pr_relevance_judge llm_usage_events row on the same test_spec_id
+	// (simulating an earlier evaluation that did NOT produce this manual proposal).
+	if _, err := sharedEnv.adminPool.Exec(context.Background(), `
+		INSERT INTO llm_usage_events (
+			org_id, repo_id, test_spec_id, operation, provider, model, prompt_version,
+			input_tokens, output_tokens, total_tokens, estimated_cost_usd_micros, latency_ms, http_status, outcome_verdict
+		) VALUES ($1, $2, $3, 'pr_relevance_judge', 'gemini', 'gemini-flash-lite-latest', 'rel-v1',
+			100, 10, 110, 100, 50, 200, 'LIKELY_RELATED')
+	`, org.ID, repo, manualProp.TestSpecID); err != nil {
+		t.Fatalf("insert unrelated llm_usage_event: %v", err)
+	}
+
+	// Fetch and reject the manual proposal.
+	apRes := doAuthedJSON(t, srv, http.MethodGet, fmt.Sprintf("/api/v1/approvals?repo_id=%s&decision=PENDING", repo), humanKey, nil)
+	if apRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET approvals expected 200, got %d", apRes.StatusCode)
+	}
+	var apList struct {
+		Items []struct {
+			ID                 uuid.UUID `json:"id"`
+			QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+		} `json:"items"`
+	}
+	decodeJSON(t, apRes, &apList)
+	var manualApprovalID uuid.UUID
+	for _, it := range apList.Items {
+		if it.QuarantineRecordID == manualProp.ID {
+			manualApprovalID = it.ID
+			break
+		}
+	}
+	if manualApprovalID == uuid.Nil {
+		t.Fatalf("expected pending approval for manual proposal %s", manualProp.ID)
+	}
+
+	rejRes := doAuthedJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/quarantines/%s/approvals/%s", manualProp.ID, manualApprovalID), humanKey, map[string]any{
+		"decision": "reject",
+		"notes":    "manual proposal rejected",
+		"surface":  "api",
+	})
+	if rejRes.StatusCode != http.StatusOK {
+		t.Fatalf("reject manual proposal expected 200, got %d: %s", rejRes.StatusCode, readBody(t, rejRes))
+	}
+	rejRes.Body.Close()
+
+	var misattributedCount int
+	if err := sharedEnv.adminPool.QueryRow(context.Background(), `SELECT COUNT(*) FROM llm_human_feedback WHERE org_id = $1`, org.ID).Scan(&misattributedCount); err != nil {
+		t.Fatalf("query llm_human_feedback: %v", err)
+	}
+	if misattributedCount != 0 {
+		t.Fatalf("Minor #5 regression: manual proposal misattributed %d human feedback row(s) to unrelated llm_usage_event", misattributedCount)
+	}
 }

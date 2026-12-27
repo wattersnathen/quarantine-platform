@@ -129,6 +129,7 @@ type AnalyticsDailyRepoMetric struct {
 	ShadowRunsWouldUnblock         int32       `json:"shadow_runs_would_unblock"`
 	ShadowMaskedKnownFailures      int32       `json:"shadow_masked_known_failures"`
 	ShadowSkippedWouldCount        int32       `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount    int32       `json:"shadow_drift_unevaluated_count"`
 	AutoQuarantinesActivated       int32       `json:"auto_quarantines_activated"`
 	AutoQuarantinesReverted        int32       `json:"auto_quarantines_reverted"`
 	AutoUnquarantinesCompleted     int32       `json:"auto_unquarantines_completed"`
@@ -227,6 +228,7 @@ type DriftIncident struct {
 	ResolvedAt                *time.Time    `json:"resolved_at"`
 	CreatedAt                 time.Time     `json:"created_at"`
 	UpdatedAt                 time.Time     `json:"updated_at"`
+	LlmUsageEventID           *uuid.UUID    `json:"llm_usage_event_id"`
 }
 
 type ExternalTicket struct {
@@ -421,6 +423,7 @@ type QuarantineRecord struct {
 	SlaDeliveryStatus string      `json:"sla_delivery_status"`
 	FixPrUrl          string      `json:"fix_pr_url"`
 	AutonomyOrigin    string      `json:"autonomy_origin"`
+	LlmUsageEventID   *uuid.UUID  `json:"llm_usage_event_id"`
 	RevertedByUser    pgtype.Text `json:"reverted_by_user"`
 	RevertedAt        *time.Time  `json:"reverted_at"`
 	RevertReason      string      `json:"revert_reason"`
@@ -499,6 +502,7 @@ type TestRunResult struct {
 	DurationMs        int32       `json:"duration_ms"`
 	RetryCount        int32       `json:"retry_count"`
 	CreatedAt         time.Time   `json:"created_at"`
+	ShadowWouldSkip   bool        `json:"shadow_would_skip"`
 }
 
 type TestSpec struct {

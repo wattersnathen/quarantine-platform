@@ -529,7 +529,7 @@ SET fix_pr_url = $3,
 WHERE org_id = $1
   AND id = $2
   AND resolved_at IS NULL
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, llm_usage_event_id, reverted_by_user, reverted_at, revert_reason
 `
 
 type UpdateQuarantineFixPRURLParams struct {
@@ -566,6 +566,7 @@ func (q *Queries) UpdateQuarantineFixPRURL(ctx context.Context, arg UpdateQuaran
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
 		&i.AutonomyOrigin,
+		&i.LlmUsageEventID,
 		&i.RevertedByUser,
 		&i.RevertedAt,
 		&i.RevertReason,
