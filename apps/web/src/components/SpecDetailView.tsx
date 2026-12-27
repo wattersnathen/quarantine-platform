@@ -51,6 +51,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
       setMutationError(null);
       await queryClient.invalidateQueries({ queryKey: ['spec-detail', specId] });
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
+      await queryClient.invalidateQueries({ queryKey: ['approvals'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
     },
     onError: (err) => {
@@ -89,6 +90,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
       setOwner('');
       await queryClient.invalidateQueries({ queryKey: ['spec-detail', specId] });
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
+      await queryClient.invalidateQueries({ queryKey: ['approvals'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
     },
     onError: (err) => {

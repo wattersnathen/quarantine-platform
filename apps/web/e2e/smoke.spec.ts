@@ -218,7 +218,123 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('repo-budgets-table')).toContainText(repoName);
     await expect(page.getByTestId('team-sla-heatmap')).toContainText('Unassigned');
 
-    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records, analytics, or drift incidents leak (RLS verified)
+    // 8d. Phase 4 Agentic Governance, Go MCP Server (/mcp) & Approvals Inbox E2E:
+    // Mint a scoped actor_type="agent" API key (verifying quarantine:approve is disabled in UI),
+    // submit a quarantine proposal via /mcp propose_quarantine, assert agent self-approval is
+    // rejected with 403 Forbidden (Invariant #15), then inspect evidence + audit trail and approve
+    // as a human user in the Approvals Inbox.
+    await page.getByRole('link', { name: 'Setup & API Keys' }).click();
+    await page.locator('#api-key-actor-select').selectOption('agent');
+    await expect(
+      page.getByLabel('quarantine:approve (human-only)'),
+    ).toBeDisabled();
+    const proposeCheckbox = page.getByLabel('quarantine:propose (proposals)');
+    if (!(await proposeCheckbox.isChecked())) {
+      await proposeCheckbox.check();
+    }
+    await page.getByTestId('api-key-name-input').fill(`MCP Agent ${uniqueSuffix}`);
+    await page.getByTestId('mint-api-key-btn').click();
+    await expect(page.getByTestId('minted-api-key-banner')).toBeVisible();
+    const agentKey = (await page.getByTestId('minted-api-key-value').innerText()).trim();
+    expect(agentKey.startsWith('qtk_live_')).toBe(true);
+    expect(agentKey).not.toBe(plaintextKey);
+
+    // Call Go MCP server (/mcp) tool propose_quarantine as actor_type="agent"
+    const mcpResp = await request.post(`${API_URL}/mcp`, {
+      headers: {
+        Authorization: `Bearer ${agentKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      data: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'propose_quarantine',
+          arguments: {
+            repo_id: createdRepo!.id,
+            suite: 'web-e2e',
+            file_path: 'tests/billing/invoice.spec.ts',
+            describe_hierarchy: ['Billing'],
+            test_title: 'renders PDF invoice',
+            variant: 'chromium',
+            enforcement_mode: 'soft_fail',
+            reason_summary: 'Headless PDF font renderer intermittently times out across unrelated PRs',
+            error_type: 'TimeoutError',
+            error_message: 'page.pdf: Font loading timed out after 15000ms',
+            stack_trace: 'at tests/billing/invoice.spec.ts:31:7',
+            failed_locator: 'button.download-pdf',
+          },
+        },
+      },
+    });
+    expect(mcpResp.status()).toBe(200);
+    const mcpJson = (await mcpResp.json()) as {
+      result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> };
+    };
+    expect(mcpJson.result?.isError).toBeFalsy();
+    const mcpToolText = mcpJson.result?.content?.[0]?.text ?? '{}';
+    const proposedDetail = JSON.parse(mcpToolText) as {
+      id: string;
+      status: string;
+    };
+    expect(proposedDetail.status).toBe('PROPOSED_QUARANTINE');
+
+    // Fetch the pending approval ID via agent key (read-only allowed)
+    const pendingApprovalsResp = await request.get(
+      `${API_URL}/api/v1/quarantines/${proposedDetail.id}/approvals`,
+      { headers: { Authorization: `Bearer ${agentKey}` } },
+    );
+    expect(pendingApprovalsResp.status()).toBe(200);
+    const pendingApprovalsJson = (await pendingApprovalsResp.json()) as {
+      items: Array<{ id: string; decision: string; request_type: string }>;
+    };
+    expect(pendingApprovalsJson.items.length).toBe(1);
+    const pendingApproval = pendingApprovalsJson.items[0];
+    expect(pendingApproval.decision).toBe('PENDING');
+    expect(pendingApproval.request_type).toBe('QUARANTINE_PROPOSAL');
+
+    // Negative Agent-RBAC Check (Invariant #15): agent self-approval MUST fail closed with 403
+    const agentSelfApproveResp = await request.post(
+      `${API_URL}/api/v1/quarantines/${proposedDetail.id}/approvals/${pendingApproval.id}`,
+      {
+        headers: { Authorization: `Bearer ${agentKey}` },
+        data: { decision: 'approve', surface: 'api' },
+      },
+    );
+    expect(agentSelfApproveResp.status()).toBe(403);
+
+    // Navigate to Next.js Approvals Inbox as human user -> inspect evidence + audit trail -> approve
+    await page.getByRole('link', { name: /Approvals/ }).click();
+    await expect(page.getByTestId('approvals-inbox')).toBeVisible();
+    await expect(page.getByTestId('approvals-list')).toContainText('Billing > renders PDF invoice');
+    await expect(page.getByTestId('approvals-list')).toContainText('QUARANTINE PROPOSAL');
+    await expect(page.getByTestId('approval-detail-panel')).toContainText(
+      'Headless PDF font renderer intermittently times out across unrelated PRs',
+    );
+    await expect(page.getByTestId('approval-evidence-panel')).toContainText('api_proposal');
+    await expect(page.getByTestId('approval-audit-trail')).toContainText('quarantine.proposed');
+    await expect(page.getByTestId('approval-audit-trail')).toContainText('agent');
+
+    await page
+      .getByTestId('approval-notes-input')
+      .fill('Verified agent proposal in Approvals Inbox; approving soft_fail');
+    await page.getByTestId('approve-proposal-btn').click();
+    await expect(page.getByTestId('approval-action-success')).toContainText('QUARANTINED');
+
+    // Verify Approved filter shows human decision & updated human+agent audit trail
+    await page.getByTestId('decision-filter-APPROVED').click();
+    await expect(page.getByTestId('approvals-list')).toContainText('Billing > renders PDF invoice');
+    await expect(page.getByTestId('approval-resolved-banner')).toContainText('APPROVED via web');
+    await expect(page.getByTestId('approval-resolved-banner')).toContainText('user_e2e_alice');
+    await expect(page.getByTestId('approval-audit-trail')).toContainText('quarantine.activated');
+
+    // Return to Analytics before multi-tenant org switch check
+    await page.getByRole('link', { name: 'Analytics', exact: true }).click();
+    await expect(page.getByTestId('analytics-dashboard')).toBeVisible();
+
+    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records, approvals, analytics, or drift incidents leak (RLS verified)
     const switcher = page.getByTestId('org-switcher');
     const globexOption = await switcher.locator('option', { hasText: 'Globex Corp' }).getAttribute('value');
     expect(globexOption).toBeTruthy();
@@ -229,6 +345,11 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('kpi-ci-masked-count')).toHaveText('0');
     await expect(page.getByTestId('repo-budgets-table')).toBeVisible();
     await expect(page.getByTestId('repo-budgets-table')).not.toContainText(repoName);
+
+    await page.getByRole('link', { name: /Approvals/ }).click();
+    await expect(page.getByText('No approval requests match your filters')).toBeVisible();
+    await page.getByTestId('decision-filter-all').click();
+    await expect(page.getByText('No approval requests match your filters')).toBeVisible();
 
     await page.getByRole('link', { name: 'Quarantine Queue', exact: true }).click();
     await expect(page.getByText('No quarantine records match your filters.')).toBeVisible();

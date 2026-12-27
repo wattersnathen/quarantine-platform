@@ -1,8 +1,13 @@
 import type {
+  AgentWebhookDelivery,
   AnalyticsOverviewResponse,
   APIErrorPayload,
   APIKey,
+  ApprovalDecision,
+  ApprovalRequest,
+  ApprovalRequestType,
   CreateAPIKeyResponse,
+  DecideApprovalResponse,
   DriftDiagnosisStatus,
   DriftIncidentDetail,
   DriftIncidentSummary,
@@ -228,4 +233,49 @@ export const platformAPI = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<AnalyticsOverviewResponse>(`v1/analytics/overview${suffix}`);
   },
+
+  listApprovals: (params?: {
+    repo_id?: string;
+    decision?: ApprovalDecision | 'all';
+    request_type?: ApprovalRequestType;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    if (params?.decision) qs.set('decision', params.decision);
+    if (params?.request_type) qs.set('request_type', params.request_type);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ items: ApprovalRequest[] }>(`v1/approvals${suffix}`);
+  },
+
+  listApprovalsByQuarantine: (recordId: string) =>
+    request<{ items: ApprovalRequest[] }>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/approvals`,
+    ),
+
+  decideApprovalRequest: (
+    recordId: string,
+    approvalId: string,
+    body: {
+      decision: 'approve' | 'reject';
+      enforcement_mode?: EnforcementMode;
+      notes?: string;
+      surface?: 'web' | 'api';
+    },
+  ) =>
+    request<DecideApprovalResponse>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/approvals/${encodeURIComponent(approvalId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  listAgentDeliveriesByQuarantine: (recordId: string) =>
+    request<{ items: AgentWebhookDelivery[] }>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/agent-deliveries`,
+    ),
 };

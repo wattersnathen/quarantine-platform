@@ -61,6 +61,10 @@ export interface EffectivePolicy {
   max_quarantined_specs: number;
   agents_cannot_self_approve: boolean;
   jira_done_requires_burnin: boolean;
+  auto_propose_enabled?: boolean;
+  auto_propose_min_distinct_prs?: number;
+  auto_propose_window_hours?: number;
+  proposal_ttl_hours?: number;
 }
 
 export interface FieldProvenance {
@@ -381,4 +385,112 @@ export interface AnalyticsOverviewResponse {
   repo_budgets: RepoBudgetMetrics[];
   team_sla_heatmap: TeamSLAHeatmapRow[];
   state_breakdown: StateBreakdownItem[];
+}
+
+export type ApprovalRequestType = 'QUARANTINE_PROPOSAL' | 'UNQUARANTINE_PROPOSAL';
+
+export type ApprovalDecision = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
+
+export interface EvaluatedPRDiffEvidence {
+  pr_number: number;
+  verified_commit_sha?: string;
+  checked_files?: string[];
+  has_overlap: boolean;
+  spec_overlap: boolean;
+  stack_overlap: boolean;
+  stack_truncated?: boolean;
+  empty_diff?: boolean;
+  overlapping_spec_files?: string[];
+  overlapping_stack_files?: string[];
+  diff_error?: string;
+}
+
+export interface SemanticCheckEvidence {
+  executed?: boolean;
+  status?: string;
+  verdict?: string;
+  confidence?: number;
+  summary?: string;
+  model?: string;
+  reason?: string;
+  error?: string;
+}
+
+export interface ApprovalEvidencePayload {
+  source?: string;
+  trigger_pr_number?: number;
+  trigger_commit_sha?: string;
+  trigger_result_id?: string;
+  structural_hash?: string;
+  primary_structural_hash?: string;
+  deterministic_overlap?: boolean;
+  unrelated_pr_numbers?: number[];
+  evaluated_prs?: EvaluatedPRDiffEvidence[];
+  checked_stack_files?: string[];
+  semantic_check?: SemanticCheckEvidence;
+  evidence_links?: string[];
+  reason_summary?: string;
+  rerun_job_id?: string;
+  passed_iterations?: number;
+  required_burn_in?: number;
+  recovery_cycle?: number;
+  resolved_policy?: ResolvedPolicySnapshot;
+  [key: string]: unknown;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  org_id: string;
+  repo_id: string;
+  repo_github_full_name: string;
+  quarantine_record_id: string;
+  test_spec_id: string;
+  request_type: ApprovalRequestType;
+  proposed_by_actor: string;
+  proposed_by_actor_type: string;
+  recovery_cycle: number;
+  evidence_payload: ApprovalEvidencePayload;
+  decision: ApprovalDecision;
+  decided_by_user: string | null;
+  decision_surface: string;
+  decision_notes: string;
+  expires_at: string | null;
+  decided_at: string | null;
+  quarantine_status: SpecState;
+  enforcement_mode: EnforcementMode;
+  reason_summary: string;
+  owner_handle: string;
+  owner_team: string;
+  test_key: string;
+  suite: string;
+  file_path: string;
+  canonical_name: string;
+  variant_key: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DecideApprovalResponse {
+  approval: ApprovalRequest;
+  detail: QuarantineDetail;
+}
+
+export interface AgentWebhookDelivery {
+  id: string;
+  org_id: string;
+  webhook_id: string | null;
+  webhook_name: string;
+  endpoint_url: string;
+  quarantine_record_id: string;
+  repo_id: string;
+  event_type: string;
+  idempotency_key: string;
+  status: string;
+  attempt_count: number;
+  http_status: number | null;
+  last_error: string;
+  triggered_by_actor: string;
+  delivered_at: string | null;
+  created_at: string;
+  updated_at: string;
 }

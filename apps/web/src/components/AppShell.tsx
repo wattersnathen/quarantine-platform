@@ -8,6 +8,7 @@ import {
   Building2,
   FlaskConical,
   GitCompareArrows,
+  Inbox,
   KeyRound,
   ShieldAlert,
 } from 'lucide-react';
@@ -122,12 +123,22 @@ export function AppShell({
     retry: false,
   });
 
+  const { data: pendingApprovals } = useQuery({
+    queryKey: ['approvals', 'pending-badge', currentOrg?.id ?? ''],
+    queryFn: () => platformAPI.listApprovals({ decision: 'PENDING', limit: 51 }),
+    enabled: !isAuthPage && authMode !== 'unconfigured' && Boolean(currentOrg),
+    staleTime: 15_000,
+    retry: false,
+  });
+  const pendingCount = pendingApprovals?.items.length ?? 0;
+
   if (isAuthPage) {
     return <main className="flex min-h-screen items-center justify-center p-6">{children}</main>;
   }
 
   const navItems = [
     { href: '/', label: 'Quarantine Queue', icon: ShieldAlert },
+    { href: '/approvals', label: 'Approvals', icon: Inbox, badge: pendingCount },
     { href: '/analytics', label: 'Analytics', icon: BarChart3 },
     { href: '/drift', label: 'Drift Workbench', icon: GitCompareArrows },
     { href: '/specs', label: 'Specs Explorer', icon: FlaskConical },
@@ -171,7 +182,15 @@ export function AppShell({
                     }`}
                   >
                     <Icon className="h-4 w-4" />
-                    {item.label}
+                    <span>{item.label}</span>
+                    {typeof item.badge === 'number' && item.badge > 0 && (
+                      <span
+                        data-testid="nav-approvals-badge"
+                        className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200 ring-1 ring-amber-400/40"
+                      >
+                        {item.badge > 50 ? '50+' : item.badge}
+                      </span>
+                    )}
                   </Link>
                 );
               })}
