@@ -44,6 +44,7 @@ Replace the current raw `/settings` form dump with a **First-Run Guided Setup & 
 
 1. **Step 1 — Organization Posture & Starter Template**:
    - Pick an opinionated starter template for the org (see `docs/roadmap/configurable-autonomy-and-mcp.md`):
+     - *Shadow / Observe-Only (Optional 1–2 Week Trial)*: Compute noise-saved ROI and zero-missed-regression proof without changing native CI exit codes.
      - *Supervised (Default)*: Humans approve all quarantine & unquarantine proposals.
      - *Guardrailed Auto-Recovery*: Humans approve quarantines; clean `N/N` Burn-In auto-restores `HEALTHY`.
      - *Evidence-Based Autonomy / MCP-Driven*: Org-configured deterministic rules + connected `/mcp` client with hard ceilings & human override locks.
@@ -98,16 +99,17 @@ Replace the current raw `/settings` form dump with a **First-Run Guided Setup & 
   - **Guided Policy & Rule Changes**: *"Set Burn-In to 5 runs for `web-e2e` and require human approval on `tests/payments/**`"* → assistant previews the exact policy diff & provenance impact for 1-click human confirmation.
   - **Strict Token & Telemetry Hygiene**: Assistant calls are metered under the same MCP/LLM observability pipeline (see `docs/roadmap/configurable-autonomy-and-mcp.md`) and never auto-execute destructive or approval actions without explicit human confirmation.
 
-### F. CI Surface Polish (`qctl` Check Runs)
+### F. CI Surface Polish (`qctl` Check Runs & GitHub App Actions)
 - Strip raw ANSI escape codes (`\x1b[...m`) from Playwright JSON error messages before rendering `qctl` summaries and GitHub Check Run annotations (`packages/qctl/runner/summary.go`, `ghchecks.go`).
 - Add a collapsed `<details>` section for `Skipped by Manifest` specs and a direct link to `/approvals` whenever pending proposals exist for the repo.
+- Once **Mode B (GitHub App)** is validated, support native GitHub Check Run `requested_action` buttons (e.g., *"Propose Quarantine"*, *"Run Diagnose with Trace"*) directly inside the GitHub PR Checks tab.
 
 ---
 
-## 5. Recommended Future Execution Sequence (When Prioritized)
+## 5. Recommended Future Execution Sequence (Aligned with Phase 6 & Phase 7)
 
-When we decide to execute this redesign, break it into isolated single-slice phases per `AGENTS.md`:
-1. **Design Foundations & Shell**: Formal design tokens (light/dark), typography/spacing scale, new navigation shell, and `Cmd+K` palette.
-2. **Self-Serve Onboarding & Control Plane**: Org/Repo Rules Onboarding Wizard, Policy Provenance Editor, Integrations Manager, and Agent/MCP Hub UI.
-3. **Triage Surfaces Refactor**: Visual Lifecycle Stepper, Inline Screenshot/`error-context.md` Drift Workbench, streamlined Approvals Inbox, and Flake Radar.
-4. **Embedded `/mcp` Assistant & CI Polish**: Contextual sidekick drawer backed by `/mcp` + `qctl` ANSI stripping & Check Run polish.
+When we execute this redesign, break it into isolated single-slice phases per `AGENTS.md`:
+1. **`6C` (Early High-Leverage Win)** — Embedded `/mcp`-Powered Assistant Drawer backed by `6A`'s metered `/mcp` server (`diagnose_repo_setup`, policy-diff drafting, contextual triage guidance).
+2. **Phase 7A — Design Foundations & Shell**: Formal design tokens (light/dark), typography/spacing scale, new navigation shell, and `Cmd+K` palette.
+3. **Phase 7B — Self-Serve Onboarding & Control Plane**: Org/Repo Rules Onboarding Wizard (including Shadow Mode toggle), Policy Provenance Editor, Integrations Manager (Mode A + Mode B GitHub App), Agent/MCP Hub, and AI/MCP FinOps & Eval Telemetry tab.
+4. **Phase 7C — Triage Surfaces Refactor & CI Polish**: Visual Lifecycle Stepper, Inline Screenshot/`error-context.md` Drift Workbench, streamlined Approvals Inbox, Flake Radar, and `qctl` ANSI stripping / Check Run polish.
