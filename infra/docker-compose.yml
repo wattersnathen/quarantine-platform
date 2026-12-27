@@ -19,11 +19,11 @@ services:
       retries: 10
 
   minio:
-    image: quay.io/minio/minio:latest
+    image: cgr.dev/chainguard/minio:latest
     profiles: ["storage"]
     container_name: quarantine-minio
     restart: unless-stopped
-    command: server /data --console-address ":9001"
+    command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin_dev_password
@@ -34,32 +34,19 @@ services:
       - minio_data:/data
 
   minio-init:
-    image: quay.io/minio/mc:latest
+    image: cgr.dev/chainguard/minio-client:latest
     profiles: ["storage"]
     container_name: quarantine-minio-init
     depends_on:
       - minio
-    restart: "no"
+    restart: "on-failure:15"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin_dev_password
-      ARTIFACT_S3_BUCKET: ${ARTIFACT_S3_BUCKET:-quarantine-artifacts}
-    entrypoint:
-      - /bin/sh
-      - -c
-      - |
-        set -eu
-        i=0
-        until mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null 2>&1; do
-          i=$$((i + 1))
-          if [ "$$i" -ge 30 ]; then
-            echo "minio-init: timed out waiting for MinIO" >&2
-            exit 1
-          fi
-          sleep 1
-        done
-        mc mb --ignore-existing "local/$$ARTIFACT_S3_BUCKET"
-        echo "minio-init: bucket $$ARTIFACT_S3_BUCKET ready"
+      MC_CONFIG_DIR: /tmp/.mc
+      MC_HOST_local: http://minioadmin:minioadmin_dev_password@minio:9000
+    command:
+      - mb
+      - --ignore-existing
+      - "local/${ARTIFACT_S3_BUCKET:-quarantine-artifacts}"
 
 volumes:
   postgres_data:
