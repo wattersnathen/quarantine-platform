@@ -42,6 +42,12 @@ func TestRedactSensitiveText_QuotedAndUnquotedSecrets(t *testing.T) {
 			mustHide: []string{fakeAgentToken, fakeWebhookSecret},
 			mustKeep: []string{"[REDACTED_TOKEN]"},
 		},
+		{
+			name:     "quoted authToken and token fields",
+			input:    `{"authToken":"super-secret-auth-val","token":"another-secret-tok","status":"ok"}`,
+			mustHide: []string{"super-secret-auth-val", "another-secret-tok"},
+			mustKeep: []string{`"status":"ok"`, "[REDACTED]"},
+		},
 	}
 
 	for _, tc := range cases {

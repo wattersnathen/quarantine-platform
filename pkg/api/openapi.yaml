@@ -4012,7 +4012,7 @@ components:
           format: uri
         signing_secret:
           type: string
-          description: Optional replacement HMAC signing secret (>=16 chars); required when changing endpoint_url
+          description: Optional replacement HMAC signing secret (>=16 chars); changing endpoint_url requires either a replacement signing_secret or rotate_signing_secret=true
         rotate_signing_secret:
           type: boolean
         subscribed_events:

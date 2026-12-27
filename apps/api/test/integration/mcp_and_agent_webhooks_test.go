@@ -685,23 +685,37 @@ func TestAgentWebhooks_SignedDispatch_Retries_RedirectBlock_And_SingleRecordToke
 		t.Fatalf("unexpected webhook creation response: %+v", createdWH)
 	}
 
-	// Cross-tenant isolation: Org B cannot GET, PUT, or DELETE Org A's webhook.
+	// Cross-tenant isolation (Invariant #21): Org B cannot GET, PUT, or DELETE Org A's webhook.
 	status, _ = doJSON(t, http.MethodGet, srv.URL+"/api/v1/agent-webhooks/"+createdWH.Webhook.ID.String(), humanBKey, nil)
 	if status != http.StatusNotFound {
 		t.Fatalf("expected 404 for cross-tenant GET agent-webhook, got %d", status)
+	}
+	status, raw = doJSON(t, http.MethodPut, srv.URL+"/api/v1/agent-webhooks/"+createdWH.Webhook.ID.String(), humanBKey, map[string]any{
+		"name":    "Hijacked By Org B",
+		"enabled": false,
+	})
+	if status != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant PUT agent-webhook, got %d %s", status, raw)
 	}
 	status, _ = doJSON(t, http.MethodDelete, srv.URL+"/api/v1/agent-webhooks/"+createdWH.Webhook.ID.String(), humanBKey, nil)
 	if status != http.StatusNotFound {
 		t.Fatalf("expected 404 for cross-tenant DELETE agent-webhook, got %d", status)
 	}
 
-	// GET in Org A must NEVER leak plaintext signing_secret.
+	// GET in Org A must NEVER leak plaintext signing_secret and must remain unchanged after Org B's PUT.
 	status, raw = doJSON(t, http.MethodGet, srv.URL+"/api/v1/agent-webhooks/"+createdWH.Webhook.ID.String(), humanAKey, nil)
 	if status != http.StatusOK {
 		t.Fatalf("get agent webhook: %d %s", status, raw)
 	}
 	if strings.Contains(string(raw), createdWH.SigningSecret) {
 		t.Fatalf("SECURITY VIOLATION: GET /api/v1/agent-webhooks/{id} leaked plaintext signing_secret")
+	}
+	var verifiedWH quarantine.AgentWebhookDTO
+	if err := json.Unmarshal(raw, &verifiedWH); err != nil {
+		t.Fatalf("decode verified webhook: %v", err)
+	}
+	if verifiedWH.Name != "Acme Coding Agent" || !verifiedWH.Enabled {
+		t.Fatalf("Org A webhook was unexpectedly mutated: %+v", verifiedWH)
 	}
 
 	// Create TWO quarantined records in the SAME org & SAME repo to verify single-record token isolation.
@@ -790,7 +804,13 @@ func TestAgentWebhooks_SignedDispatch_Retries_RedirectBlock_And_SingleRecordToke
 		if driftCapture != nil {
 			break
 		}
-		waitForRiverJobContaining(t, completedSub, quarantine.JobKindAgentWebhookDeliver, "", 2*time.Second)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		if !waitForRiverJobContainingNonFatal(completedSub, quarantine.JobKindAgentWebhookDeliver, "", remaining) {
+			break
+		}
 	}
 	if driftCapture == nil {
 		t.Fatalf("expected quarantine.drift.detected webhook delivery for rec1")
@@ -1011,7 +1031,13 @@ func TestAgentWebhooks_SignedDispatch_Retries_RedirectBlock_And_SingleRecordToke
 		if foundSLA {
 			break
 		}
-		waitForRiverJobContaining(t, completedSub, quarantine.JobKindAgentWebhookDeliver, "", 2*time.Second)
+		remaining := time.Until(slaDeadline)
+		if remaining <= 0 {
+			break
+		}
+		if !waitForRiverJobContainingNonFatal(completedSub, quarantine.JobKindAgentWebhookDeliver, "", remaining) {
+			break
+		}
 	}
 	if !foundSLA {
 		t.Fatalf("expected quarantine.sla.breached webhook delivery for overdue rec2")
@@ -1187,17 +1213,23 @@ func waitForRiverJobKind(t *testing.T, sub <-chan *river.Event, kind string, tim
 
 func waitForRiverJobContaining(t *testing.T, sub <-chan *river.Event, kind, argsSubstr string, timeout time.Duration) {
 	t.Helper()
+	if !waitForRiverJobContainingNonFatal(sub, kind, argsSubstr, timeout) {
+		t.Fatalf("timed out waiting for River job kind %q (argsSubstr=%q)", kind, argsSubstr)
+	}
+}
+
+func waitForRiverJobContainingNonFatal(sub <-chan *river.Event, kind, argsSubstr string, timeout time.Duration) bool {
 	deadline := time.After(timeout)
 	for {
 		select {
 		case ev := <-sub:
 			if ev != nil && ev.Job != nil && ev.Job.Kind == kind {
 				if argsSubstr == "" || strings.Contains(string(ev.Job.EncodedArgs), argsSubstr) {
-					return
+					return true
 				}
 			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for River job kind %q (argsSubstr=%q)", kind, argsSubstr)
+			return false
 		}
 	}
 }

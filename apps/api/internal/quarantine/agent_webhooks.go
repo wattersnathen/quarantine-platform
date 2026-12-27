@@ -1081,15 +1081,13 @@ func (w *AgentWebhookDeliverWorker) Work(ctx context.Context, job *river.Job[Age
 			return nil
 		}
 
-		// Revoke any unrevoked tokens minted by prior failed/timed-out attempts for this delivery
-		// so retries never accumulate multiple live bearer tokens.
+		// Note: Do NOT blindly revoke earlier attempts' tokens before retrying, because a prior
+		// attempt may have timed out or crashed after the remote receiver already accepted the
+		// dispatch and deduplicated on delivery_id. Definitively rejected attempts (non-2xx HTTP
+		// or pre-egress redirect/SSRF block) already revoke their own token immediately in Step 3,
+		// and exhausted FAILED deliveries revoke all delivery tokens atomically on terminal failure
+		// (both in recordDeliveryError and in repairOrphanedPendingAgentDeliveriesTx).
 		delID := dRow.ID
-		if err := q.RevokeAgentScopedTokensByDelivery(tenantCtx, sqlcdb.RevokeAgentScopedTokensByDeliveryParams{
-			OrgID:      job.Args.OrgID,
-			DeliveryID: &delID,
-		}); err != nil {
-			return err
-		}
 
 		// Mint short-lived single-record-scoped agent bearer token (actor_type='agent', NO quarantine:approve).
 		plaintext, prefix, hash, tokErr := tenant.GenerateAgentScopedToken()
@@ -1200,11 +1198,17 @@ func (w *AgentWebhookDeliverWorker) Work(ctx context.Context, job *river.Job[Age
 		if errors.As(sendErr, &de) {
 			statusCode = de.StatusCode
 		}
-		// Revoke this attempt's freshly minted token on ANY delivery error (non-2xx HTTP status,
-		// blocked redirect/SSRF, or transport/timeout failure) so failed or retried attempts never
-		// leave orphaned live bearer tokens.
-		tid := tokenID
-		if dbErr := w.recordDeliveryError(tenantCtx, tc, delivery.ID, cardCtx.QuarantineRecordID, statusCode, sendErr.Error(), isFinal, &tid); dbErr != nil {
+		// Revoke this attempt's minted token when the remote definitively rejected the request
+		// (non-2xx HTTP status), when outbound delivery was blocked pre-egress (redirect/SSRF),
+		// or on terminal exhaustion (isFinal, revoking all tokens for the FAILED delivery).
+		// On ambiguous mid-flight transport errors that will be retried, avoid revoking a
+		// credential the receiver may have already accepted.
+		var revokeTokenID *uuid.UUID
+		if statusCode > 0 || !retryable || isFinal {
+			tid := tokenID
+			revokeTokenID = &tid
+		}
+		if dbErr := w.recordDeliveryError(tenantCtx, tc, delivery.ID, cardCtx.QuarantineRecordID, statusCode, sendErr.Error(), isFinal, revokeTokenID); dbErr != nil {
 			return dbErr
 		}
 		if !retryable {
@@ -1213,15 +1217,21 @@ func (w *AgentWebhookDeliverWorker) Work(ctx context.Context, job *river.Job[Age
 		return sendErr
 	}
 
-	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		if _, err := q.MarkAgentWebhookDeliverySucceeded(tenantCtx, sqlcdb.MarkAgentWebhookDeliverySucceededParams{
+	// Use a detached bounded context for post-HTTP persistence/cleanup so a job cancellation
+	// immediately after a 2xx acknowledgment cannot prevent persisting DELIVERED or revoking
+	// a duplicate attempt's token (CWE-613).
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(tenantCtx), 5*time.Second)
+	defer persistCancel()
+
+	return tenant.WithTenantQueries(persistCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if _, err := q.MarkAgentWebhookDeliverySucceeded(persistCtx, sqlcdb.MarkAgentWebhookDeliverySucceededParams{
 			OrgID:      job.Args.OrgID,
 			ID:         delivery.ID,
 			HttpStatus: pgtype.Int4{Int32: int32(sendResp.StatusCode), Valid: true},
 		}); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				// Another worker already finalized this delivery; revoke this duplicate attempt's token.
-				return q.RevokeAgentScopedToken(tenantCtx, sqlcdb.RevokeAgentScopedTokenParams{
+				return q.RevokeAgentScopedToken(persistCtx, sqlcdb.RevokeAgentScopedTokenParams{
 					OrgID: job.Args.OrgID,
 					ID:    tokenID,
 				})
@@ -1239,7 +1249,7 @@ func (w *AgentWebhookDeliverWorker) Work(ctx context.Context, job *river.Job[Age
 			"agent_token_id":       tokenID,
 			"agent_token_expires":  tokenExpiresAt,
 		})
-		_, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+		_, err := q.InsertDomainEvent(persistCtx, sqlcdb.InsertDomainEventParams{
 			OrgID:       job.Args.OrgID,
 			EventType:   "agent.webhook.delivered",
 			AggregateID: cardCtx.QuarantineRecordID,
@@ -1261,9 +1271,22 @@ func (w *AgentWebhookDeliverWorker) recordDeliveryError(
 	isFinal bool,
 	revokeTokenID *uuid.UUID,
 ) error {
-	return tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		if revokeTokenID != nil && *revokeTokenID != uuid.Nil {
-			if err := q.RevokeAgentScopedToken(tenantCtx, sqlcdb.RevokeAgentScopedTokenParams{
+	// Detach from job cancellation with a bounded timeout so canceled deliveries still
+	// revoke rejected/failed tokens and persist delivery status cleanly (CWE-613).
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(tenantCtx), 5*time.Second)
+	defer cancel()
+
+	return tenant.WithTenantQueries(cleanupCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if isFinal {
+			delID := deliveryID
+			if err := q.RevokeAgentScopedTokensByDelivery(cleanupCtx, sqlcdb.RevokeAgentScopedTokensByDeliveryParams{
+				OrgID:      tc.OrgID,
+				DeliveryID: &delID,
+			}); err != nil {
+				return err
+			}
+		} else if revokeTokenID != nil && *revokeTokenID != uuid.Nil {
+			if err := q.RevokeAgentScopedToken(cleanupCtx, sqlcdb.RevokeAgentScopedTokenParams{
 				OrgID: tc.OrgID,
 				ID:    *revokeTokenID,
 			}); err != nil {
@@ -1275,7 +1298,7 @@ func (w *AgentWebhookDeliverWorker) recordDeliveryError(
 		if httpStatus > 0 {
 			statusParam = pgtype.Int4{Int32: int32(httpStatus), Valid: true}
 		}
-		if _, err := q.MarkAgentWebhookDeliveryError(tenantCtx, sqlcdb.MarkAgentWebhookDeliveryErrorParams{
+		if _, err := q.MarkAgentWebhookDeliveryError(cleanupCtx, sqlcdb.MarkAgentWebhookDeliveryErrorParams{
 			OrgID:      tc.OrgID,
 			ID:         deliveryID,
 			HttpStatus: statusParam,
@@ -1296,7 +1319,7 @@ func (w *AgentWebhookDeliverWorker) recordDeliveryError(
 				"http_status":          httpStatus,
 				"error":                truncateError(redactSensitiveText(errMsg), 500),
 			})
-			if _, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+			if _, err := q.InsertDomainEvent(cleanupCtx, sqlcdb.InsertDomainEventParams{
 				OrgID:       tc.OrgID,
 				EventType:   "agent.webhook.failed",
 				AggregateID: recordID,

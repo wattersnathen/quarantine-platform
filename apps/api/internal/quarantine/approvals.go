@@ -183,21 +183,19 @@ func (s *Service) ListApprovals(ctx context.Context, f ListApprovalsFilter) ([]A
 	var items []ApprovalRequestDTO
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		rows, err := q.ListApprovalRequests(ctx, sqlcdb.ListApprovalRequestsParams{
-			OrgID:       tc.OrgID,
-			Limit:       limit,
-			Offset:      offset,
-			RepoID:      repoFilter,
-			Decision:    decisionParam,
-			RequestType: typeParam,
+			OrgID:              tc.OrgID,
+			Limit:              limit,
+			Offset:             offset,
+			RepoID:             repoFilter,
+			QuarantineRecordID: tc.QuarantineRecordID,
+			Decision:           decisionParam,
+			RequestType:        typeParam,
 		})
 		if err != nil {
 			return err
 		}
 		items = make([]ApprovalRequestDTO, 0, len(rows))
 		for _, r := range rows {
-			if !tc.AllowsQuarantineRecord(r.QuarantineRecordID) {
-				continue
-			}
 			items = append(items, toApprovalRequestDTOFromList(r))
 		}
 		return nil

@@ -648,6 +648,19 @@ func (s *Service) LinkRemediationPR(ctx context.Context, in LinkRemediationPRInp
 		}
 
 		curState := State(rec.Status)
+		if curState == StateDriftDetected {
+			if err := ValidateTransition(StateDriftDetected, StateDiagnosing, tc); err != nil {
+				return err
+			}
+			rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateDiagnosing, resolvedPolicy, map[string]any{
+				"fix_pr_url": canonicalPR,
+				"trigger":    "remediation_pr_linked_auto_claim",
+			})
+			if err != nil {
+				return err
+			}
+			curState = StateDiagnosing
+		}
 		if curState == StateQuarantined || curState == StateDiagnosing {
 			if err := ValidateTransition(curState, StateCandidateRecovery, tc); err != nil {
 				return err
@@ -659,6 +672,18 @@ func (s *Service) LinkRemediationPR(ctx context.Context, in LinkRemediationPRInp
 			})
 			if err != nil {
 				return err
+			}
+			if curState == StateDiagnosing {
+				if err := q.ResolveAllActiveDriftIncidentsByRecord(ctx, sqlcdb.ResolveAllActiveDriftIncidentsByRecordParams{
+					OrgID:              tc.OrgID,
+					QuarantineRecordID: rec.ID,
+					ResolutionAction:   pgtype.Text{String: string(DriftActionLinkFixPR), Valid: true},
+					ResolutionNotes:    "Resolved via remediation PR link from DIAGNOSING",
+					FixPrUrl:           rec.FixPrUrl,
+					ResolvedByActor:    pgtype.Text{String: tc.ActorID, Valid: true},
+				}); err != nil {
+					return err
+				}
 			}
 		} else {
 			evPayload, _ := json.Marshal(map[string]any{

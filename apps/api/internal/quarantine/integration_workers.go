@@ -1023,10 +1023,10 @@ var (
 	reAuthSchemeToken = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	reJWTToken        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 	rePrefixedSecret  = regexp.MustCompile(`\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|qtk_live_[A-Za-z0-9_-]{10,}|qtk_agt_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b`)
-	// Matches both unquoted (password=secret, cookie: abc) and quoted JSON/YAML keys and values
-	// ({"password":"secret"}, {'api_key': 'xyz'}).
-	reQuotedKVSecret = regexp.MustCompile(`(?i)(["'])(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|set-cookie)(["'])\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)
-	reKVSecret       = regexp.MustCompile(`(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|cookie|set-cookie)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)
+	// Matches both unquoted (password=secret, authToken=abc, cookie: abc) and quoted JSON/YAML keys and values
+	// ({"password":"secret"}, {"authToken":"..."}, {"token":"..."}, {'api_key': 'xyz'}).
+	reQuotedKVSecret = regexp.MustCompile(`(?i)(["'])(password|passwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|session[_-]?token|token|cookie|set-cookie)(["'])\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)
+	reKVSecret       = regexp.MustCompile(`(?i)\b(password|passwd|secret|client[_-]?secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|id[_-]?token|session[_-]?token|token|cookie|set-cookie)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`)
 )
 
 // redactSensitiveText strips common credentials/tokens (including quoted JSON key-value pairs)
