@@ -121,6 +121,7 @@ type DraftPolicyChangeArgs struct {
 	Scope             string         `json:"scope,omitempty" jsonschema:"Target policy scope: repo (default) or org"`
 	Repo              string         `json:"repo,omitempty" jsonschema:"Repository UUID or owner/repo (required when scope=repo)"`
 	ProposedOverrides map[string]any `json:"proposed_overrides" jsonschema:"Sparse policy override fields to validate and preview with clamping (read-only dry-run)"`
+	MergeExisting     bool           `json:"merge_existing,omitempty" jsonschema:"When true, overlays proposed_overrides onto currently stored org/repo overrides before validation"`
 }
 
 // NewHTTPHandler constructs the tenant-scoped Streamable HTTP MCP v2 handler.
@@ -129,7 +130,7 @@ type DraftPolicyChangeArgs struct {
 // cross-request session reuse and immediate enforcement of key revocation or token expiry.
 // Every resource & tool delegates directly to quarantine.Service (Invariant #18 — zero raw SQL).
 func NewHTTPHandler(qSvc *quarantine.Service) http.Handler {
-	srv := newServer(qSvc)
+	srv := NewServer(qSvc)
 	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		if _, ok := tenant.FromContext(r.Context()); !ok {
 			return nil
@@ -142,7 +143,8 @@ func NewHTTPHandler(qSvc *quarantine.Service) http.Handler {
 	})
 }
 
-func newServer(qSvc *quarantine.Service) *mcp.Server {
+// NewServer constructs a Go MCP v2 server wired directly to quarantine.Service.
+func NewServer(qSvc *quarantine.Service) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    serverName,
 		Version: serverVersion,
@@ -151,6 +153,51 @@ func newServer(qSvc *quarantine.Service) *mcp.Server {
 	registerResources(s, qSvc)
 	registerTools(s, qSvc)
 	return s
+}
+
+// NewInMemoryClientSession creates an ephemeral, per-request in-memory MCP client session
+// bound strictly to the validated caller's tenant.Context. Every resource read and tool call
+// executes through the exact same MCP v2 server handlers, scope checks, WithTenantTx RLS,
+// egress ceilings, and mcp_tool_invocations metering (Invariant #18).
+func NewInMemoryClientSession(
+	ctx context.Context,
+	qSvc *quarantine.Service,
+	tc tenant.Context,
+	clientName string,
+	clientVersion string,
+) (*mcp.ClientSession, func() error, error) {
+	if tc.OrgID == uuid.Nil {
+		return nil, nil, tenant.ErrMissingTenantContext
+	}
+	srv := NewServer(qSvc)
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(mctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			return next(tenant.WithContext(mctx, tc), method, req)
+		}
+	})
+
+	cTransport, sTransport := mcp.NewInMemoryTransports()
+	serverSess, err := srv.Connect(tenant.WithContext(ctx, tc), sTransport, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connect in-memory MCP server: %w", err)
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{
+		Name:    strings.TrimSpace(clientName),
+		Version: strings.TrimSpace(clientVersion),
+	}, nil)
+	clientSess, err := client.Connect(ctx, cTransport, nil)
+	if err != nil {
+		_ = serverSess.Close()
+		return nil, nil, fmt.Errorf("connect in-memory MCP client: %w", err)
+	}
+
+	closeFn := func() error {
+		cErr := clientSess.Close()
+		sErr := serverSess.Close()
+		return errors.Join(cErr, sErr)
+	}
+	return clientSess, closeFn, nil
 }
 
 func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
@@ -552,6 +599,7 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			Scope:             in.Scope,
 			RepoRef:           in.Repo,
 			ProposedOverrides: rawOverrides,
+			MergeExisting:     in.MergeExisting,
 		})
 		if err != nil {
 			recordMCP(ctx, qSvc, mcpRecordOpts{

@@ -11,11 +11,13 @@ import {
   Inbox,
   KeyRound,
   ShieldAlert,
+  Sparkles,
 } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 
+import { AssistantDrawer } from '@/components/AssistantDrawer';
 import { platformAPI } from '@/lib/api-client';
 
 interface LocalOrgItem {
@@ -107,6 +109,7 @@ export function AppShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const isAuthPage =
     pathname.startsWith('/sign-in') ||
     pathname.startsWith('/sign-up') ||
@@ -198,6 +201,21 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-3">
+            {currentOrg && (
+              <button
+                type="button"
+                data-testid="open-assistant-btn"
+                onClick={() => setAssistantOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  assistantOpen
+                    ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
+                    : 'border-slate-700/80 bg-slate-900/90 text-slate-200 hover:border-indigo-500/40 hover:text-white'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Assistant</span>
+              </button>
+            )}
             {authMode === 'clerk' && (
               <>
                 <ClerkOrgCacheGuard />
@@ -243,7 +261,18 @@ export function AppShell({
               : 'Select or create an organization in the top-right switcher to continue.'}
           </div>
         ) : (
-          <div key={currentOrg?.id}>{children}</div>
+          <div key={currentOrg?.id}>
+            {children}
+            {currentOrg && (
+              <AssistantDrawer
+                key={currentOrg.id}
+                orgId={currentOrg.id}
+                orgName={currentOrg.name}
+                open={assistantOpen}
+                onClose={() => setAssistantOpen(false)}
+              />
+            )}
+          </div>
         )}
       </main>
     </div>

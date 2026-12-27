@@ -330,15 +330,76 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('approval-resolved-banner')).toContainText('user_e2e_alice');
     await expect(page.getByTestId('approval-audit-trail')).toContainText('quarantine.activated');
 
-    // Return to Analytics before multi-tenant org switch check
+    // 8e. Phase 6C Embedded /mcp-Powered Assistant Drawer E2E:
+    // Verify contextual repo diagnostics, metered /mcp tool trace, read-only policy draft
+    // (confirming zero mutation before human click), 1-click human-confirmed policy apply,
+    // and strict conversation reset across multi-tenant org switching.
+    await page.getByRole('link', { name: 'Setup & API Keys' }).click();
+    await expect(page.getByTestId('org-summary')).toContainText('Acme Engineering');
+    await page.getByTestId('open-assistant-btn').click();
+    await expect(page.getByTestId('assistant-drawer')).toBeVisible();
+    await page.getByTestId('assistant-repo-select').selectOption(createdRepo!.id);
+
+    // 1) Contextual setup diagnostics backed by live /mcp diagnose_repo_setup
+    await page.getByTestId('assistant-input').fill('Diagnose repo setup and webhook readiness');
+    await page.getByTestId('assistant-send-btn').click();
+    await expect(page.getByTestId('assistant-message').last()).toContainText(repoName, {
+      timeout: 15000,
+    });
+    await page.getByTestId('assistant-trace-toggle').last().click();
+    await expect(page.getByTestId('assistant-trace-panel').last()).toContainText(
+      'diagnose_repo_setup',
+    );
+
+    // 2) Dry-run policy draft -> assert persisted policy NOT mutated -> click Apply -> verify updated
+    await page
+      .getByTestId('assistant-input')
+      .fill('Draft repo policy change to set burn_in_runs to 5');
+    await page.getByTestId('assistant-send-btn').click();
+    const draftCard = page.getByTestId('assistant-policy-draft-card').last();
+    await expect(draftCard).toBeVisible({ timeout: 15000 });
+    await expect(draftCard).toContainText('Dry-Run Only');
+    await expect(draftCard).toContainText('burn_in_runs');
+
+    const effBeforeApplyResp = await request.get(
+      `${API_URL}/api/v1/repos/${createdRepo!.id}/effective-policy`,
+      { headers: { Authorization: `Bearer ${plaintextKey}` } },
+    );
+    expect(effBeforeApplyResp.status()).toBe(200);
+    const effBeforeApply = (await effBeforeApplyResp.json()) as {
+      effective: { burn_in_runs: number };
+    };
+    expect(effBeforeApply.effective.burn_in_runs).not.toBe(5);
+
+    await draftCard.getByTestId('assistant-apply-policy-btn').click();
+    await expect(draftCard.getByTestId('assistant-policy-applied-badge')).toBeVisible({
+      timeout: 10000,
+    });
+
+    const effAfterApplyResp = await request.get(
+      `${API_URL}/api/v1/repos/${createdRepo!.id}/effective-policy`,
+      { headers: { Authorization: `Bearer ${plaintextKey}` } },
+    );
+    expect(effAfterApplyResp.status()).toBe(200);
+    const effAfterApply = (await effAfterApplyResp.json()) as {
+      effective: { burn_in_runs: number };
+    };
+    expect(effAfterApply.effective.burn_in_runs).toBe(5);
+
+    // Return to Analytics (keeping Assistant Drawer open across org switch to prove tenant reset!)
     await page.getByRole('link', { name: 'Analytics', exact: true }).click();
     await expect(page.getByTestId('analytics-dashboard')).toBeVisible();
 
-    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records, approvals, analytics, or drift incidents leak (RLS verified)
+    // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records, approvals, analytics, drift incidents, or Assistant Drawer history leak (RLS verified)
     const switcher = page.getByTestId('org-switcher');
     const globexOption = await switcher.locator('option', { hasText: 'Globex Corp' }).getAttribute('value');
     expect(globexOption).toBeTruthy();
     await switcher.selectOption(globexOption!);
+
+    await expect(page.getByTestId('assistant-drawer')).toContainText('Globex Corp');
+    await expect(page.getByTestId('assistant-drawer')).not.toContainText(repoName);
+    await page.getByTestId('close-assistant-btn').click();
+    await expect(page.getByTestId('assistant-drawer')).toBeHidden();
 
     await expect(page.getByTestId('kpi-ci-unblocked-count')).toHaveText('0');
     await expect(page.getByTestId('kpi-ci-noise-saved-count')).toHaveText('0');

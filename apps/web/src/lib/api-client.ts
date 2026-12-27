@@ -6,6 +6,8 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   ApprovalRequestType,
+  AssistantQueryRequest,
+  AssistantQueryResponse,
   CreateAPIKeyResponse,
   DecideApprovalResponse,
   DriftDiagnosisStatus,
@@ -278,4 +280,32 @@ export const platformAPI = {
     request<{ items: AgentWebhookDelivery[] }>(
       `v1/quarantines/${encodeURIComponent(recordId)}/agent-deliveries`,
     ),
+
+  updateOrgPolicy: (overrides: Record<string, unknown>, signal?: AbortSignal) =>
+    request<{ organization: Organization; resolved_policy: ResolvedPolicySnapshot }>(
+      'v1/orgs/current/policy',
+      {
+        method: 'PUT',
+        body: JSON.stringify(overrides),
+        signal,
+      },
+    ),
+
+  updateRepoPolicy: (
+    repoId: string,
+    overrides: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) =>
+    request<ResolvedPolicySnapshot>(`v1/repos/${encodeURIComponent(repoId)}/policy`, {
+      method: 'PUT',
+      body: JSON.stringify(overrides),
+      signal,
+    }),
+
+  queryAssistant: (body: AssistantQueryRequest, signal?: AbortSignal) =>
+    request<AssistantQueryResponse>('v1/assistant/query', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    }),
 };

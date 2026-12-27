@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/assistant"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
@@ -186,9 +187,10 @@ func main() {
 	// Configure optional Stage 2 Drift Engine (Gemini REST adapter, HTTPS-enforced per CWE-319).
 	// Falls back safely to UnconfiguredEmbedder + UnconfiguredDriftJudge (flags UNCERTAIN for Workbench).
 	var (
-		driftEmbedder  drift.Embedder           = drift.UnconfiguredEmbedder{}
-		driftJudge     drift.DriftJudge         = drift.UnconfiguredDriftJudge{}
-		relevanceJudge relevance.RelevanceJudge = relevance.UnconfiguredRelevanceJudge{}
+		driftEmbedder    drift.Embedder           = drift.UnconfiguredEmbedder{}
+		driftJudge       drift.DriftJudge         = drift.UnconfiguredDriftJudge{}
+		relevanceJudge   relevance.RelevanceJudge = relevance.UnconfiguredRelevanceJudge{}
+		assistantPlanner assistant.Planner
 	)
 	geminiBaseURL := strings.TrimSpace(os.Getenv("GEMINI_API_BASE_URL"))
 	if err := drift.ValidateAPIBaseURL(geminiBaseURL, false); err != nil {
@@ -218,9 +220,20 @@ func main() {
 			os.Exit(1)
 		}
 		relevanceJudge = rj
-		logger.Info("gemini Stage 2 drift & PR-diff relevance classifiers enabled",
+		ap, err := assistant.NewGeminiPlanner(assistant.GeminiConfig{
+			APIKey:  geminiKey,
+			BaseURL: geminiBaseURL,
+			Model:   strings.TrimSpace(os.Getenv("GEMINI_ASSISTANT_MODEL")),
+		})
+		if err != nil {
+			logger.Error("failed to configure Gemini embedded assistant planner", "error", err)
+			os.Exit(1)
+		}
+		assistantPlanner = ap
+		logger.Info("gemini Stage 2 drift, PR-diff relevance & embedded assistant enabled",
 			"embedding_model", driftEmbedder.Model(),
 			"judge_model", driftJudge.Model(),
+			"assistant_model", assistantPlanner.Model(),
 		)
 	} else {
 		logger.Warn("GEMINI_API_KEY not set; Stage 2 drift misses will flag UNCERTAIN and PR-diff proposals will rely strictly on the deterministic overlap guardrail")
@@ -351,6 +364,7 @@ func main() {
 		SpanExporter:              spanExporter,
 		PrometheusMetricsEnabled:  promEnabled,
 		MetricsBearerToken:        strings.TrimSpace(os.Getenv("METRICS_BEARER_TOKEN")),
+		AssistantPlanner:          assistantPlanner,
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string
