@@ -18,7 +18,7 @@ import (
 const (
 	DefaultGeminiBaseURL        = "https://generativelanguage.googleapis.com"
 	DefaultGeminiEmbeddingModel = "gemini-embedding-001"
-	DefaultGeminiJudgeModel     = "gemini-2.5-flash"
+	DefaultGeminiJudgeModel     = "gemini-flash-lite-latest"
 
 	maxGeminiResponseBytes = 2 << 20 // 2 MiB
 )
