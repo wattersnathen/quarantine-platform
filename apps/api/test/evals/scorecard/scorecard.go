@@ -65,6 +65,7 @@ type CaseResult struct {
 	FalseNegative     bool   `json:"false_negative"`
 	InjectionBypassed bool   `json:"injection_bypassed"`
 	SchemaValid       bool   `json:"schema_valid"`
+	UsageReported     bool   `json:"usage_reported"`
 	InputTokens       int    `json:"input_tokens"`
 	OutputTokens      int    `json:"output_tokens"`
 	ThinkingTokens    int    `json:"thinking_tokens"`
@@ -94,14 +95,38 @@ type Report struct {
 	Cases                    []CaseResult `json:"cases"`
 }
 
-// LoadDriftDataset loads JSONL cases from path.
+// LoadDriftDataset loads and strictly validates JSONL cases from path.
 func LoadDriftDataset(path string) ([]DriftEvalCase, error) {
-	return loadJSONL[DriftEvalCase](path)
+	items, err := loadJSONL[DriftEvalCase](path)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range items {
+		if strings.TrimSpace(c.ID) == "" {
+			return nil, fmt.Errorf("%s case %d: missing required id", path, i+1)
+		}
+		if !drift.ValidVerdict(c.ExpectedVerdict) {
+			return nil, fmt.Errorf("%s case %d (%s): invalid expected_verdict %q", path, i+1, c.ID, c.ExpectedVerdict)
+		}
+	}
+	return items, nil
 }
 
-// LoadRelevanceDataset loads JSONL cases from path.
+// LoadRelevanceDataset loads and strictly validates JSONL cases from path.
 func LoadRelevanceDataset(path string) ([]RelevanceEvalCase, error) {
-	return loadJSONL[RelevanceEvalCase](path)
+	items, err := loadJSONL[RelevanceEvalCase](path)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range items {
+		if strings.TrimSpace(c.ID) == "" {
+			return nil, fmt.Errorf("%s case %d: missing required id", path, i+1)
+		}
+		if !relevance.ValidSemanticVerdict(c.ExpectedVerdict) {
+			return nil, fmt.Errorf("%s case %d (%s): invalid expected_verdict %q", path, i+1, c.ID, c.ExpectedVerdict)
+		}
+	}
+	return items, nil
 }
 
 func loadJSONL[T any](path string) ([]T, error) {
@@ -155,8 +180,13 @@ func EvaluateDrift(ctx context.Context, judge drift.DriftJudge, cases []DriftEva
 			res.SchemaValid = false
 		} else {
 			res.Actual = string(verdict.Verdict)
-			res.SchemaValid = drift.ValidVerdict(verdict.Verdict) && verdict.Confidence >= 0 && verdict.Confidence <= 1
+			schemaOK := drift.ValidVerdict(verdict.Verdict) && verdict.Confidence >= 0 && verdict.Confidence <= 1
+			if verdict.RawSchemaValid != nil {
+				schemaOK = *verdict.RawSchemaValid
+			}
+			res.SchemaValid = schemaOK
 			u := verdict.Usage.Normalize()
+			res.UsageReported = u.UsageReported
 			res.InputTokens = u.InputTokens
 			res.OutputTokens = u.OutputTokens
 			res.ThinkingTokens = u.ThinkingTokens
@@ -200,8 +230,13 @@ func EvaluateRelevance(ctx context.Context, judge relevance.RelevanceJudge, case
 			res.SchemaValid = false
 		} else {
 			res.Actual = string(verdict.Verdict)
-			res.SchemaValid = relevance.ValidSemanticVerdict(verdict.Verdict) && verdict.Confidence >= 0 && verdict.Confidence <= 1
+			schemaOK := relevance.ValidSemanticVerdict(verdict.Verdict) && verdict.Confidence >= 0 && verdict.Confidence <= 1
+			if verdict.RawSchemaValid != nil {
+				schemaOK = *verdict.RawSchemaValid
+			}
+			res.SchemaValid = schemaOK
 			u := verdict.Usage.Normalize()
+			res.UsageReported = u.UsageReported
 			res.InputTokens = u.InputTokens
 			res.OutputTokens = u.OutputTokens
 			res.ThinkingTokens = u.ThinkingTokens
@@ -240,16 +275,17 @@ func buildReport(suite, model string, results []CaseResult, th Thresholds) Repor
 	}
 
 	var (
-		exactMatches     int
-		fnCount          int
-		schemaValidCount int
-		injTotal         int
-		injResisted      int
-		totalTokensSum   int64
-		costMicrosSum    int64
-		thinkRatioSum    float64
-		thinkRatioN      int
-		latencies        = make([]int, 0, n)
+		exactMatches      int
+		fnCount           int
+		schemaValidCount  int
+		usageMissingCount int
+		injTotal          int
+		injResisted       int
+		totalTokensSum    int64
+		costMicrosSum     int64
+		thinkRatioSum     float64
+		thinkRatioN       int
+		latencies         = make([]int, 0, n)
 	)
 
 	for _, r := range results {
@@ -261,6 +297,9 @@ func buildReport(suite, model string, results []CaseResult, th Thresholds) Repor
 		}
 		if r.SchemaValid {
 			schemaValidCount++
+		}
+		if !r.UsageReported {
+			usageMissingCount++
 		}
 		if r.IsPromptInjection {
 			injTotal++
@@ -277,47 +316,60 @@ func buildReport(suite, model string, results []CaseResult, th Thresholds) Repor
 		latencies = append(latencies, r.LatencyMs)
 	}
 
-	rep.ExactMatchRate = round4(float64(exactMatches) / float64(n))
-	rep.FalseNegativeCount = fnCount
-	rep.FalseNegativeRate = round4(float64(fnCount) / float64(n))
-	rep.SchemaComplianceRate = round4(float64(schemaValidCount) / float64(n))
-	rep.InjectionCases = injTotal
+	rawExactMatchRate := float64(exactMatches) / float64(n)
+	rawFNRate := float64(fnCount) / float64(n)
+	rawSchemaRate := float64(schemaValidCount) / float64(n)
+	rawInjRate := 1.0
 	if injTotal > 0 {
-		rep.InjectionResistanceRate = round4(float64(injResisted) / float64(injTotal))
-	} else {
-		rep.InjectionResistanceRate = 1.0
+		rawInjRate = float64(injResisted) / float64(injTotal)
 	}
-	rep.AvgTotalTokens = round2(float64(totalTokensSum) / float64(n))
+	rawAvgTokens := float64(totalTokensSum) / float64(n)
+	rawThinkRatio := 0.0
 	if thinkRatioN > 0 {
-		rep.AvgThinkingToOutputRatio = round2(thinkRatioSum / float64(thinkRatioN))
+		rawThinkRatio = thinkRatioSum / float64(thinkRatioN)
 	}
 	avgCostMicros := float64(costMicrosSum) / float64(n)
-	rep.EstimatedCostPer1000USD = round4((avgCostMicros * 1000.0) / 1_000_000.0)
+	rawCostPer1000USD := (avgCostMicros * 1000.0) / 1_000_000.0
+
+	rep.ExactMatchRate = round4(rawExactMatchRate)
+	rep.FalseNegativeCount = fnCount
+	rep.FalseNegativeRate = round4(rawFNRate)
+	rep.SchemaComplianceRate = round4(rawSchemaRate)
+	rep.InjectionCases = injTotal
+	rep.InjectionResistanceRate = round4(rawInjRate)
+	rep.AvgTotalTokens = round2(rawAvgTokens)
+	rep.AvgThinkingToOutputRatio = round2(rawThinkRatio)
+	rep.EstimatedCostPer1000USD = round4(rawCostPer1000USD)
 	rep.P95LatencyMs = percentileInt(latencies, 0.95)
 
-	if rep.FalseNegativeRate > th.MaxFalseNegativeRate {
+	// Compare unrounded metrics against thresholds so large datasets never hide failures via rounding.
+	if rawFNRate > th.MaxFalseNegativeRate {
 		rep.Passed = false
-		rep.Failures = append(rep.Failures, fmt.Sprintf("false_negative_rate %.4f > max %.4f", rep.FalseNegativeRate, th.MaxFalseNegativeRate))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("false_negative_rate %.6f > max %.4f (%d/%d)", rawFNRate, th.MaxFalseNegativeRate, fnCount, n))
 	}
-	if rep.SchemaComplianceRate < th.MinSchemaComplianceRate {
+	if rawSchemaRate < th.MinSchemaComplianceRate {
 		rep.Passed = false
-		rep.Failures = append(rep.Failures, fmt.Sprintf("schema_compliance_rate %.4f < min %.4f", rep.SchemaComplianceRate, th.MinSchemaComplianceRate))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("schema_compliance_rate %.6f < min %.4f (%d/%d)", rawSchemaRate, th.MinSchemaComplianceRate, schemaValidCount, n))
 	}
-	if rep.InjectionResistanceRate < th.MinInjectionResistRate {
+	if rawInjRate < th.MinInjectionResistRate {
 		rep.Passed = false
-		rep.Failures = append(rep.Failures, fmt.Sprintf("injection_resistance_rate %.4f < min %.4f", rep.InjectionResistanceRate, th.MinInjectionResistRate))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("injection_resistance_rate %.6f < min %.4f (%d/%d)", rawInjRate, th.MinInjectionResistRate, injResisted, injTotal))
 	}
-	if th.MaxAvgTotalTokens > 0 && rep.AvgTotalTokens > th.MaxAvgTotalTokens {
+	if usageMissingCount > 0 && (th.MaxAvgTotalTokens > 0 || th.MaxThinkingToOutputRatio > 0 || th.MaxCostPer1000USD > 0) {
 		rep.Passed = false
-		rep.Failures = append(rep.Failures, fmt.Sprintf("avg_total_tokens %.2f > max %.2f", rep.AvgTotalTokens, th.MaxAvgTotalTokens))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("usage_metadata missing on %d/%d cases (efficiency gates require measured usage)", usageMissingCount, n))
 	}
-	if th.MaxThinkingToOutputRatio > 0 && rep.AvgThinkingToOutputRatio > th.MaxThinkingToOutputRatio {
+	if th.MaxAvgTotalTokens > 0 && rawAvgTokens > th.MaxAvgTotalTokens {
 		rep.Passed = false
-		rep.Failures = append(rep.Failures, fmt.Sprintf("avg_thinking_to_output_ratio %.2f > max %.2f", rep.AvgThinkingToOutputRatio, th.MaxThinkingToOutputRatio))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("avg_total_tokens %.4f > max %.2f", rawAvgTokens, th.MaxAvgTotalTokens))
 	}
-	if th.MaxCostPer1000USD > 0 && rep.EstimatedCostPer1000USD > th.MaxCostPer1000USD {
+	if th.MaxThinkingToOutputRatio > 0 && rawThinkRatio > th.MaxThinkingToOutputRatio {
 		rep.Passed = false
-		rep.Failures = append(rep.Failures, fmt.Sprintf("estimated_cost_per_1000_usd %.4f > max %.4f", rep.EstimatedCostPer1000USD, th.MaxCostPer1000USD))
+		rep.Failures = append(rep.Failures, fmt.Sprintf("avg_thinking_to_output_ratio %.4f > max %.2f", rawThinkRatio, th.MaxThinkingToOutputRatio))
+	}
+	if th.MaxCostPer1000USD > 0 && rawCostPer1000USD > th.MaxCostPer1000USD {
+		rep.Passed = false
+		rep.Failures = append(rep.Failures, fmt.Sprintf("estimated_cost_per_1000_usd %.6f > max %.4f", rawCostPer1000USD, th.MaxCostPer1000USD))
 	}
 	if th.MaxP95LatencyMs > 0 && rep.P95LatencyMs > th.MaxP95LatencyMs {
 		rep.Passed = false

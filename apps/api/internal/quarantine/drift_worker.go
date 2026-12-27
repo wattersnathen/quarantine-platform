@@ -224,16 +224,29 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		repoIDForTel     = recDetail.RepoID
 		recordIDForTel   = recDetail.ID
 	)
-	if w.svc != nil && (embedderAvailable || judgeConfigured) {
+	checkBudgetBeforeCall := func() bool {
+		if llmCircuitBroken {
+			return false
+		}
+		if w.svc == nil {
+			return true
+		}
 		cbRes, cbErr := w.svc.CheckLLMBudgetAndCircuitBreaker(tenantCtx, &repoIDForTel)
 		if cbErr != nil {
 			if w.logger != nil {
 				w.logger.Warn("AI budget circuit-breaker check failed", "org_id", job.Args.OrgID, "error", cbErr)
 			}
-		} else if !cbRes.Allowed {
+			return true
+		}
+		if !cbRes.Allowed {
 			llmCircuitBroken = true
 			llmCircuitReason = cbRes.Reason
+			return false
 		}
+		return true
+	}
+	if embedderAvailable || judgeConfigured {
+		_ = checkBudgetBeforeCall()
 	}
 
 	// Step 2a: Optional outbound embeddings strictly outside any DB transaction (Invariant #12).
@@ -267,6 +280,10 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			if text == "" {
 				continue
 			}
+			if !checkBudgetBeforeCall() {
+				embedFailedNonRetryable = true
+				break
+			}
 			embStart := time.Now()
 			vec, embErr := w.embedder.Embed(ctx, text)
 			embLatMs := int(time.Since(embStart).Milliseconds())
@@ -274,13 +291,12 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				errCode := ""
 				httpStatus := 200
 				if embErr != nil {
-					errCode = "embed_error"
+					errCode = "embed_network_error"
+					httpStatus = 0
 					var ce *drift.ClassifyError
 					if errors.As(embErr, &ce) && ce.StatusCode > 0 {
 						httpStatus = ce.StatusCode
 						errCode = fmt.Sprintf("http_%d", ce.StatusCode)
-					} else {
-						httpStatus = 500
 					}
 				}
 				estToks := telemetry.EstimateTextTokens(len(text))
@@ -325,7 +341,7 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				observedFP.FailedLocator,
 				observedFP.StackAnchor,
 			)
-			if obsText != "" {
+			if obsText != "" && checkBudgetBeforeCall() {
 				embStart := time.Now()
 				vec, embErr := w.embedder.Embed(ctx, obsText)
 				embLatMs := int(time.Since(embStart).Milliseconds())
@@ -333,13 +349,12 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 					errCode := ""
 					httpStatus := 200
 					if embErr != nil {
-						errCode = "embed_error"
+						errCode = "embed_network_error"
+						httpStatus = 0
 						var ce *drift.ClassifyError
 						if errors.As(embErr, &ce) && ce.StatusCode > 0 {
 							httpStatus = ce.StatusCode
 							errCode = fmt.Sprintf("http_%d", ce.StatusCode)
-						} else {
-							httpStatus = 500
 						}
 					}
 					estToks := telemetry.EstimateTextTokens(len(obsText))
@@ -462,6 +477,10 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 	}
 
 	// Step 2c: Outbound Stage 2 DriftJudge strictly outside any DB transaction (Invariant #12).
+	// Recheck budget immediately before invoking judge in case earlier embedding calls hit the cap.
+	if judgeConfigured {
+		_ = checkBudgetBeforeCall()
+	}
 	var (
 		verdict            drift.JudgeVerdict
 		judgeErr           error
@@ -497,22 +516,39 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		if w.svc != nil && judgeConfigured {
 			if judgeErr != nil {
 				var ce *drift.ClassifyError
-				httpStatus := 500
-				errCode := "judge_error"
-				if errors.As(judgeErr, &ce) && ce.StatusCode > 0 {
+				httpStatus := 0
+				errCode := "judge_network_error"
+				var errUsage telemetry.LLMUsage
+				if errors.As(judgeErr, &ce) {
 					httpStatus = ce.StatusCode
-					errCode = fmt.Sprintf("http_%d", ce.StatusCode)
+					errUsage = ce.Usage
+					if ce.StatusCode == 200 {
+						errCode = "judge_parse_error"
+					} else if ce.StatusCode > 0 {
+						errCode = fmt.Sprintf("http_%d", ce.StatusCode)
+					}
+				}
+				latMs := judgeLatMs
+				if errUsage.LatencyMs > 0 {
+					latMs = errUsage.LatencyMs
 				}
 				_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
-					RepoID:             &repoIDForTel,
-					QuarantineRecordID: &recordIDForTel,
-					Provider:           "gemini",
-					Model:              judge.Model(),
-					Operation:          "drift_judge",
-					LatencyMs:          judgeLatMs,
-					HTTPStatus:         httpStatus,
-					RetryAttempt:       job.Attempt,
-					ErrorCode:          errCode,
+					RepoID:                 &repoIDForTel,
+					QuarantineRecordID:     &recordIDForTel,
+					Provider:               "gemini",
+					Model:                  judge.Model(),
+					PromptVersion:          errUsage.PromptVersion,
+					Operation:              "drift_judge",
+					InputTokens:            errUsage.InputTokens,
+					CachedInputTokens:      errUsage.CachedInputTokens,
+					OutputTokens:           errUsage.OutputTokens,
+					ThinkingTokens:         errUsage.ThinkingTokens,
+					TotalTokens:            errUsage.TotalTokens,
+					LatencyMs:              latMs,
+					HTTPStatus:             httpStatus,
+					RetryAttempt:           job.Attempt,
+					EstimatedCostUSDMicros: errUsage.EstimatedCostUSDMicros,
+					ErrorCode:              errCode,
 				})
 			} else {
 				u := verdict.Usage

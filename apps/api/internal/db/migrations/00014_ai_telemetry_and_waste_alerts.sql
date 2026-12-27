@@ -224,8 +224,9 @@ CREATE POLICY tenant_isolation ON ai_waste_alerts
 
 -- Least-privilege grants for non-superuser app_user.
 -- All AI telemetry & waste alert tables intentionally omit DELETE (Invariant #10).
+-- mcp_tool_invocations grants UPDATE solely to finalize atomically reserved rate-limit slots.
 GRANT SELECT, INSERT ON TABLE llm_usage_events TO app_user;
-GRANT SELECT, INSERT ON TABLE mcp_tool_invocations TO app_user;
+GRANT SELECT, INSERT, UPDATE ON TABLE mcp_tool_invocations TO app_user;
 GRANT SELECT, INSERT, UPDATE ON TABLE analytics_daily_ai_metrics TO app_user;
 GRANT SELECT, INSERT, UPDATE ON TABLE ai_waste_alerts TO app_user;
 

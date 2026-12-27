@@ -155,3 +155,13 @@ func TestPrometheusHandler_FailsClosedWithoutBearerToken(t *testing.T) {
 		t.Fatalf("expected 503 when METRICS_BEARER_TOKEN is empty, got %d", rec.Code)
 	}
 }
+
+func TestParseOTLPHeaders_PercentDecodingPreservesPlus(t *testing.T) {
+	hdrs := ParseOTLPHeaders("Authorization=Bearer%20tok+123%25abc,X-Raw=bad%ZZval")
+	if got := hdrs["Authorization"]; got != "Bearer tok+123%abc" {
+		t.Fatalf("expected decoded Authorization with literal '+', got %q", got)
+	}
+	if got := hdrs["X-Raw"]; got != "bad%ZZval" {
+		t.Fatalf("expected raw fallback on invalid percent-escape, got %q", got)
+	}
+}

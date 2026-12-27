@@ -140,7 +140,9 @@ func ValidateOTLPEndpoint(rawURL string, allowInsecureLoopback bool) (string, er
 	return u.String(), nil
 }
 
-// ParseOTLPHeaders parses standard OTEL_EXPORTER_OTLP_HEADERS format ("k1=v1,k2=v2").
+// ParseOTLPHeaders parses standard OTEL_EXPORTER_OTLP_HEADERS format ("k1=v1,k2=v2"),
+// percent-decoding values via url.PathUnescape (preserving literal '+'; falling back to raw
+// value if invalid percent-encoding is encountered).
 func ParseOTLPHeaders(raw string) map[string]string {
 	out := make(map[string]string)
 	for _, part := range strings.Split(raw, ",") {
@@ -154,6 +156,9 @@ func ParseOTLPHeaders(raw string) map[string]string {
 		}
 		k := strings.TrimSpace(kv[0])
 		v := strings.TrimSpace(kv[1])
+		if decoded, err := url.PathUnescape(v); err == nil {
+			v = decoded
+		}
 		if k != "" && v != "" {
 			out[k] = v
 		}
@@ -360,21 +365,23 @@ func (e *OTLPHTTPExporter) loop() {
 		case span := <-e.ch:
 			e.sendBatch([]otlpSpan{span})
 		case <-e.done:
-			// Drain already-queued spans quickly.
-			var rest []otlpSpan
-			for len(rest) < 32 {
-				select {
-				case span := <-e.ch:
-					rest = append(rest, span)
-				default:
-					if len(rest) > 0 {
-						e.sendBatch(rest)
+			// Drain the entire remaining bounded queue in successive batches within the shutdown budget.
+			shutdownDeadline := time.Now().Add(4500 * time.Millisecond)
+			for time.Now().Before(shutdownDeadline) {
+				var batch []otlpSpan
+				for len(batch) < 32 {
+					select {
+					case span := <-e.ch:
+						batch = append(batch, span)
+					default:
+						goto sendNow
 					}
+				}
+			sendNow:
+				if len(batch) == 0 {
 					return
 				}
-			}
-			if len(rest) > 0 {
-				e.sendBatch(rest)
+				e.sendBatch(batch)
 			}
 			return
 		}

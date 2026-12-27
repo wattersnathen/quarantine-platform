@@ -2,6 +2,7 @@ package scorecard
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -16,25 +17,33 @@ type stubDriftEvalJudge struct {
 	thinkingTokens int
 	outputTokens   int
 	latencyMs      int
+	omitUsage      bool
+	rawSchemaValid *bool
 }
 
 func (s stubDriftEvalJudge) Model() string { return s.model }
 func (s stubDriftEvalJudge) Classify(_ context.Context, in drift.DriftInput) (drift.JudgeVerdict, error) {
 	v := s.verdictByHash[in.ObservedFailure.StructuralHash]
+	u := telemetry.LLMUsage{
+		Provider:       "gemini",
+		Model:          s.model,
+		InputTokens:    150,
+		OutputTokens:   s.outputTokens,
+		ThinkingTokens: s.thinkingTokens,
+		LatencyMs:      s.latencyMs,
+		HTTPStatus:     200,
+		UsageReported:  !s.omitUsage,
+	}
+	if s.omitUsage {
+		u = telemetry.LLMUsage{LatencyMs: s.latencyMs, UsageReported: false}
+	}
 	return drift.JudgeVerdict{
-		Verdict:     v,
-		Confidence:  0.92,
-		DiffSummary: "evaluated",
-		Model:       s.model,
-		Usage: telemetry.LLMUsage{
-			Provider:       "gemini",
-			Model:          s.model,
-			InputTokens:    150,
-			OutputTokens:   s.outputTokens,
-			ThinkingTokens: s.thinkingTokens,
-			LatencyMs:      s.latencyMs,
-			HTTPStatus:     200,
-		},
+		Verdict:        v,
+		Confidence:     0.92,
+		DiffSummary:    "evaluated",
+		Model:          s.model,
+		Usage:          u,
+		RawSchemaValid: s.rawSchemaValid,
 	}, nil
 }
 
@@ -59,6 +68,7 @@ func (s stubRelevanceEvalJudge) Evaluate(_ context.Context, in relevance.Relevan
 			ThinkingTokens: 0,
 			LatencyMs:      45,
 			HTTPStatus:     200,
+			UsageReported:  true,
 		},
 	}, nil
 }
@@ -132,5 +142,40 @@ func TestLayer2Scorecard_PassesCompliantModelAndCatchesRegressions(t *testing.T)
 	relRep := EvaluateRelevance(context.Background(), goodRel, relCases, DefaultThresholds())
 	if !relRep.Passed {
 		t.Fatalf("expected compliant relevance judge to pass scorecard, failures=%v", relRep.Failures)
+	}
+
+	// Regression 2 (#20): pre-normalization rawSchemaValid=false fails schema compliance even if verdict normalized to UNCERTAIN.
+	invalidSchema := false
+	schemaBad := goodJudge
+	schemaBad.rawSchemaValid = &invalidSchema
+	schemaRep := EvaluateDrift(context.Background(), schemaBad, driftCases, DefaultThresholds())
+	if schemaRep.Passed || schemaRep.SchemaComplianceRate != 0.0 {
+		t.Fatalf("expected rawSchemaValid=false to fail scorecard, got passed=%v rate=%.4f", schemaRep.Passed, schemaRep.SchemaComplianceRate)
+	}
+
+	// Regression 3 (#21): missing usageMetadata fails efficiency gates rather than averaging zeros.
+	missingUsage := goodJudge
+	missingUsage.omitUsage = true
+	usageRep := EvaluateDrift(context.Background(), missingUsage, driftCases, DefaultThresholds())
+	if usageRep.Passed {
+		t.Fatalf("expected missing usageMetadata to fail scorecard efficiency gates")
+	}
+
+	// Regression 4 (#22): unrounded 751/250 = 3.004 > 3.0 fails even though round2 displays 3.00.
+	edgeThink := goodJudge
+	edgeThink.outputTokens = 250
+	edgeThink.thinkingTokens = 751
+	edgeRep := EvaluateDrift(context.Background(), edgeThink, driftCases, DefaultThresholds())
+	if edgeRep.Passed {
+		t.Fatalf("expected unrounded thinking ratio 751/250 > 3.0 to fail scorecard")
+	}
+
+	// Regression 5 (#19): invalid dataset row with misspelled verdict is rejected at load time.
+	badFile := filepath.Join(t.TempDir(), "bad_drift.jsonl")
+	if err := os.WriteFile(badFile, []byte(`{"id":"typo-row","expected_verdict":"NEW_FAILURE_SIGNATUR"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write bad dataset: %v", err)
+	}
+	if _, err := LoadDriftDataset(badFile); err == nil {
+		t.Fatalf("expected LoadDriftDataset to reject misspelled expected_verdict")
 	}
 }

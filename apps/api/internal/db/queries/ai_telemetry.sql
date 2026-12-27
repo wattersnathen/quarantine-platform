@@ -52,6 +52,21 @@ INSERT INTO mcp_tool_invocations (
 )
 RETURNING *;
 
+-- name: FinalizeMCPToolInvocation :exec
+UPDATE mcp_tool_invocations
+SET repo_id = COALESCE(sqlc.narg('repo_id')::uuid, repo_id),
+    response_bytes = $3,
+    estimated_response_tokens = $4,
+    latency_ms = $5,
+    status = $6,
+    error_code = $7,
+    productive_transition = $8
+WHERE org_id = $1
+  AND id = $2;
+
+-- name: AcquireMCPRateLimitLock :exec
+SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2));
+
 -- name: UpsertAnalyticsDailyAIMetricsLLM :exec
 INSERT INTO analytics_daily_ai_metrics (
     org_id,
@@ -126,7 +141,11 @@ WHERE org_id = $1
 -- name: GetRecentLLMErrorRate :one
 SELECT
     COUNT(*)::bigint AS total_calls,
-    COUNT(*) FILTER (WHERE error_code <> '' OR http_status >= 500 OR http_status = 429)::bigint AS error_calls
+    COUNT(*) FILTER (
+        WHERE http_status >= 500
+           OR http_status = 429
+           OR (http_status = 0 AND error_code <> '')
+    )::bigint AS error_calls
 FROM llm_usage_events
 WHERE org_id = $1
   AND circuit_broken = false
@@ -322,7 +341,8 @@ WHERE org_id = $1
   AND (sqlc.narg('detector_type')::text IS NULL OR detector_type = sqlc.narg('detector_type')::text)
 ORDER BY
     CASE status WHEN 'OPEN' THEN 0 WHEN 'ACKNOWLEDGED' THEN 1 ELSE 2 END ASC,
-    created_at DESC
+    created_at DESC,
+    id DESC
 LIMIT $2 OFFSET $3;
 
 -- name: GetAIWasteAlertByID :one

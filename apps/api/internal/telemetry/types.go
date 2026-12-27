@@ -21,6 +21,7 @@ type LLMUsage struct {
 	LatencyMs              int    `json:"latency_ms"`
 	HTTPStatus             int    `json:"http_status"`
 	EstimatedCostUSDMicros int64  `json:"estimated_cost_usd_micros"`
+	UsageReported          bool   `json:"usage_reported,omitempty"`
 }
 
 // Normalize computes total tokens (when omitted) and estimated cost in USD micro-dollars.

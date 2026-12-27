@@ -84,6 +84,7 @@ type SubmitDriftDiagnosisResponse struct {
 	RerunJob               *RerunJobDTO           `json:"rerun_job,omitempty"`
 	RequiresHumanApproval  bool                   `json:"requires_human_approval"`
 	RecordedDiagnosisNotes string                 `json:"recorded_diagnosis_notes"`
+	ProgressMade           bool                   `json:"-"`
 }
 
 // LinkRemediationPRInput captures MCP tool link_remediation_pr arguments.
@@ -97,8 +98,9 @@ type LinkRemediationPRInput struct {
 
 // LinkRemediationPRResponse is returned by MCP tool link_remediation_pr.
 type LinkRemediationPRResponse struct {
-	Detail   QuarantineDetailDTO `json:"detail"`
-	RerunJob *RerunJobDTO        `json:"rerun_job,omitempty"`
+	Detail       QuarantineDetailDTO `json:"detail"`
+	RerunJob     *RerunJobDTO        `json:"rerun_job,omitempty"`
+	ProgressMade bool                `json:"-"`
 }
 
 // RequestUnquarantineInput captures MCP tool request_unquarantine arguments.
@@ -226,6 +228,7 @@ func (s *Service) SubmitDriftDiagnosis(ctx context.Context, in SubmitDriftDiagno
 			RerunJob:               res.RerunJob,
 			RequiresHumanApproval:  false,
 			RecordedDiagnosisNotes: res.Incident.ResolutionNotes,
+			ProgressMade:           true,
 		}, nil
 
 	case "record_diagnosis":
@@ -253,7 +256,10 @@ func (s *Service) SubmitDriftDiagnosis(ctx context.Context, in SubmitDriftDiagno
 		}
 		formattedNotes := truncateError(strings.Join(noteParts, " | "), maxDiagnosisSummaryLen)
 
-		var detail DriftIncidentDetailDTO
+		var (
+			detail       DriftIncidentDetailDTO
+			progressMade bool
+		)
 		err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
 			incMeta, err := q.GetDriftIncidentByID(ctx, sqlcdb.GetDriftIncidentByIDParams{
 				OrgID: tc.OrgID,
@@ -333,8 +339,12 @@ func (s *Service) SubmitDriftDiagnosis(ctx context.Context, in SubmitDriftDiagno
 				}); err != nil {
 					return err
 				}
+				progressMade = true
 			case StateDiagnosing:
-				// Already DIAGNOSING; record updated findings cleanly.
+				// Already DIAGNOSING; only count as progress when diagnosis notes actually changed.
+				if strings.TrimSpace(inc.ResolutionNotes) != formattedNotes {
+					progressMade = true
+				}
 			default:
 				return fmt.Errorf("%w: submitting drift diagnosis requires DRIFT_DETECTED or DIAGNOSING state (current=%s)", ErrInvalidTransition, rec.Status)
 			}
@@ -398,6 +408,7 @@ func (s *Service) SubmitDriftDiagnosis(ctx context.Context, in SubmitDriftDiagno
 			Incident:               detail,
 			RequiresHumanApproval:  true,
 			RecordedDiagnosisNotes: formattedNotes,
+			ProgressMade:           progressMade,
 		}, nil
 
 	default:
@@ -463,8 +474,9 @@ func (s *Service) LinkRemediationPR(ctx context.Context, in LinkRemediationPRInp
 			return LinkRemediationPRResponse{}, gErr
 		}
 		return LinkRemediationPRResponse{
-			Detail:   updated,
-			RerunJob: res.RerunJob,
+			Detail:       updated,
+			RerunJob:     res.RerunJob,
+			ProgressMade: true,
 		}, nil
 	}
 
@@ -523,6 +535,9 @@ func (s *Service) LinkRemediationPR(ctx context.Context, in LinkRemediationPRInp
 		if prErr != nil {
 			return fmt.Errorf("%w: fix_pr_url %v", ErrValidation, prErr)
 		}
+
+		priorState := State(rec.Status)
+		priorFixPR := strings.TrimSpace(rec.FixPrUrl)
 
 		rec, uErr := q.UpdateQuarantineFixPRURL(ctx, sqlcdb.UpdateQuarantineFixPRURLParams{
 			OrgID:    tc.OrgID,
@@ -632,8 +647,9 @@ func (s *Service) LinkRemediationPR(ctx context.Context, in LinkRemediationPRInp
 			return dErr
 		}
 		resp = LinkRemediationPRResponse{
-			Detail:   updatedDetail,
-			RerunJob: rerunDTO,
+			Detail:       updatedDetail,
+			RerunJob:     rerunDTO,
+			ProgressMade: priorState != State(rec.Status) || priorFixPR != canonicalPR || rerunDTO != nil,
 		}
 		return nil
 	})

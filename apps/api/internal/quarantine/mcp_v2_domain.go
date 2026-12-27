@@ -29,6 +29,7 @@ type RepoPolicyResourceDTO struct {
 	RepoGithubFullName string                    `json:"repo_github_full_name"`
 	ResolvedPolicy     EffectivePolicyWithBudget `json:"resolved_policy"`
 	AIBudgetStatus     AIBudgetStatusDTO         `json:"ai_budget_status"`
+	OrgAIBudgetStatus  *AIBudgetStatusDTO        `json:"org_ai_budget_status,omitempty"`
 	GeneratedAt        time.Time                 `json:"generated_at"`
 }
 
@@ -60,6 +61,7 @@ type RepoSetupDiagnosticsDTO struct {
 	Ingest                  RepoIngestDiagnosticsDTO  `json:"ingest"`
 	Budget                  BudgetUtilization         `json:"budget"`
 	AIBudget                AIBudgetStatusDTO         `json:"ai_budget"`
+	OrgAIBudget             *AIBudgetStatusDTO        `json:"org_ai_budget,omitempty"`
 	EffectivePolicy         policy.EffectivePolicy    `json:"effective_policy"`
 	OpenWasteAlertsCount    int64                     `json:"open_waste_alerts_count"`
 	Findings                []string                  `json:"findings"`
@@ -377,23 +379,43 @@ func (s *Service) GetRepoPolicyResource(ctx context.Context, repoRef string) (Re
 	todayUTC := utcDateOnly(now)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 
-	var spendRepoID *uuid.UUID
-	if tc.RepoID != nil {
-		rid := repo.ID
-		spendRepoID = &rid
-	}
-	var aiBudget AIBudgetStatusDTO
+	repoIDCopy := repo.ID
+	var (
+		aiBudget    AIBudgetStatusDTO
+		orgAIBudget *AIBudgetStatusDTO
+	)
 	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		spend, sErr := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
+		// Always compare repository-scoped spend against repository limits for consistency
+		// between org-scoped and repo-scoped callers.
+		repoSpend, sErr := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
 			OrgID:        tc.OrgID,
 			BucketDate:   pgtype.Date{Time: monthStart, Valid: true},
 			BucketDate_2: pgtype.Date{Time: todayUTC, Valid: true},
-			RepoID:       spendRepoID,
+			RepoID:       &repoIDCopy,
 		})
 		if sErr != nil {
 			return sErr
 		}
-		aiBudget = buildAIBudgetStatus(eff.Effective, spend)
+		aiBudget = buildAIBudgetStatus(eff.Effective, repoSpend)
+
+		// Report independent org-wide budget status separately for org-scoped callers only.
+		if tc.RepoID == nil {
+			orgSnap, oErr := resolveOrgOrRepoPolicyTx(ctx, q, tc.OrgID, nil)
+			if oErr != nil {
+				return oErr
+			}
+			orgSpend, osErr := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
+				OrgID:        tc.OrgID,
+				BucketDate:   pgtype.Date{Time: monthStart, Valid: true},
+				BucketDate_2: pgtype.Date{Time: todayUTC, Valid: true},
+				RepoID:       nil,
+			})
+			if osErr != nil {
+				return osErr
+			}
+			st := buildAIBudgetStatus(orgSnap.Effective, orgSpend)
+			orgAIBudget = &st
+		}
 		return nil
 	})
 	if err != nil {
@@ -405,6 +427,7 @@ func (s *Service) GetRepoPolicyResource(ctx context.Context, repoRef string) (Re
 		RepoGithubFullName: repo.GithubFullName,
 		ResolvedPolicy:     eff,
 		AIBudgetStatus:     aiBudget,
+		OrgAIBudgetStatus:  orgAIBudget,
 		GeneratedAt:        now,
 	}, nil
 }
@@ -450,27 +473,41 @@ func (s *Service) DiagnoseRepoSetup(ctx context.Context, repoRef string) (RepoSe
 		if err != nil {
 			return err
 		}
-		var spendRepoID *uuid.UUID
-		if tc.RepoID != nil {
-			rid := repo.ID
-			spendRepoID = &rid
-		}
-		spend, err := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
+		repoIDCopy := repo.ID
+		repoSpend, err := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
 			OrgID:        tc.OrgID,
 			BucketDate:   pgtype.Date{Time: monthStart, Valid: true},
 			BucketDate_2: pgtype.Date{Time: todayUTC, Valid: true},
-			RepoID:       spendRepoID,
+			RepoID:       &repoIDCopy,
 		})
 		if err != nil {
 			return err
 		}
-		repoIDCopy := repo.ID
 		openAlerts, err := q.CountOpenAIWasteAlerts(ctx, sqlcdb.CountOpenAIWasteAlertsParams{
 			OrgID:  tc.OrgID,
 			RepoID: &repoIDCopy,
 		})
 		if err != nil {
 			return err
+		}
+
+		var orgAIBudget *AIBudgetStatusDTO
+		if tc.RepoID == nil {
+			orgSnap, oErr := resolveOrgOrRepoPolicyTx(ctx, q, tc.OrgID, nil)
+			if oErr != nil {
+				return oErr
+			}
+			orgSpend, osErr := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
+				OrgID:        tc.OrgID,
+				BucketDate:   pgtype.Date{Time: monthStart, Valid: true},
+				BucketDate_2: pgtype.Date{Time: todayUTC, Valid: true},
+				RepoID:       nil,
+			})
+			if osErr != nil {
+				return osErr
+			}
+			st := buildAIBudgetStatus(orgSnap.Effective, orgSpend)
+			orgAIBudget = &st
 		}
 
 		whDiag := RepoWebhookDiagnosticsDTO{PathPrefixes: []string{}}
@@ -506,7 +543,7 @@ func (s *Service) DiagnoseRepoSetup(ctx context.Context, repoRef string) (RepoSe
 			}
 		}
 
-		aiBudget := buildAIBudgetStatus(snap.Effective, spend)
+		aiBudget := buildAIBudgetStatus(snap.Effective, repoSpend)
 
 		findings := make([]string, 0)
 		if !whDiag.GitHubIntegrationEnabled {
@@ -531,7 +568,9 @@ func (s *Service) DiagnoseRepoSetup(ctx context.Context, repoRef string) (RepoSe
 			findings = append(findings, fmt.Sprintf("Active quarantine budget is full (%d/%d); resolve existing quarantines before adding new ones.", budget.ActiveCount, budget.Limit))
 		}
 		if aiBudget.BudgetCapReached {
-			findings = append(findings, "Platform LLM budget cap reached; Stage 2 drift and semantic PR-diff checks are currently degraded to deterministic mode.")
+			findings = append(findings, "Repository LLM budget cap reached; Stage 2 drift and semantic PR-diff checks are currently degraded to deterministic mode.")
+		} else if orgAIBudget != nil && orgAIBudget.BudgetCapReached {
+			findings = append(findings, "Organization LLM budget cap reached; Stage 2 drift and semantic PR-diff checks are currently degraded to deterministic mode.")
 		}
 		if openAlerts > 0 {
 			findings = append(findings, fmt.Sprintf("%d open AI/MCP waste alert(s) require operator review.", openAlerts))
@@ -558,6 +597,7 @@ func (s *Service) DiagnoseRepoSetup(ctx context.Context, repoRef string) (RepoSe
 			},
 			Budget:               budget,
 			AIBudget:             aiBudget,
+			OrgAIBudget:          orgAIBudget,
 			EffectivePolicy:      snap.Effective,
 			OpenWasteAlertsCount: openAlerts,
 			Findings:             findings,

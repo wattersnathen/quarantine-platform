@@ -114,10 +114,20 @@ type LLMBudgetCheckResult struct {
 
 // MCPRateLimitResult describes whether an /mcp call targeting a quarantine record is permitted.
 type MCPRateLimitResult struct {
-	Allowed     bool
-	RecentCalls int64
-	LimitPer15m int
-	AutoRevoked bool
+	Allowed      bool
+	RecentCalls  int64
+	LimitPer15m  int
+	AutoRevoked  bool
+	InvocationID uuid.UUID
+	Reason       string
+}
+
+// MCPEgressCheckResult describes whether an /mcp call is permitted under daily org & repo egress ceilings.
+type MCPEgressCheckResult struct {
+	Allowed           bool
+	DailyTokensUsed   int64
+	DailyTokenCeiling int
+	Scope             string
 }
 
 // AITelemetrySummaryInput filters GET /api/v1/analytics/ai-telemetry.
@@ -548,6 +558,36 @@ func (s *Service) CheckLLMBudgetAndCircuitBreaker(ctx context.Context, repoID *u
 				}
 				return nil
 			}
+			// Emit repo-level 80% warning without blocking when repo budget is tighter than org budget.
+			repoTokenWarn := repoMonthlyBudget > 0 && float64(repoSpend.MonthlyLlmTokens) >= float64(repoMonthlyBudget)*budgetWarningRatio
+			repoCostWarn := repoDailyCapMicros > 0 && float64(repoSpend.DailyLlmCostUsdMicros) >= float64(repoDailyCapMicros)*budgetWarningRatio
+			if repoTokenWarn || repoCostWarn {
+				meta, _ := json.Marshal(map[string]any{
+					"scope":                 "repo",
+					"repo_id":               repoID,
+					"monthly_tokens_used":   repoSpend.MonthlyLlmTokens,
+					"monthly_token_budget":  repoMonthlyBudget,
+					"daily_cost_usd_micros": repoSpend.DailyLlmCostUsdMicros,
+					"daily_cost_cap_micros": repoDailyCapMicros,
+				})
+				alert, created, aErr := createAlertIfNotOpenTx(ctx, q, sqlcdb.CreateAIWasteAlertIfNotOpenParams{
+					OrgID:             tc.OrgID,
+					RepoID:            repoID,
+					DetectorType:      DetectorLLMBudgetWarning,
+					Severity:          "warning",
+					DedupeKey:         fmt.Sprintf("budget_warn:repo:%s:%s", repoID.String(), todayUTC.Format("2006-01-02")),
+					Title:             "Repository LLM budget reached 80% threshold",
+					Summary:           fmt.Sprintf("Repository LLM spend crossed 80%% warning threshold (monthly tokens %d/%d, daily cost $%.2f/$%.2f).", repoSpend.MonthlyLlmTokens, repoMonthlyBudget, float64(repoSpend.DailyLlmCostUsdMicros)/1e6, repoSnap.Effective.AIDailyCostCapUSD),
+					RecommendedAction: "Inspect top LLM operations for this repository before hitting the 100% cap.",
+					Metadata:          meta,
+				})
+				if aErr != nil {
+					return aErr
+				}
+				if created {
+					raisedAlerts = append(raisedAlerts, alert)
+				}
+			}
 		}
 
 		// 2. Emit 80% org warning without blocking.
@@ -618,9 +658,449 @@ func (s *Service) CheckLLMBudgetAndCircuitBreaker(ctx context.Context, repoID *u
 	return res, nil
 }
 
-// CheckMCPRecordRateLimit enforces per-actor, per-record non-productive call ceilings within a 15m window.
-// When exceeded without state progress, raises a runaway_tool_loop alert and optionally auto-revokes
-// the caller's short-lived qtk_agt_ token when ai_auto_revoke_runaway_agent_token is enabled.
+// CheckMCPDailyEgressCeiling enforces server-side org-wide and optional repo-scoped daily /mcp
+// response token ceilings BEFORE returning additional context. Raises a deduplicated warning alert
+// and returns Allowed=false when the ceiling is reached.
+func (s *Service) CheckMCPDailyEgressCeiling(ctx context.Context, repoID *uuid.UUID) (MCPEgressCheckResult, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return MCPEgressCheckResult{}, tenant.ErrMissingTenantContext
+	}
+	now := time.Now().UTC()
+	todayUTC := utcDateOnly(now)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+
+	var out MCPEgressCheckResult
+	var raisedAlerts []sqlcdb.AiWasteAlert
+
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		var err error
+		out, raisedAlerts, err = checkMCPDailyEgressCeilingTx(ctx, q, tc.OrgID, repoID, monthStart, todayUTC)
+		return err
+	})
+	if err != nil {
+		return MCPEgressCheckResult{}, err
+	}
+	for _, a := range raisedAlerts {
+		s.metricsRegistry().RecordWasteAlert(a.DetectorType, a.Severity)
+	}
+	return out, nil
+}
+
+func checkMCPDailyEgressCeilingTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	orgID uuid.UUID,
+	repoID *uuid.UUID,
+	monthStart time.Time,
+	todayUTC time.Time,
+) (MCPEgressCheckResult, []sqlcdb.AiWasteAlert, error) {
+	var raised []sqlcdb.AiWasteAlert
+
+	orgSnap, err := resolveOrgOrRepoPolicyTx(ctx, q, orgID, nil)
+	if err != nil {
+		return MCPEgressCheckResult{}, nil, err
+	}
+	orgCeiling := orgSnap.Effective.MCPDailyResponseTokenCeiling
+	orgSpend, err := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
+		OrgID:        orgID,
+		BucketDate:   pgtype.Date{Time: monthStart, Valid: true},
+		BucketDate_2: pgtype.Date{Time: todayUTC, Valid: true},
+		RepoID:       nil,
+	})
+	if err != nil {
+		return MCPEgressCheckResult{}, nil, err
+	}
+	if orgCeiling > 0 && orgSpend.DailyMcpResponseTokens >= int64(orgCeiling) {
+		meta, _ := json.Marshal(map[string]any{
+			"scope":                     "org",
+			"daily_mcp_response_tokens": orgSpend.DailyMcpResponseTokens,
+			"daily_ceiling":             orgCeiling,
+		})
+		alert, created, aErr := createAlertIfNotOpenTx(ctx, q, sqlcdb.CreateAIWasteAlertIfNotOpenParams{
+			OrgID:             orgID,
+			RepoID:            nil,
+			DetectorType:      DetectorMCPEgressCeiling,
+			Severity:          "warning",
+			DedupeKey:         fmt.Sprintf("mcp_egress:org:%s", todayUTC.Format("2006-01-02")),
+			Title:             "Organization daily /mcp context egress token ceiling reached",
+			Summary:           fmt.Sprintf("Server-metered org /mcp response tokens reached %d / %d today; further context egress is rate-limited.", orgSpend.DailyMcpResponseTokens, orgCeiling),
+			RecommendedAction: "Default MCP clients to ?detail=summary and verify etag caching to avoid redundant diagnostic bundle reads.",
+			Metadata:          meta,
+		})
+		if aErr != nil {
+			return MCPEgressCheckResult{}, nil, aErr
+		}
+		if created {
+			raised = append(raised, alert)
+		}
+		return MCPEgressCheckResult{
+			Allowed:           false,
+			DailyTokensUsed:   orgSpend.DailyMcpResponseTokens,
+			DailyTokenCeiling: orgCeiling,
+			Scope:             "org",
+		}, raised, nil
+	}
+
+	if repoID != nil && *repoID != uuid.Nil {
+		repoSnap, rErr := resolveOrgOrRepoPolicyTx(ctx, q, orgID, repoID)
+		if rErr != nil {
+			return MCPEgressCheckResult{}, nil, rErr
+		}
+		repoCeiling := repoSnap.Effective.MCPDailyResponseTokenCeiling
+		repoSpend, sErr := q.GetDailyAndMonthlyAISpend(ctx, sqlcdb.GetDailyAndMonthlyAISpendParams{
+			OrgID:        orgID,
+			BucketDate:   pgtype.Date{Time: monthStart, Valid: true},
+			BucketDate_2: pgtype.Date{Time: todayUTC, Valid: true},
+			RepoID:       repoID,
+		})
+		if sErr != nil {
+			return MCPEgressCheckResult{}, nil, sErr
+		}
+		if repoCeiling > 0 && repoSpend.DailyMcpResponseTokens >= int64(repoCeiling) {
+			meta, _ := json.Marshal(map[string]any{
+				"scope":                     "repo",
+				"repo_id":                   repoID,
+				"daily_mcp_response_tokens": repoSpend.DailyMcpResponseTokens,
+				"daily_ceiling":             repoCeiling,
+			})
+			alert, created, aErr := createAlertIfNotOpenTx(ctx, q, sqlcdb.CreateAIWasteAlertIfNotOpenParams{
+				OrgID:             orgID,
+				RepoID:            repoID,
+				DetectorType:      DetectorMCPEgressCeiling,
+				Severity:          "warning",
+				DedupeKey:         fmt.Sprintf("mcp_egress:repo:%s:%s", repoID.String(), todayUTC.Format("2006-01-02")),
+				Title:             "Repository daily /mcp context egress token ceiling reached",
+				Summary:           fmt.Sprintf("Server-metered repository /mcp response tokens reached %d / %d today; further context egress is rate-limited.", repoSpend.DailyMcpResponseTokens, repoCeiling),
+				RecommendedAction: "Default MCP clients to ?detail=summary or adjust mcp_daily_response_token_ceiling in repo policy.",
+				Metadata:          meta,
+			})
+			if aErr != nil {
+				return MCPEgressCheckResult{}, nil, aErr
+			}
+			if created {
+				raised = append(raised, alert)
+			}
+			return MCPEgressCheckResult{
+				Allowed:           false,
+				DailyTokensUsed:   repoSpend.DailyMcpResponseTokens,
+				DailyTokenCeiling: repoCeiling,
+				Scope:             "repo",
+			}, raised, nil
+		}
+	}
+
+	return MCPEgressCheckResult{
+		Allowed:           true,
+		DailyTokensUsed:   orgSpend.DailyMcpResponseTokens,
+		DailyTokenCeiling: orgCeiling,
+		Scope:             "org",
+	}, raised, nil
+}
+
+// ReserveMCPRecordSlot atomically serializes per-(org_id, actor_id, quarantine_record_id) admission
+// using a transaction-scoped advisory lock, checks both the 15m non-productive loop limit and daily
+// org/repo MCP egress ceiling, and reserves an invocation row before returning Allowed=true so
+// concurrent requests cannot overshoot the configured limit.
+func (s *Service) ReserveMCPRecordSlot(ctx context.Context, in RecordMCPInvocationInput) (MCPRateLimitResult, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return MCPRateLimitResult{}, tenant.ErrMissingTenantContext
+	}
+	if in.QuarantineRecordID == nil || *in.QuarantineRecordID == uuid.Nil {
+		return MCPRateLimitResult{Allowed: true}, nil
+	}
+	recordID := *in.QuarantineRecordID
+
+	now := time.Now().UTC()
+	todayUTC := utcDateOnly(now)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	windowStart := now.Add(-15 * time.Minute)
+
+	var (
+		out          MCPRateLimitResult
+		raisedAlerts []sqlcdb.AiWasteAlert
+	)
+	var apiKeyID, scopedTokenID *uuid.UUID
+	if id, ok := parseActorUUIDPrefix(tc.ActorID, "api_key:"); ok {
+		apiKeyID = &id
+	}
+	if id, ok := parseActorUUIDPrefix(tc.ActorID, "agent_token:"); ok {
+		scopedTokenID = &id
+	}
+	var advisoryParam pgtype.Int4
+	if in.AdvisoryAgentTokensUsed != nil && *in.AdvisoryAgentTokensUsed >= 0 {
+		advisoryParam = pgtype.Int4{Int32: clampToInt32(*in.AdvisoryAgentTokensUsed), Valid: true}
+	}
+	detailLevel := strings.TrimSpace(in.DetailLevel)
+	if detailLevel != "summary" && detailLevel != "full" {
+		detailLevel = ""
+	}
+	target := truncateError(strings.TrimSpace(in.TargetName), 160)
+	if target == "" {
+		target = "unknown"
+	}
+
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		// Verify record exists in tc.OrgID before taking lock or inserting FK-bound rows.
+		metaRow, mErr := q.GetQuarantineRecordMetaByID(ctx, sqlcdb.GetQuarantineRecordMetaByIDParams{
+			OrgID: tc.OrgID,
+			ID:    recordID,
+		})
+		if mErr != nil {
+			if errors.Is(mErr, pgx.ErrNoRows) {
+				// Let caller proceed to return 404 NotFound cleanly without FK violations.
+				out = MCPRateLimitResult{Allowed: true}
+				return nil
+			}
+			return mErr
+		}
+		effectiveRepoID := &metaRow.RepoID
+
+		// Serialize concurrent admissions for the exact (org_id, actor_id, record_id) triple.
+		if err := q.AcquireMCPRateLimitLock(ctx, sqlcdb.AcquireMCPRateLimitLockParams{
+			Hashtext:   tc.OrgID.String() + ":" + tc.ActorID,
+			Hashtext_2: recordID.String(),
+		}); err != nil {
+			return err
+		}
+
+		// 1. Pre-response org & repo daily MCP response token egress ceiling check.
+		egressRes, egAlerts, egErr := checkMCPDailyEgressCeilingTx(ctx, q, tc.OrgID, effectiveRepoID, monthStart, todayUTC)
+		if egErr != nil {
+			return egErr
+		}
+		raisedAlerts = append(raisedAlerts, egAlerts...)
+		if !egressRes.Allowed {
+			out = MCPRateLimitResult{
+				Allowed: false,
+				Reason:  DetectorMCPEgressCeiling,
+			}
+			return nil
+		}
+
+		// 2. Per-record 15m runaway loop rate limit check.
+		snap, err := resolveOrgOrRepoPolicyTx(ctx, q, tc.OrgID, effectiveRepoID)
+		if err != nil {
+			return err
+		}
+		limit := snap.Effective.MCPRecordRateLimitPer15m
+		if limit < policy.MinMCPRecordRateLimitPer15m {
+			limit = policy.MinMCPRecordRateLimitPer15m
+		}
+
+		recPtr := recordID
+		counts, err := q.CountRecentMCPCallsForActorRecord(ctx, sqlcdb.CountRecentMCPCallsForActorRecordParams{
+			OrgID:              tc.OrgID,
+			ActorID:            tc.ActorID,
+			QuarantineRecordID: &recPtr,
+			CreatedAt:          windowStart,
+		})
+		if err != nil {
+			return err
+		}
+
+		out = MCPRateLimitResult{
+			Allowed:     true,
+			RecentCalls: counts.NonProductiveSinceLastProgress,
+			LimitPer15m: limit,
+		}
+		absCap15m := max(limit*3, limit+10)
+		if counts.NonProductiveSinceLastProgress >= int64(limit) || counts.TotalCalls >= int64(absCap15m) {
+			out.Allowed = false
+			out.Reason = DetectorRunawayToolLoop
+			if snap.Effective.AIAutoRevokeRunawayAgentToken {
+				if tokID, ok := parseActorUUIDPrefix(tc.ActorID, "agent_token:"); ok {
+					if rErr := q.RevokeAgentScopedToken(ctx, sqlcdb.RevokeAgentScopedTokenParams{
+						OrgID: tc.OrgID,
+						ID:    tokID,
+					}); rErr != nil {
+						return rErr
+					}
+					out.AutoRevoked = true
+				}
+			}
+
+			meta, _ := json.Marshal(map[string]any{
+				"actor_id":                      tc.ActorID,
+				"actor_type":                    tc.ActorType,
+				"quarantine_record_id":          recordID,
+				"recent_calls_15m":              counts.TotalCalls,
+				"non_productive_since_progress": counts.NonProductiveSinceLastProgress,
+				"limit_per_15m":                 limit,
+				"auto_revoked_token":            out.AutoRevoked,
+			})
+			alert, created, aErr := createAlertIfNotOpenTx(ctx, q, sqlcdb.CreateAIWasteAlertIfNotOpenParams{
+				OrgID:              tc.OrgID,
+				RepoID:             effectiveRepoID,
+				QuarantineRecordID: &recPtr,
+				DetectorType:       DetectorRunawayToolLoop,
+				Severity:           "critical",
+				DedupeKey:          fmt.Sprintf("runaway_loop:%s:%s", tc.ActorID, recordID.String()),
+				Title:              "Runaway /mcp tool-call loop rate-limited",
+				Summary:            fmt.Sprintf("Actor %s made %d non-productive /mcp calls since last progress (%d total in 15m) on quarantine record %s (limit %d).", tc.ActorID, counts.NonProductiveSinceLastProgress, counts.TotalCalls, recordID, limit),
+				RecommendedAction:  "Inspect client retry logic or bundle prompt; switch to ?detail=summary and check human_override context before retrying.",
+				Metadata:           meta,
+			})
+			if aErr != nil {
+				return aErr
+			}
+			if created {
+				raisedAlerts = append(raisedAlerts, alert)
+			}
+			return nil
+		}
+
+		// Atomically reserve the invocation row while holding the advisory lock so concurrent
+		// calls from the same actor immediately observe the incremented count.
+		row, err := q.InsertMCPToolInvocation(ctx, sqlcdb.InsertMCPToolInvocationParams{
+			OrgID:                   tc.OrgID,
+			RepoID:                  effectiveRepoID,
+			QuarantineRecordID:      &recPtr,
+			ActorID:                 tc.ActorID,
+			ActorType:               tc.ActorType,
+			ApiKeyID:                apiKeyID,
+			AgentScopedTokenID:      scopedTokenID,
+			ClientName:              truncateError(strings.TrimSpace(in.ClientName), 120),
+			ClientVersion:           truncateError(strings.TrimSpace(in.ClientVersion), 64),
+			Method:                  in.Method,
+			TargetName:              target,
+			DetailLevel:             detailLevel,
+			RequestBytes:            clampToInt32(max(in.RequestBytes, 0)),
+			ResponseBytes:           0,
+			EstimatedResponseTokens: 0,
+			LatencyMs:               0,
+			Status:                  "ok",
+			ErrorCode:               "",
+			ProductiveTransition:    false,
+			AdvisoryAgentTokensUsed: advisoryParam,
+		})
+		if err != nil {
+			return err
+		}
+		out.InvocationID = row.ID
+		return nil
+	})
+	if err != nil {
+		return MCPRateLimitResult{}, err
+	}
+	for _, a := range raisedAlerts {
+		s.metricsRegistry().RecordWasteAlert(a.DetectorType, a.Severity)
+	}
+	return out, nil
+}
+
+// FinalizeMCPInvocation completes an atomically reserved mcp_tool_invocations row with its final
+// status, response byte/token size, latency, and productive_transition flag, updates daily AI rollups,
+// and emits Prometheus + OTLP telemetry.
+func (s *Service) FinalizeMCPInvocation(ctx context.Context, invocationID uuid.UUID, in RecordMCPInvocationInput) error {
+	if invocationID == uuid.Nil {
+		return s.RecordMCPInvocation(ctx, in)
+	}
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return tenant.ErrMissingTenantContext
+	}
+	status := strings.TrimSpace(in.Status)
+	switch status {
+	case "ok", "403_forbidden", "404_not_found", "409_conflict", "429_rate_limited", "error":
+	default:
+		status = "error"
+	}
+	respBytes := max(in.ResponseBytes, 0)
+	estTokens := in.EstimatedResponseTokens
+	if estTokens <= 0 && respBytes > 0 {
+		estTokens = telemetry.EstimateTextTokens(respBytes)
+	}
+	latencyMs := max(in.LatencyMs, 0)
+	errCode := truncateError(strings.TrimSpace(in.ErrorCode), 120)
+	target := truncateError(strings.TrimSpace(in.TargetName), 160)
+	if target == "" {
+		target = "unknown"
+	}
+	detailLevel := strings.TrimSpace(in.DetailLevel)
+	if detailLevel != "summary" && detailLevel != "full" {
+		detailLevel = ""
+	}
+
+	errDelta := int32(0)
+	if status != "ok" {
+		errDelta = 1
+	}
+	rlDelta := int32(0)
+	if status == "429_rate_limited" {
+		rlDelta = 1
+	}
+	prodDelta := int32(0)
+	if in.ProductiveTransition {
+		prodDelta = 1
+	}
+
+	now := time.Now().UTC()
+	todayUTC := utcDateOnly(now)
+	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	var raisedAlerts []sqlcdb.AiWasteAlert
+
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if err := q.FinalizeMCPToolInvocation(ctx, sqlcdb.FinalizeMCPToolInvocationParams{
+			OrgID:                   tc.OrgID,
+			ID:                      invocationID,
+			ResponseBytes:           clampToInt32(respBytes),
+			EstimatedResponseTokens: clampToInt32(estTokens),
+			LatencyMs:               clampToInt32(latencyMs),
+			Status:                  status,
+			ErrorCode:               errCode,
+			ProductiveTransition:    in.ProductiveTransition,
+			RepoID:                  in.RepoID,
+		}); err != nil {
+			return err
+		}
+		if err := q.UpsertAnalyticsDailyAIMetricsMCP(ctx, sqlcdb.UpsertAnalyticsDailyAIMetricsMCPParams{
+			OrgID:                      tc.OrgID,
+			BucketDate:                 pgtype.Date{Time: todayUTC, Valid: true},
+			McpCallsTotal:              1,
+			McpErrorsTotal:             errDelta,
+			McpRateLimitedTotal:        rlDelta,
+			McpProductiveTransitions:   prodDelta,
+			McpEstimatedResponseTokens: int64(estTokens),
+			RepoID:                     in.RepoID,
+		}); err != nil {
+			return err
+		}
+		if estTokens > 0 {
+			_, alerts, aErr := checkMCPDailyEgressCeilingTx(ctx, q, tc.OrgID, in.RepoID, monthStart, todayUTC)
+			if aErr != nil {
+				return aErr
+			}
+			raisedAlerts = alerts
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, a := range raisedAlerts {
+		s.metricsRegistry().RecordWasteAlert(a.DetectorType, a.Severity)
+	}
+	s.metricsRegistry().RecordMCPCall(in.Method, target, status, latencyMs)
+	if exp := s.spanExp(); exp != nil {
+		exp.ExportMCPSpan(telemetry.MCPSpanEvent{
+			Method:                  in.Method,
+			TargetName:              target,
+			DetailLevel:             detailLevel,
+			Status:                  status,
+			ErrorCode:               errCode,
+			ResponseBytes:           respBytes,
+			EstimatedResponseTokens: estTokens,
+			LatencyMs:               latencyMs,
+			ProductiveTransition:    in.ProductiveTransition,
+		})
+	}
+	return nil
+}
+
+// CheckMCPRecordRateLimit is preserved for read-only/ad-hoc callers; /mcp handlers use ReserveMCPRecordSlot
+// for atomic admission under concurrency.
 func (s *Service) CheckMCPRecordRateLimit(ctx context.Context, repoID *uuid.UUID, recordID uuid.UUID) (MCPRateLimitResult, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {

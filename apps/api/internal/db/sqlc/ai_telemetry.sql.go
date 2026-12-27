@@ -56,6 +56,20 @@ func (q *Queries) AcknowledgeAIWasteAlert(ctx context.Context, arg AcknowledgeAI
 	return i, err
 }
 
+const acquireMCPRateLimitLock = `-- name: AcquireMCPRateLimitLock :exec
+SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
+`
+
+type AcquireMCPRateLimitLockParams struct {
+	Hashtext   string `json:"hashtext"`
+	Hashtext_2 string `json:"hashtext_2"`
+}
+
+func (q *Queries) AcquireMCPRateLimitLock(ctx context.Context, arg AcquireMCPRateLimitLockParams) error {
+	_, err := q.db.Exec(ctx, acquireMCPRateLimitLock, arg.Hashtext, arg.Hashtext_2)
+	return err
+}
+
 const countOpenAIWasteAlerts = `-- name: CountOpenAIWasteAlerts :one
 SELECT COUNT(*)::bigint
 FROM ai_waste_alerts
@@ -195,6 +209,46 @@ func (q *Queries) CreateAIWasteAlertIfNotOpen(ctx context.Context, arg CreateAIW
 	return i, err
 }
 
+const finalizeMCPToolInvocation = `-- name: FinalizeMCPToolInvocation :exec
+UPDATE mcp_tool_invocations
+SET repo_id = COALESCE($9::uuid, repo_id),
+    response_bytes = $3,
+    estimated_response_tokens = $4,
+    latency_ms = $5,
+    status = $6,
+    error_code = $7,
+    productive_transition = $8
+WHERE org_id = $1
+  AND id = $2
+`
+
+type FinalizeMCPToolInvocationParams struct {
+	OrgID                   uuid.UUID  `json:"org_id"`
+	ID                      uuid.UUID  `json:"id"`
+	ResponseBytes           int32      `json:"response_bytes"`
+	EstimatedResponseTokens int32      `json:"estimated_response_tokens"`
+	LatencyMs               int32      `json:"latency_ms"`
+	Status                  string     `json:"status"`
+	ErrorCode               string     `json:"error_code"`
+	ProductiveTransition    bool       `json:"productive_transition"`
+	RepoID                  *uuid.UUID `json:"repo_id"`
+}
+
+func (q *Queries) FinalizeMCPToolInvocation(ctx context.Context, arg FinalizeMCPToolInvocationParams) error {
+	_, err := q.db.Exec(ctx, finalizeMCPToolInvocation,
+		arg.OrgID,
+		arg.ID,
+		arg.ResponseBytes,
+		arg.EstimatedResponseTokens,
+		arg.LatencyMs,
+		arg.Status,
+		arg.ErrorCode,
+		arg.ProductiveTransition,
+		arg.RepoID,
+	)
+	return err
+}
+
 const getAIWasteAlertByID = `-- name: GetAIWasteAlertByID :one
 SELECT id, org_id, repo_id, quarantine_record_id, detector_type, severity, dedupe_key, status, title, summary, recommended_action, metadata, acknowledged_by_user, acknowledged_at, resolved_at, created_at, updated_at
 FROM ai_waste_alerts
@@ -278,7 +332,11 @@ func (q *Queries) GetDailyAndMonthlyAISpend(ctx context.Context, arg GetDailyAnd
 const getRecentLLMErrorRate = `-- name: GetRecentLLMErrorRate :one
 SELECT
     COUNT(*)::bigint AS total_calls,
-    COUNT(*) FILTER (WHERE error_code <> '' OR http_status >= 500 OR http_status = 429)::bigint AS error_calls
+    COUNT(*) FILTER (
+        WHERE http_status >= 500
+           OR http_status = 429
+           OR (http_status = 0 AND error_code <> '')
+    )::bigint AS error_calls
 FROM llm_usage_events
 WHERE org_id = $1
   AND circuit_broken = false
@@ -552,7 +610,8 @@ WHERE org_id = $1
   AND ($6::text IS NULL OR detector_type = $6::text)
 ORDER BY
     CASE status WHEN 'OPEN' THEN 0 WHEN 'ACKNOWLEDGED' THEN 1 ELSE 2 END ASC,
-    created_at DESC
+    created_at DESC,
+    id DESC
 LIMIT $2 OFFSET $3
 `
 

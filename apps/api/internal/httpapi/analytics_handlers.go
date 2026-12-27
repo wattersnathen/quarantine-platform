@@ -101,9 +101,9 @@ func (h *handler) handleListAIWasteAlerts(w http.ResponseWriter, r *http.Request
 	}
 
 	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
-		v, err := strconv.Atoi(rawOffset)
+		v, err := strconv.ParseInt(rawOffset, 10, 32)
 		if err != nil || v < 0 {
-			writeError(w, http.StatusBadRequest, "validation_error", "offset must be a non-negative integer")
+			writeError(w, http.StatusBadRequest, "validation_error", "offset must be a non-negative 32-bit integer")
 			return
 		}
 		f.Offset = int32(v)

@@ -70,7 +70,10 @@ func main() {
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(out)
+	if err := enc.Encode(out); err != nil {
+		fmt.Fprintf(os.Stderr, "encode scorecard JSON: %v\n", err)
+		os.Exit(1)
+	}
 
 	if !driftRep.Passed || !relRep.Passed {
 		os.Exit(1)

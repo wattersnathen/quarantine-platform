@@ -55,6 +55,7 @@ type ClassifyError struct {
 	Retryable  bool
 	Message    string
 	Err        error
+	Usage      telemetry.LLMUsage
 }
 
 func (e *ClassifyError) Error() string {
@@ -138,11 +139,12 @@ type DriftInput struct {
 
 // JudgeVerdict is the structured JSON output returned by a DriftJudge.
 type JudgeVerdict struct {
-	Verdict     Verdict            `json:"verdict"`
-	Confidence  float64            `json:"confidence"`
-	DiffSummary string             `json:"diff_summary"`
-	Model       string             `json:"model"`
-	Usage       telemetry.LLMUsage `json:"usage,omitempty"`
+	Verdict        Verdict            `json:"verdict"`
+	Confidence     float64            `json:"confidence"`
+	DiffSummary    string             `json:"diff_summary"`
+	Model          string             `json:"model"`
+	Usage          telemetry.LLMUsage `json:"usage,omitempty"`
+	RawSchemaValid *bool              `json:"raw_schema_valid,omitempty"`
 }
 
 // RenderSignatureEmbeddingText produces a deterministic text representation of a failure

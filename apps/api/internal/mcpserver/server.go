@@ -194,8 +194,16 @@ func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, err
 		}
-		out, rawLen, err := jsonResourceResultWithLen(uri, res)
 		repoID := res.RepoID
+		if eg, egErr := qSvc.CheckMCPDailyEgressCeiling(ctx, &repoID); egErr == nil && !eg.Allowed {
+			err := fmt.Errorf("%w: daily /mcp response token ceiling reached (%s scope: %d/%d)", quarantine.ErrMCPRateLimited, eg.Scope, eg.DailyTokensUsed, eg.DailyTokenCeiling)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/active", repoID: &repoID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+		out, rawLen, err := jsonResourceResultWithLen(uri, res)
 		recordMCP(ctx, qSvc, mcpRecordOpts{
 			method: "resources/read", target: "quarantine://repos/{repo}/active",
 			repoID: &repoID, clientName: clientName, clientVer: clientVer,
@@ -244,8 +252,16 @@ func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, err
 		}
-		out, rawLen, err := jsonResourceResultWithLen(uri, res)
 		repoID := res.RepoID
+		if eg, egErr := qSvc.CheckMCPDailyEgressCeiling(ctx, &repoID); egErr == nil && !eg.Allowed {
+			err := fmt.Errorf("%w: daily /mcp response token ceiling reached (%s scope: %d/%d)", quarantine.ErrMCPRateLimited, eg.Scope, eg.DailyTokensUsed, eg.DailyTokenCeiling)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "resources/read", target: "quarantine://repos/{repo}/policy", repoID: &repoID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
+			})
+			return nil, err
+		}
+		out, rawLen, err := jsonResourceResultWithLen(uri, res)
 		recordMCP(ctx, qSvc, mcpRecordOpts{
 			method: "resources/read", target: "quarantine://repos/{repo}/policy",
 			repoID: &repoID, clientName: clientName, clientVer: clientVer,
@@ -283,9 +299,18 @@ func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
 			return nil, err
 		}
 
-		// Runaway loop rate-limit guard per (actor_id, quarantine_record_id).
-		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
-			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+		// Atomic admission reservation (advisory lock + 15m loop guard + daily egress ceiling).
+		rl, rlErr := qSvc.ReserveMCPRecordSlot(ctx, quarantine.RecordMCPInvocationInput{
+			QuarantineRecordID: &recordID,
+			ClientName:         clientName,
+			ClientVersion:      clientVer,
+			Method:             "resources/read",
+			TargetName:         "quarantine://records/{id}/bundle",
+			DetailLevel:        detailLevel,
+			RequestBytes:       len(uri),
+		})
+		if rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: %s (record=%s)", quarantine.ErrMCPRateLimited, rl.Reason, recordID)
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: detailLevel,
 				recordID: &recordID, clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
@@ -303,7 +328,8 @@ func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
 				err = mcp.ResourceNotFoundError(uri)
 			}
 			recordMCP(ctx, qSvc, mcpRecordOpts{
-				method: "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: detailLevel,
+				invocationID: rl.InvocationID,
+				method:       "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: detailLevel,
 				recordID: verifiedRecID, clientName: clientName, clientVer: clientVer, started: started, reqBytes: len(uri), err: err,
 			})
 			return nil, err
@@ -311,7 +337,8 @@ func registerResources(s *mcp.Server, qSvc *quarantine.Service) {
 		out, rawLen, err := jsonResourceResultWithLen(uri, bundle)
 		repoID := bundle.Quarantine.RepoID
 		recordMCP(ctx, qSvc, mcpRecordOpts{
-			method: "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: bundle.DetailLevel,
+			invocationID: rl.InvocationID,
+			method:       "resources/read", target: "quarantine://records/{id}/bundle", detailLevel: bundle.DetailLevel,
 			repoID: &repoID, recordID: &recordID, clientName: clientName, clientVer: clientVer,
 			started: started, reqBytes: len(uri), respBytes: rawLen, err: err,
 		})
@@ -345,8 +372,16 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
-		res, respBytes, err := jsonToolResultWithLen(diag)
 		repoID := diag.RepoID
+		if eg, egErr := qSvc.CheckMCPDailyEgressCeiling(ctx, &repoID); egErr == nil && !eg.Allowed {
+			err := fmt.Errorf("%w: daily /mcp response token ceiling reached (%s scope: %d/%d)", quarantine.ErrMCPRateLimited, eg.Scope, eg.DailyTokensUsed, eg.DailyTokenCeiling)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "diagnose_repo_setup", repoID: &repoID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		res, respBytes, err := jsonToolResultWithLen(diag)
 		recordMCP(ctx, qSvc, mcpRecordOpts{
 			method: "tools/call", target: "diagnose_repo_setup", repoID: &repoID,
 			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes, err: err,
@@ -362,7 +397,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		clientName, clientVer := extractClientInfo(req.Session)
 		reqBytes := estimateStructBytes(in)
 
-		if _, err := requireMCPReadScope(ctx); err != nil {
+		tc, err := requireMCPReadScope(ctx)
+		if err != nil {
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "get_analytics_overview",
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
@@ -397,9 +433,21 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
+		effectiveRepoID := repoIDPtr
+		if effectiveRepoID == nil && tc.RepoID != nil {
+			effectiveRepoID = tc.RepoID
+		}
+		if eg, egErr := qSvc.CheckMCPDailyEgressCeiling(ctx, effectiveRepoID); egErr == nil && !eg.Allowed {
+			err := fmt.Errorf("%w: daily /mcp response token ceiling reached (%s scope: %d/%d)", quarantine.ErrMCPRateLimited, eg.Scope, eg.DailyTokensUsed, eg.DailyTokenCeiling)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "get_analytics_overview", repoID: effectiveRepoID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
 		res, respBytes, err := jsonToolResultWithLen(overview)
 		recordMCP(ctx, qSvc, mcpRecordOpts{
-			method: "tools/call", target: "get_analytics_overview", repoID: repoIDPtr,
+			method: "tools/call", target: "get_analytics_overview", repoID: effectiveRepoID,
 			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes, err: err,
 		})
 		return res, nil, err
@@ -413,7 +461,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		clientName, clientVer := extractClientInfo(req.Session)
 		reqBytes := estimateStructBytes(in)
 
-		if _, err := requireMCPReadScope(ctx); err != nil {
+		tc, err := requireMCPReadScope(ctx)
+		if err != nil {
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "list_pending_approvals",
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
@@ -450,10 +499,20 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
-		// Only attach repoID to telemetry if confirmed via returned items (avoids FK 23503 on non-existent repo_id).
+		// Use verified effective repo scope (repo-scoped credential or confirmed via returned items).
 		var verifiedRepoID *uuid.UUID
-		if len(items) > 0 && repoIDPtr != nil {
+		if tc.RepoID != nil {
+			verifiedRepoID = tc.RepoID
+		} else if len(items) > 0 && repoIDPtr != nil {
 			verifiedRepoID = repoIDPtr
+		}
+		if eg, egErr := qSvc.CheckMCPDailyEgressCeiling(ctx, verifiedRepoID); egErr == nil && !eg.Allowed {
+			err := fmt.Errorf("%w: daily /mcp response token ceiling reached (%s scope: %d/%d)", quarantine.ErrMCPRateLimited, eg.Scope, eg.DailyTokensUsed, eg.DailyTokenCeiling)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "list_pending_approvals", repoID: verifiedRepoID,
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
 		}
 		res, respBytes, err := jsonToolResultWithLen(map[string]any{
 			"count": len(items),
@@ -497,6 +556,14 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		if err != nil {
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "draft_policy_change",
+				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
+			})
+			return nil, nil, err
+		}
+		if eg, egErr := qSvc.CheckMCPDailyEgressCeiling(ctx, draft.RepoID); egErr == nil && !eg.Allowed {
+			err := fmt.Errorf("%w: daily /mcp response token ceiling reached (%s scope: %d/%d)", quarantine.ErrMCPRateLimited, eg.Scope, eg.DailyTokensUsed, eg.DailyTokenCeiling)
+			recordMCP(ctx, qSvc, mcpRecordOpts{
+				method: "tools/call", target: "draft_policy_change", repoID: draft.RepoID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, err: err,
 			})
 			return nil, nil, err
@@ -694,8 +761,17 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
-		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
-			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+		rl, rlErr := qSvc.ReserveMCPRecordSlot(ctx, quarantine.RecordMCPInvocationInput{
+			QuarantineRecordID:      &recordID,
+			ClientName:              clientName,
+			ClientVersion:           clientVer,
+			Method:                  "tools/call",
+			TargetName:              "submit_drift_diagnosis",
+			RequestBytes:            reqBytes,
+			AdvisoryAgentTokensUsed: in.AdvisoryAgentTokensUsed,
+		})
+		if rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: %s (record=%s)", quarantine.ErrMCPRateLimited, rl.Reason, recordID)
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "submit_drift_diagnosis", recordID: &recordID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
@@ -722,7 +798,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 				verifiedRecID = &recordID
 			}
 			recordMCP(ctx, qSvc, mcpRecordOpts{
-				method: "tools/call", target: "submit_drift_diagnosis", recordID: verifiedRecID,
+				invocationID: rl.InvocationID,
+				method:       "tools/call", target: "submit_drift_diagnosis", recordID: verifiedRecID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
 				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 			})
@@ -731,9 +808,10 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		out, respBytes, err := jsonToolResultWithLen(res)
 		rid := res.Incident.RepoID
 		recordMCP(ctx, qSvc, mcpRecordOpts{
-			method: "tools/call", target: "submit_drift_diagnosis", repoID: &rid, recordID: &recordID,
+			invocationID: rl.InvocationID,
+			method:       "tools/call", target: "submit_drift_diagnosis", repoID: &rid, recordID: &recordID,
 			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
-			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			productive: err == nil && res.ProgressMade, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 		})
 		return out, nil, err
 	})
@@ -771,8 +849,17 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
-		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
-			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+		rl, rlErr := qSvc.ReserveMCPRecordSlot(ctx, quarantine.RecordMCPInvocationInput{
+			QuarantineRecordID:      &recordID,
+			ClientName:              clientName,
+			ClientVersion:           clientVer,
+			Method:                  "tools/call",
+			TargetName:              "trigger_diagnostic_rerun",
+			RequestBytes:            reqBytes,
+			AdvisoryAgentTokensUsed: in.AdvisoryAgentTokensUsed,
+		})
+		if rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: %s (record=%s)", quarantine.ErrMCPRateLimited, rl.Reason, recordID)
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "trigger_diagnostic_rerun", recordID: &recordID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
@@ -797,7 +884,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 				verifiedRecID = &recordID
 			}
 			recordMCP(ctx, qSvc, mcpRecordOpts{
-				method: "tools/call", target: "trigger_diagnostic_rerun", recordID: verifiedRecID,
+				invocationID: rl.InvocationID,
+				method:       "tools/call", target: "trigger_diagnostic_rerun", recordID: verifiedRecID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
 				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 			})
@@ -806,7 +894,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		out, respBytes, err := jsonToolResultWithLen(job)
 		rid := job.RepoID
 		recordMCP(ctx, qSvc, mcpRecordOpts{
-			method: "tools/call", target: "trigger_diagnostic_rerun", repoID: &rid, recordID: &recordID,
+			invocationID: rl.InvocationID,
+			method:       "tools/call", target: "trigger_diagnostic_rerun", repoID: &rid, recordID: &recordID,
 			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
 			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 		})
@@ -853,8 +942,17 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
-		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
-			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+		rl, rlErr := qSvc.ReserveMCPRecordSlot(ctx, quarantine.RecordMCPInvocationInput{
+			QuarantineRecordID:      &recordID,
+			ClientName:              clientName,
+			ClientVersion:           clientVer,
+			Method:                  "tools/call",
+			TargetName:              "link_remediation_pr",
+			RequestBytes:            reqBytes,
+			AdvisoryAgentTokensUsed: in.AdvisoryAgentTokensUsed,
+		})
+		if rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: %s (record=%s)", quarantine.ErrMCPRateLimited, rl.Reason, recordID)
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "link_remediation_pr", recordID: &recordID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
@@ -868,7 +966,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			if pErr != nil {
 				err = fmt.Errorf("invalid drift_incident_id: %w", pErr)
 				recordMCP(ctx, qSvc, mcpRecordOpts{
-					method: "tools/call", target: "link_remediation_pr", recordID: &recordID,
+					invocationID: rl.InvocationID,
+					method:       "tools/call", target: "link_remediation_pr", recordID: &recordID,
 					clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
 					advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 				})
@@ -889,7 +988,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 				verifiedRecID = &recordID
 			}
 			recordMCP(ctx, qSvc, mcpRecordOpts{
-				method: "tools/call", target: "link_remediation_pr", recordID: verifiedRecID,
+				invocationID: rl.InvocationID,
+				method:       "tools/call", target: "link_remediation_pr", recordID: verifiedRecID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
 				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 			})
@@ -898,9 +998,10 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		out, respBytes, err := jsonToolResultWithLen(res)
 		rid := res.Detail.RepoID
 		recordMCP(ctx, qSvc, mcpRecordOpts{
-			method: "tools/call", target: "link_remediation_pr", repoID: &rid, recordID: &recordID,
+			invocationID: rl.InvocationID,
+			method:       "tools/call", target: "link_remediation_pr", repoID: &rid, recordID: &recordID,
 			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
-			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
+			productive: err == nil && res.ProgressMade, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 		})
 		return out, nil, err
 	})
@@ -953,8 +1054,17 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 			})
 			return nil, nil, err
 		}
-		if rl, rlErr := qSvc.CheckMCPRecordRateLimit(ctx, nil, recordID); rlErr == nil && !rl.Allowed {
-			err := fmt.Errorf("%w: exceeded %d non-productive calls in 15m on record %s", quarantine.ErrMCPRateLimited, rl.LimitPer15m, recordID)
+		rl, rlErr := qSvc.ReserveMCPRecordSlot(ctx, quarantine.RecordMCPInvocationInput{
+			QuarantineRecordID:      &recordID,
+			ClientName:              clientName,
+			ClientVersion:           clientVer,
+			Method:                  "tools/call",
+			TargetName:              "request_unquarantine",
+			RequestBytes:            reqBytes,
+			AdvisoryAgentTokensUsed: in.AdvisoryAgentTokensUsed,
+		})
+		if rlErr == nil && !rl.Allowed {
+			err := fmt.Errorf("%w: %s (record=%s)", quarantine.ErrMCPRateLimited, rl.Reason, recordID)
 			recordMCP(ctx, qSvc, mcpRecordOpts{
 				method: "tools/call", target: "request_unquarantine", recordID: &recordID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
@@ -974,7 +1084,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 				verifiedRecID = &recordID
 			}
 			recordMCP(ctx, qSvc, mcpRecordOpts{
-				method: "tools/call", target: "request_unquarantine", recordID: verifiedRecID,
+				invocationID: rl.InvocationID,
+				method:       "tools/call", target: "request_unquarantine", recordID: verifiedRecID,
 				clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes,
 				advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 			})
@@ -983,7 +1094,8 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 		out, respBytes, err := jsonToolResultWithLen(res)
 		rid := res.Detail.RepoID
 		recordMCP(ctx, qSvc, mcpRecordOpts{
-			method: "tools/call", target: "request_unquarantine", repoID: &rid, recordID: &recordID,
+			invocationID: rl.InvocationID,
+			method:       "tools/call", target: "request_unquarantine", repoID: &rid, recordID: &recordID,
 			clientName: clientName, clientVer: clientVer, started: started, reqBytes: reqBytes, respBytes: respBytes,
 			productive: err == nil, advisoryTokens: in.AdvisoryAgentTokensUsed, err: err,
 		})
@@ -992,6 +1104,7 @@ func registerTools(s *mcp.Server, qSvc *quarantine.Service) {
 }
 
 type mcpRecordOpts struct {
+	invocationID   uuid.UUID
 	method         string
 	target         string
 	detailLevel    string
@@ -1018,7 +1131,7 @@ func recordMCP(ctx context.Context, qSvc *quarantine.Service, opts mcpRecordOpts
 	// Use WithoutCancel with a short bound so metering succeeds even if client disconnects mid-response.
 	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	_ = qSvc.RecordMCPInvocation(recCtx, quarantine.RecordMCPInvocationInput{
+	in := quarantine.RecordMCPInvocationInput{
 		RepoID:                  opts.repoID,
 		QuarantineRecordID:      opts.recordID,
 		ClientName:              opts.clientName,
@@ -1034,7 +1147,12 @@ func recordMCP(ctx context.Context, qSvc *quarantine.Service, opts mcpRecordOpts
 		ErrorCode:               errCode,
 		ProductiveTransition:    opts.productive,
 		AdvisoryAgentTokensUsed: opts.advisoryTokens,
-	})
+	}
+	if opts.invocationID != uuid.Nil {
+		_ = qSvc.FinalizeMCPInvocation(recCtx, opts.invocationID, in)
+		return
+	}
+	_ = qSvc.RecordMCPInvocation(recCtx, in)
 }
 
 func classifyMCPError(err error) (status string, errCode string) {

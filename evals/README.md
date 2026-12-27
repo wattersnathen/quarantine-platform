@@ -9,9 +9,9 @@ Runs on every PR with zero network or LLM calls:
 go test -race ./apps/api/test/evals/...
 ```
 Covers:
-1. **Deterministic PR-Diff Guardrail & Prompt-Injection Suite** (`evals/fixtures/pr_diff_overlap.jsonl`, `apps/api/test/evals/layer1_eval_test.go`): verifies direct spec overlap, renamed `PreviousFilename`, nested `path_prefixes`, V8/Go stack-frame overlap, empty diffs, and adversarial prompt-injection payloads suppress in pure Go before any LLM call (`CallCount() == 0`).
-2. **MCP Tool-Selection, Safety & Token-Budget Replay Suite** (`evals/fixtures/mcp_tool_replay.jsonl`): verifies canonical read/diagnostic flows stay within strict token & call ceilings, respect human-override transparency, and never mutate persisted policy or self-approve.
-3. **Scorecard Engine Verification** (`apps/api/test/evals/scorecard/scorecard_test.go`): verifies Layer 2 gates catch false-negative regressions, prompt-injection bypasses, and thinking-token bloat (`thinking_tokens > 3x output_tokens`).
+1. **Deterministic PR-Diff Overlap Helper Golden Fixtures** (`evals/fixtures/pr_diff_overlap.jsonl`, `apps/api/test/evals/layer1_eval_test.go`): verifies direct spec overlap, renamed `PreviousFilename`, nested `path_prefixes`, V8/Go stack-frame overlap, empty diffs, and adversarial prompt-injection payloads evaluate cleanly in `relevance.EvaluateDeterministicOverlap` (production worker suppression with `CallCount() == 0` is verified end-to-end in `apps/api/test/integration/proposal_and_approvals_test.go`).
+2. **MCP Task Fixture Contract Validation** (`evals/fixtures/mcp_tool_replay.jsonl`): validates canonical task fixture schemas, read-only tool allowlists, and token-budget ceilings (live end-to-end `/mcp` v2 metering, rate-limiting, human-override transparency, and read-only `draft_policy_change` verification run in `apps/api/test/integration/ai_telemetry_and_mcp_v2_test.go`).
+3. **Scorecard Engine Verification** (`apps/api/test/evals/scorecard/scorecard_test.go`): verifies Layer 2 gates catch false-negative regressions, pre-normalization schema failures, missing `usageMetadata`, unrounded threshold breaches, and thinking-token bloat (`thinking_tokens > 3x output_tokens`).
 
 ## Layer 2 — Live Model Regression & Migration Scorecard (Pre-Upgrade / Nightly Gate)
 

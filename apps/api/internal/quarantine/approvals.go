@@ -20,6 +20,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/relevance"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 )
@@ -1098,21 +1099,38 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			if w.svc != nil {
 				if relErr != nil {
 					var re *relevance.RelevanceError
-					httpStatus := 500
-					errCode := "relevance_error"
-					if errors.As(relErr, &re) && re.StatusCode > 0 {
+					httpStatus := 0
+					errCode := "relevance_network_error"
+					var errUsage telemetry.LLMUsage
+					if errors.As(relErr, &re) {
 						httpStatus = re.StatusCode
-						errCode = fmt.Sprintf("http_%d", re.StatusCode)
+						errUsage = re.Usage
+						if re.StatusCode == 200 {
+							errCode = "relevance_parse_error"
+						} else if re.StatusCode > 0 {
+							errCode = fmt.Sprintf("http_%d", re.StatusCode)
+						}
+					}
+					latMs := relLatMs
+					if errUsage.LatencyMs > 0 {
+						latMs = errUsage.LatencyMs
 					}
 					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
-						RepoID:       &repoIDForTel,
-						Provider:     "gemini",
-						Model:        w.judge.Model(),
-						Operation:    "pr_relevance_judge",
-						LatencyMs:    relLatMs,
-						HTTPStatus:   httpStatus,
-						RetryAttempt: job.Attempt,
-						ErrorCode:    errCode,
+						RepoID:                 &repoIDForTel,
+						Provider:               "gemini",
+						Model:                  w.judge.Model(),
+						PromptVersion:          errUsage.PromptVersion,
+						Operation:              "pr_relevance_judge",
+						InputTokens:            errUsage.InputTokens,
+						CachedInputTokens:      errUsage.CachedInputTokens,
+						OutputTokens:           errUsage.OutputTokens,
+						ThinkingTokens:         errUsage.ThinkingTokens,
+						TotalTokens:            errUsage.TotalTokens,
+						LatencyMs:              latMs,
+						HTTPStatus:             httpStatus,
+						RetryAttempt:           job.Attempt,
+						EstimatedCostUSDMicros: errUsage.EstimatedCostUSDMicros,
+						ErrorCode:              errCode,
 					})
 				} else {
 					u := relVerdict.Usage

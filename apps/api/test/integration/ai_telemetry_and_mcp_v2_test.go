@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -251,9 +252,63 @@ func TestAITelemetry_LLMUsageBudgetCircuitBreakerAndFailOpen(t *testing.T) {
 		t.Fatalf("CI ingest MUST NOT fail when AI budget is exhausted (got %d): %s", rCap.StatusCode, string(bCap))
 	}
 
-	// Wait deterministically for the circuit-broken drift.classify River job to reach completed,
-	// THEN verify llm_budget_cap_reached alert exists and external DriftJudge was NOT called!
+	// Wait deterministically for ALL drift.classify River jobs to reach state='completed'
+	// (failing immediately on cancelled/discarded), verify the persisted drift incident has
+	// llm_verdict='UNCERTAIN', llm_budget_cap_reached alert exists, and external DriftJudge was NOT called!
 	waitForAllRiverJobsCompleted(t, "drift.classify", 10*time.Second)
+
+	rInc, bInc := doCustomJSONRequest(t, srv.URL, http.MethodGet, "/api/v1/drift-incidents?repo_id="+repoA.String(), keyAUser, nil)
+	if rInc.StatusCode != http.StatusOK {
+		t.Fatalf("list drift incidents failed (%d): %s", rInc.StatusCode, string(bInc))
+	}
+	var incList struct {
+		Items []quarantine.DriftIncidentSummaryDTO `json:"items"`
+	}
+	if err := json.Unmarshal(bInc, &incList); err != nil {
+		t.Fatalf("decode drift incidents: %v", err)
+	}
+	foundCircuitBrokenUncertain := false
+	for _, inc := range incList.Items {
+		if inc.LLMVerdict == drift.VerdictUncertain && inc.JudgeModel == "circuit_breaker" {
+			foundCircuitBrokenUncertain = true
+			break
+		}
+	}
+	if !foundCircuitBrokenUncertain {
+		t.Fatalf("expected persisted UNCERTAIN drift incident from circuit_breaker, got %+v", incList.Items)
+	}
+
+	// Regression check (#5): offset > MaxInt32 must be rejected with 400 Bad Request.
+	rBadOff, _ := doCustomJSONRequest(t, srv.URL, http.MethodGet, "/api/v1/analytics/ai-waste-alerts?offset=4294967296", keyAUser, nil)
+	if rBadOff.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for overflowing offset=4294967296, got %d", rBadOff.StatusCode)
+	}
+
+	// Regression check (#2): 5 non-retryable HTTP 400 errors must NOT trip the 5xx/429 retry-storm breaker.
+	orgBCtx := tenant.WithContext(ctx, tenant.Context{
+		OrgID:     orgB.ID,
+		ActorID:   "test:4xx",
+		ActorType: "system",
+	})
+	for i := 0; i < 5; i++ {
+		if err := qSvc.RecordLLMUsageEvent(orgBCtx, quarantine.RecordLLMUsageInput{
+			RepoID:     &repoB,
+			Provider:   "gemini",
+			Model:      "gemini-flash-lite-latest",
+			Operation:  "pr_relevance_judge",
+			HTTPStatus: 400,
+			ErrorCode:  "http_400",
+		}); err != nil {
+			t.Fatalf("seed 400 event %d: %v", i, err)
+		}
+	}
+	cb400, err := qSvc.CheckLLMBudgetAndCircuitBreaker(orgBCtx, &repoB)
+	if err != nil {
+		t.Fatalf("CheckLLMBudgetAndCircuitBreaker on 400s: %v", err)
+	}
+	if !cb400.Allowed {
+		t.Fatalf("non-retryable HTTP 400 errors must NOT trip the 5xx/429 circuit breaker (reason=%s)", cb400.Reason)
+	}
 
 	rA, bA := doCustomJSONRequest(t, srv.URL, http.MethodGet, "/api/v1/analytics/ai-waste-alerts?detector_type=llm_budget_cap_reached", keyAUser, nil)
 	if rA.StatusCode != http.StatusOK {
@@ -776,6 +831,79 @@ func TestMCPv2_ResourcesToolsMeteringAndRunawayLoopGuard(t *testing.T) {
 	if rRev.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected auto-revoked runaway agent token to return 401, got %d", rRev.StatusCode)
 	}
+
+	// Regression check (#9): atomic per-record admission serialization prevents concurrent overshoot.
+	// With limit=3 and 2 prior non-productive reads, 2 concurrent reads must admit ONLY 1 and reject the other!
+	rawTok2 := "qtk_agt_" + randomHex(24)
+	tokSum2 := sha256.Sum256([]byte(rawTok2))
+	_, err = sharedEnv.adminPool.Exec(ctx, `
+		INSERT INTO agent_scoped_tokens (
+			org_id, repo_id, quarantine_record_id, token_prefix, token_hash,
+			scopes, issued_for_event, issued_by_actor, expires_at
+		) VALUES ($1, $2, $3, $4, $5, $6, 'agent.dispatch.manual', 'test', now() + interval '1 hour')
+	`, orgA.ID, repoA, activeRecID, rawTok2[:16], hex.EncodeToString(tokSum2[:]), []string{"quarantine:read"})
+	if err != nil {
+		t.Fatalf("seed concurrent test token: %v", err)
+	}
+	concSess1 := connectMCPClient(t, sharedEnv.server.URL, rawTok2)
+	concSess2 := connectMCPClient(t, sharedEnv.server.URL, rawTok2)
+	for i := 0; i < 2; i++ {
+		if _, err := concSess1.ReadResource(ctx, &mcp.ReadResourceParams{URI: bundleURI}); err != nil {
+			t.Fatalf("priming bundle read %d failed: %v", i+1, err)
+		}
+	}
+	var (
+		wg          sync.WaitGroup
+		concOK      atomic.Int32
+		concBlocked atomic.Int32
+	)
+	startGate := make(chan struct{})
+	for _, sess := range []*mcp.ClientSession{concSess1, concSess2} {
+		wg.Add(1)
+		go func(s *mcp.ClientSession) {
+			defer wg.Done()
+			<-startGate
+			if _, rErr := s.ReadResource(ctx, &mcp.ReadResourceParams{URI: bundleURI}); rErr != nil {
+				concBlocked.Add(1)
+			} else {
+				concOK.Add(1)
+			}
+		}(sess)
+	}
+	close(startGate)
+	wg.Wait()
+	if concOK.Load() != 1 || concBlocked.Load() != 1 {
+		t.Fatalf("atomic admission race: expected 1 admitted and 1 rate-limited under limit=3, got ok=%d blocked=%d", concOK.Load(), concBlocked.Load())
+	}
+
+	// Regression check (#10): pre-response daily MCP egress token ceiling blocks subsequent repo policy reads.
+	rEgrPol, bEgrPol := doJSONRequest(t, http.MethodPut, "/api/v1/repos/"+repoA.String()+"/policy", keyAUser, map[string]any{
+		"mcp_daily_response_token_ceiling": 10000,
+	})
+	if rEgrPol.StatusCode != http.StatusOK {
+		t.Fatalf("PUT repo egress ceiling failed (%d): %s", rEgrPol.StatusCode, string(bEgrPol))
+	}
+	qSvcDirect := quarantine.NewService(sharedEnv.appPool)
+	orgACtxDirect := tenant.WithContext(ctx, tenant.Context{
+		OrgID:     orgA.ID,
+		ActorID:   "test:egress",
+		ActorType: "system",
+	})
+	if err := qSvcDirect.RecordMCPInvocation(orgACtxDirect, quarantine.RecordMCPInvocationInput{
+		RepoID:                  &repoA,
+		Method:                  "resources/read",
+		TargetName:              "quarantine://repos/{repo}/policy",
+		ResponseBytes:           44000,
+		EstimatedResponseTokens: 11000,
+		Status:                  "ok",
+	}); err != nil {
+		t.Fatalf("seed daily MCP egress usage: %v", err)
+	}
+	if _, err := sessionA.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI: "quarantine://repos/" + repoA.String() + "/policy",
+	}); err == nil {
+		t.Fatalf("expected repo policy read to be rate-limited once daily MCP response token ceiling is reached")
+	}
 }
 
 func TestMetricsEndpoint_LowCardinalityAndAuthGuard(t *testing.T) {
@@ -887,16 +1015,25 @@ func waitForAllRiverJobsCompleted(t *testing.T, kind string, timeout time.Durati
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		var pending int
+		var pending, failed int
 		err := sharedEnv.adminPool.QueryRow(
 			context.Background(),
-			`SELECT COUNT(*) FROM `+db.RiverSchema+`.river_job WHERE kind = $1 AND state NOT IN ('completed', 'cancelled', 'discarded')`,
+			`SELECT
+			    COUNT(*) FILTER (WHERE state NOT IN ('completed', 'cancelled', 'discarded')),
+			    COUNT(*) FILTER (WHERE state IN ('cancelled', 'discarded'))
+			 FROM `+db.RiverSchema+`.river_job
+			 WHERE kind = $1`,
 			kind,
-		).Scan(&pending)
-		if err == nil && pending == 0 {
-			return
+		).Scan(&pending, &failed)
+		if err == nil {
+			if failed > 0 {
+				t.Fatalf("river job(s) of kind %q reached unsuccessful terminal state (cancelled/discarded=%d)", kind, failed)
+			}
+			if pending == 0 {
+				return
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for all river jobs of kind %q to finish", kind)
+	t.Fatalf("timed out waiting for all river jobs of kind %q to reach completed", kind)
 }
