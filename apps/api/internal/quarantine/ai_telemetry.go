@@ -62,6 +62,7 @@ func (AITelemetryAuditArgs) InsertOpts() river.InsertOpts {
 type RecordLLMUsageInput struct {
 	RepoID                 *uuid.UUID
 	QuarantineRecordID     *uuid.UUID
+	TestSpecID             *uuid.UUID
 	Provider               string
 	Model                  string
 	PromptVersion          string
@@ -220,18 +221,19 @@ type MCPTargetBreakdownDTO struct {
 
 // AITelemetrySummaryDTO is returned by GET /api/v1/analytics/ai-telemetry.
 type AITelemetrySummaryDTO struct {
-	WindowDays           int                        `json:"window_days"`
-	WindowStart          string                     `json:"window_start"`
-	WindowEnd            string                     `json:"window_end"`
-	RepoID               *uuid.UUID                 `json:"repo_id,omitempty"`
-	LLMTotals            AILlmTotalsDTO             `json:"llm_totals"`
-	MCPTotals            AIMcpTotalsDTO             `json:"mcp_totals"`
-	BudgetStatus         AIBudgetStatusDTO          `json:"budget_status"`
-	OpenWasteAlertsCount int64                      `json:"open_waste_alerts_count"`
-	DailySeries          []AIDailyPointDTO          `json:"daily_series"`
-	LLMByOperation       []LLMOperationBreakdownDTO `json:"llm_by_operation"`
-	MCPByTarget          []MCPTargetBreakdownDTO    `json:"mcp_by_target"`
-	GeneratedAt          time.Time                  `json:"generated_at"`
+	WindowDays            int                           `json:"window_days"`
+	WindowStart           string                        `json:"window_start"`
+	WindowEnd             string                        `json:"window_end"`
+	RepoID                *uuid.UUID                    `json:"repo_id,omitempty"`
+	LLMTotals             AILlmTotalsDTO                `json:"llm_totals"`
+	MCPTotals             AIMcpTotalsDTO                `json:"mcp_totals"`
+	BudgetStatus          AIBudgetStatusDTO             `json:"budget_status"`
+	OpenWasteAlertsCount  int64                         `json:"open_waste_alerts_count"`
+	DailySeries           []AIDailyPointDTO             `json:"daily_series"`
+	LLMByOperation        []LLMOperationBreakdownDTO    `json:"llm_by_operation"`
+	MCPByTarget           []MCPTargetBreakdownDTO       `json:"mcp_by_target"`
+	HumanAgreementSummary []LLMHumanAgreementSummaryDTO `json:"human_agreement_summary"`
+	GeneratedAt           time.Time                     `json:"generated_at"`
 }
 
 // AIWasteAlertDTO is the API representation of an ai_waste_alerts row.
@@ -341,6 +343,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 			OrgID:                  tc.OrgID,
 			RepoID:                 in.RepoID,
 			QuarantineRecordID:     in.QuarantineRecordID,
+			TestSpecID:             in.TestSpecID,
 			Provider:               norm.Provider,
 			Model:                  norm.Model,
 			PromptVersion:          norm.PromptVersion,
@@ -1515,6 +1518,16 @@ func (s *Service) GetAITelemetrySummary(ctx context.Context, in AITelemetrySumma
 			return err
 		}
 
+		fbRows, err := q.ListLLMHumanAgreementSummary(ctx, sqlcdb.ListLLMHumanAgreementSummaryParams{
+			OrgID:       tc.OrgID,
+			CreatedAt:   startDate,
+			CreatedAt_2: windowEndExclusive,
+			RepoID:      repoFilter,
+		})
+		if err != nil {
+			return err
+		}
+
 		rowByDate := make(map[string]sqlcdb.ListAnalyticsDailyAISeriesRow, len(dailyRows))
 		for _, r := range dailyRows {
 			if r.BucketDate.Valid {
@@ -1605,6 +1618,26 @@ func (s *Service) GetAITelemetrySummary(ctx context.Context, in AITelemetrySumma
 			dailyCostPct = math.Round((float64(spend.DailyLlmCostUsdMicros)/float64(dailyCapMicros))*1000) / 10
 		}
 
+		humanAgreement := make([]LLMHumanAgreementSummaryDTO, 0, len(fbRows))
+		for _, r := range fbRows {
+			ratePct := 0.0
+			if r.TotalFeedback > 0 {
+				ratePct = math.Round((float64(r.AgreedCount)/float64(r.TotalFeedback))*1000) / 10
+			}
+			humanAgreement = append(humanAgreement, LLMHumanAgreementSummaryDTO{
+				LLMOperation:           r.LlmOperation,
+				Model:                  r.Model,
+				PromptVersion:          r.PromptVersion,
+				TotalFeedback:          r.TotalFeedback,
+				AgreedCount:            r.AgreedCount,
+				DisagreedCount:         r.DisagreedCount,
+				RevertedCount:          r.RevertedCount,
+				AgreementRatePct:       ratePct,
+				AvgAgreedConfidence:    math.Round(r.AvgAgreedConfidence*1000) / 1000,
+				AvgDisagreedConfidence: math.Round(r.AvgDisagreedConfidence*1000) / 1000,
+			})
+		}
+
 		out = AITelemetrySummaryDTO{
 			WindowDays:  days,
 			WindowStart: startDate.Format("2006-01-02"),
@@ -1624,11 +1657,12 @@ func (s *Service) GetAITelemetrySummary(ctx context.Context, in AITelemetrySumma
 				BudgetCapReached: (snap.Effective.AIMonthlyTokenBudget > 0 && spend.MonthlyLlmTokens >= int64(snap.Effective.AIMonthlyTokenBudget)) ||
 					(dailyCapMicros > 0 && spend.DailyLlmCostUsdMicros >= dailyCapMicros),
 			},
-			OpenWasteAlertsCount: openAlerts,
-			DailySeries:          series,
-			LLMByOperation:       llmOps,
-			MCPByTarget:          mcpTargets,
-			GeneratedAt:          now,
+			OpenWasteAlertsCount:  openAlerts,
+			DailySeries:           series,
+			LLMByOperation:        llmOps,
+			MCPByTarget:           mcpTargets,
+			HumanAgreementSummary: humanAgreement,
+			GeneratedAt:           now,
 		}
 		return nil
 	})

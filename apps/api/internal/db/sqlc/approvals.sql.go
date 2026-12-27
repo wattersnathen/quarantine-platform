@@ -444,6 +444,8 @@ SELECT
     ts.canonical_name,
     ts.variant_key,
     ts.current_state AS spec_current_state,
+    ts.human_locked AS spec_human_locked,
+    ts.repropose_cooldown_until AS spec_repropose_cooldown_until,
     r.github_full_name,
     r.default_branch,
     r.github_installation_id,
@@ -489,6 +491,8 @@ type GetProposalEvaluationContextRow struct {
 	CanonicalName                   string      `json:"canonical_name"`
 	VariantKey                      string      `json:"variant_key"`
 	SpecCurrentState                string      `json:"spec_current_state"`
+	SpecHumanLocked                 bool        `json:"spec_human_locked"`
+	SpecReproposeCooldownUntil      *time.Time  `json:"spec_repropose_cooldown_until"`
 	GithubFullName                  string      `json:"github_full_name"`
 	DefaultBranch                   string      `json:"default_branch"`
 	GithubInstallationID            pgtype.Int8 `json:"github_installation_id"`
@@ -522,6 +526,8 @@ func (q *Queries) GetProposalEvaluationContext(ctx context.Context, arg GetPropo
 		&i.CanonicalName,
 		&i.VariantKey,
 		&i.SpecCurrentState,
+		&i.SpecHumanLocked,
+		&i.SpecReproposeCooldownUntil,
 		&i.GithubFullName,
 		&i.DefaultBranch,
 		&i.GithubInstallationID,

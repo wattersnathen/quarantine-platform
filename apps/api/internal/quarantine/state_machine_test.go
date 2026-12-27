@@ -191,3 +191,36 @@ func TestComputeSLATier(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRevertTransition(t *testing.T) {
+	orgID := uuid.New()
+	human := tenant.Context{
+		OrgID:     orgID,
+		ActorID:   "user:admin",
+		ActorType: tenant.ActorTypeUser,
+		Scopes:    []string{ScopeQuarantineApprove},
+	}
+	agent := tenant.Context{
+		OrgID:     orgID,
+		ActorID:   "api_key:agent",
+		ActorType: tenant.ActorTypeAgent,
+		Scopes:    []string{ScopeQuarantinePropose},
+	}
+
+	// Active policy_engine auto-quarantine can be reverted by human approver.
+	if err := ValidateRevertTransition(StateQuarantined, AutonomyOriginPolicyEngine, human); err != nil {
+		t.Fatalf("expected human revert of policy_engine QUARANTINED to succeed, got: %v", err)
+	}
+	// Agent cannot revert (Invariant #15).
+	if err := ValidateRevertTransition(StateQuarantined, AutonomyOriginPolicyEngine, agent); !errors.Is(err, ErrAgentApprovalForbidden) {
+		t.Fatalf("expected ErrAgentApprovalForbidden for agent revert, got: %v", err)
+	}
+	// Human-approved quarantine cannot bypass Burn-In via 1-click Undo (Invariant #14).
+	if err := ValidateRevertTransition(StateQuarantined, AutonomyOriginHuman, human); !errors.Is(err, ErrNotReversibleAutonomy) {
+		t.Fatalf("expected ErrNotReversibleAutonomy for human quarantine revert, got: %v", err)
+	}
+	// Inactive/proposed state cannot be reverted.
+	if err := ValidateRevertTransition(StateProposedQuarantine, AutonomyOriginPolicyEngine, human); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("expected ErrInvalidTransition for PROPOSED_QUARANTINE revert, got: %v", err)
+	}
+}

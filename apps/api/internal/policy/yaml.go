@@ -253,8 +253,14 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 		return fmt.Errorf("config_revision exceeds maximum length of %d characters", MaxRevisionBytes)
 	}
 	if !allowOrgHardLimits {
-		if ov.HardMaxSLADays != nil || ov.HardMaxQuarantinedSpecsCap != nil || ov.HardMaxStaleRetireDays != nil || ov.HardMaxDailyAgentTokens != nil {
-			return errors.New("hard_max_* ceilings can only be set on org_policy, not repo_config")
+		if ov.HardMaxSLADays != nil ||
+			ov.HardMaxQuarantinedSpecsCap != nil ||
+			ov.HardMaxStaleRetireDays != nil ||
+			ov.HardMaxDailyAgentTokens != nil ||
+			ov.HardDisallowAutoQuarantine != nil ||
+			ov.HardMinBurnInRuns != nil ||
+			ov.HardMaxAutoQuarantineRatio != nil {
+			return errors.New("hard_* ceilings/floors can only be set on org_policy, not repo_config")
 		}
 	}
 	if ov.HardMaxSLADays != nil && (*ov.HardMaxSLADays < MinSLADays || *ov.HardMaxSLADays > MaxSLADays) {
@@ -269,8 +275,35 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 	if ov.HardMaxDailyAgentTokens != nil && (*ov.HardMaxDailyAgentTokens < MinMCPDailyResponseTokenCeiling || *ov.HardMaxDailyAgentTokens > MaxMCPDailyResponseTokenCeiling) {
 		return fmt.Errorf("hard_max_daily_agent_tokens must be between %d and %d", MinMCPDailyResponseTokenCeiling, MaxMCPDailyResponseTokenCeiling)
 	}
+	if ov.HardMinBurnInRuns != nil && (*ov.HardMinBurnInRuns < MinBurnInRuns || *ov.HardMinBurnInRuns > MaxBurnInRuns) {
+		return fmt.Errorf("hard_min_burn_in_runs must be between %d and %d", MinBurnInRuns, MaxBurnInRuns)
+	}
+	if ov.HardMaxAutoQuarantineRatio != nil {
+		r := *ov.HardMaxAutoQuarantineRatio
+		if math.IsNaN(r) || math.IsInf(r, 0) || r < MinHardMaxAutoQuarantineRatio || r > MaxHardMaxAutoQuarantineRatio {
+			return fmt.Errorf("hard_max_auto_quarantine_ratio must be between %.2f and %.2f", MinHardMaxAutoQuarantineRatio, MaxHardMaxAutoQuarantineRatio)
+		}
+	}
 	if ov.AIDailyCostCapUSD != nil && (math.IsNaN(*ov.AIDailyCostCapUSD) || math.IsInf(*ov.AIDailyCostCapUSD, 0)) {
 		return errors.New("ai_daily_cost_cap_usd must be a finite number")
+	}
+	if ov.AutoQuarantineMinConfidence != nil && (math.IsNaN(*ov.AutoQuarantineMinConfidence) || math.IsInf(*ov.AutoQuarantineMinConfidence, 0)) {
+		return errors.New("auto_quarantine_min_confidence must be a finite number")
+	}
+	if ov.AutonomyTemplate != nil {
+		tpl := strings.TrimSpace(*ov.AutonomyTemplate)
+		switch tpl {
+		case TemplateSupervisedHITL, TemplateGuardrailedRecovery, TemplateEvidenceAutonomous, TemplateCustom:
+		default:
+			return fmt.Errorf("autonomy_template must be one of %q, %q, %q, or %q",
+				TemplateSupervisedHITL, TemplateGuardrailedRecovery, TemplateEvidenceAutonomous, TemplateCustom)
+		}
+	}
+	if ov.AutoQuarantineMode != nil {
+		m := strings.TrimSpace(*ov.AutoQuarantineMode)
+		if m != AutoQuarantineModePropose && m != AutoQuarantineModeSoftFail {
+			return fmt.Errorf("auto_quarantine_mode must be %q or %q (auto-skip is never permitted)", AutoQuarantineModePropose, AutoQuarantineModeSoftFail)
+		}
 	}
 	if ov.DefaultEnforcementMode != nil {
 		m := strings.TrimSpace(*ov.DefaultEnforcementMode)
@@ -302,6 +335,15 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 			if m != ModeSoftFail && m != ModeSkip {
 				return fmt.Errorf("spec_overrides[%d].default_enforcement_mode must be %q or %q", i, ModeSoftFail, ModeSkip)
 			}
+		}
+		if rule.AutoQuarantineMode != nil {
+			m := strings.TrimSpace(*rule.AutoQuarantineMode)
+			if m != AutoQuarantineModePropose && m != AutoQuarantineModeSoftFail {
+				return fmt.Errorf("spec_overrides[%d].auto_quarantine_mode must be %q or %q", i, AutoQuarantineModePropose, AutoQuarantineModeSoftFail)
+			}
+		}
+		if rule.AutoQuarantineMinConfidence != nil && (math.IsNaN(*rule.AutoQuarantineMinConfidence) || math.IsInf(*rule.AutoQuarantineMinConfidence, 0)) {
+			return fmt.Errorf("spec_overrides[%d].auto_quarantine_min_confidence must be a finite number", i)
 		}
 		if pat != "" {
 			if _, err := path.Match(strings.ReplaceAll(pat, "**", "*"), "probe"); err != nil {

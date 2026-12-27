@@ -124,6 +124,8 @@ func (s *Service) GetQuarantineDiagnosticBundleWithDetail(ctx context.Context, r
 	var (
 		repoFullName  string
 		recentResults []SpecRunResult
+		specMeta      sqlcdb.GetTestSpecDetailByIDRow
+		hasSpecMeta   bool
 		maxBundleToks = policy.PlatformDefaults().MCPBundleMaxEstTokens
 	)
 	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
@@ -138,6 +140,14 @@ func (s *Service) GetQuarantineDiagnosticBundleWithDetail(ctx context.Context, r
 			return rErr
 		}
 		repoFullName = repo.GithubFullName
+
+		if sm, sErr := q.GetTestSpecDetailByID(ctx, sqlcdb.GetTestSpecDetailByIDParams{
+			OrgID: tc.OrgID,
+			ID:    detail.TestSpecID,
+		}); sErr == nil {
+			specMeta = sm
+			hasSpecMeta = true
+		}
 
 		if snap, pErr := resolveOrgOrRepoPolicyTx(ctx, q, tc.OrgID, &detail.RepoID); pErr == nil && snap.Effective.MCPBundleMaxEstTokens > 0 {
 			maxBundleToks = snap.Effective.MCPBundleMaxEstTokens
@@ -242,6 +252,9 @@ func (s *Service) GetQuarantineDiagnosticBundleWithDetail(ctx context.Context, r
 	}
 
 	humanOverride := extractLatestHumanOverride(approvals)
+	if hasSpecMeta {
+		humanOverride = enrichHumanOverrideFromSpec(humanOverride, detail, specMeta)
+	}
 
 	bundle := QuarantineDiagnosticBundleDTO{
 		UntrustedDataNotice: bundleUntrustedNotice,
@@ -330,6 +343,71 @@ func extractLatestHumanOverride(approvals []ApprovalRequestDTO) *HumanOverrideCo
 			Reason:          reason,
 			DecidedAt:       ap.DecidedAt,
 			Guidance:        "Human rejected this proposal — do not re-propose or loop unless new evidence addresses the human feedback.",
+		}
+	}
+	return nil
+}
+
+func enrichHumanOverrideFromSpec(
+	existing *HumanOverrideContextDTO,
+	detail QuarantineDetailDTO,
+	specMeta sqlcdb.GetTestSpecDetailByIDRow,
+) *HumanOverrideContextDTO {
+	now := time.Now().UTC()
+	hasActiveCooldown := specMeta.ReproposeCooldownUntil != nil && now.Before(*specMeta.ReproposeCooldownUntil)
+	if existing != nil {
+		if hasActiveCooldown {
+			existing.CooldownUntil = specMeta.ReproposeCooldownUntil
+		}
+		existing.HumanLocked = specMeta.HumanLocked
+		return existing
+	}
+	if detail.RevertedAt != nil {
+		decider := ""
+		if detail.RevertedByUser != nil {
+			decider = *detail.RevertedByUser
+		}
+		reason := strings.TrimSpace(detail.RevertReason)
+		if reason == "" {
+			reason = "Automated quarantine reverted via 1-click Undo."
+		}
+		return &HumanOverrideContextDTO{
+			Decision:      "REVERTED",
+			RequestType:   "AUTONOMY_UNDO",
+			DecidedByUser: decider,
+			Reason:        reason,
+			DecidedAt:     detail.RevertedAt,
+			CooldownUntil: specMeta.ReproposeCooldownUntil,
+			HumanLocked:   specMeta.HumanLocked,
+			Guidance:      "Human reverted automated quarantine — do not re-propose while cooldown is active.",
+		}
+	}
+	if hasActiveCooldown || specMeta.HumanLocked {
+		decider := ""
+		if specMeta.LastHumanOverrideBy.Valid {
+			decider = specMeta.LastHumanOverrideBy.String
+		} else if specMeta.HumanLockedBy.Valid {
+			decider = specMeta.HumanLockedBy.String
+		}
+		reason := strings.TrimSpace(specMeta.LastHumanOverrideReason)
+		if reason == "" {
+			reason = strings.TrimSpace(specMeta.HumanLockReason)
+		}
+		decision := "HUMAN_LOCKED"
+		guidance := "Spec is human-locked — automated quarantine and auto-unquarantine are disabled."
+		if hasActiveCooldown {
+			decision = "COOLDOWN_ACTIVE"
+			guidance = "Human override cooldown is active — do not re-propose until cooldown_until passes."
+		}
+		return &HumanOverrideContextDTO{
+			Decision:      decision,
+			RequestType:   "HUMAN_OVERRIDE",
+			DecidedByUser: decider,
+			Reason:        reason,
+			DecidedAt:     specMeta.LastHumanOverrideAt,
+			CooldownUntil: specMeta.ReproposeCooldownUntil,
+			HumanLocked:   specMeta.HumanLocked,
+			Guidance:      guidance,
 		}
 	}
 	return nil
@@ -574,6 +652,12 @@ func (s *Service) DiagnoseRepoSetup(ctx context.Context, repoRef string) (RepoSe
 		}
 		if openAlerts > 0 {
 			findings = append(findings, fmt.Sprintf("%d open AI/MCP waste alert(s) require operator review.", openAlerts))
+		}
+		if snap.Effective.ShadowMode {
+			findings = append(findings, "Shadow Mode is active: quarantine-manifest returns an empty skip list, CI verdicts mirror native exit codes, and automated state mutations are recorded counterfactually only.")
+		}
+		if snap.Effective.AutonomyPaused {
+			findings = append(findings, "Pause Autonomy kill-switch is active: automated quarantine and auto-unquarantine are temporarily degraded to supervised HITL.")
 		}
 
 		var latestRunAt *time.Time

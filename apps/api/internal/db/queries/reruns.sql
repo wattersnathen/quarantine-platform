@@ -107,6 +107,16 @@ WHERE org_id = $1
   AND status IN ('PENDING', 'DISPATCHED', 'RUNNING')
   AND recovery_cycle <= $3;
 
+-- name: CancelAllActiveRerunJobsByRecord :exec
+UPDATE rerun_jobs
+SET status = 'CANCELLED',
+    error_message = COALESCE(NULLIF(error_message, ''), $3),
+    completed_at = COALESCE(completed_at, now()),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND status IN ('PENDING', 'DISPATCHED', 'RUNNING');
+
 -- name: MarkRerunJobDispatched :one
 UPDATE rerun_jobs
 SET status = 'DISPATCHED',

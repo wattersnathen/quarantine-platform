@@ -335,6 +335,8 @@ SELECT
     ts.canonical_name,
     ts.variant_key,
     ts.current_state AS spec_current_state,
+    ts.human_locked AS spec_human_locked,
+    ts.repropose_cooldown_until AS spec_repropose_cooldown_until,
     r.github_full_name,
     r.default_branch,
     r.github_installation_id,

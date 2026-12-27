@@ -117,6 +117,12 @@ func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) 
 
 	var result OrganizationPolicyResult
 	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if _, err := q.LockOrganizationForUpdate(ctx, tc.OrgID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
 		org, err := q.UpdateOrganizationPolicy(ctx, sqlcdb.UpdateOrganizationPolicyParams{
 			ID:         tc.OrgID,
 			PlanLimits: encoded,

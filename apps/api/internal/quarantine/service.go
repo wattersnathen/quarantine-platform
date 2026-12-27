@@ -171,6 +171,10 @@ type QuarantineDetailDTO struct {
 	LastConfirmedAt   *time.Time            `json:"last_confirmed_at"`
 	ConsecutivePasses int32                 `json:"consecutive_passes"`
 	FixPRURL          string                `json:"fix_pr_url"`
+	AutonomyOrigin    string                `json:"autonomy_origin"`
+	RevertedByUser    *string               `json:"reverted_by_user"`
+	RevertedAt        *time.Time            `json:"reverted_at"`
+	RevertReason      string                `json:"revert_reason"`
 	Signatures        []FailureSignatureDTO `json:"signatures"`
 	Events            []DomainEventDTO      `json:"events,omitempty"`
 	CreatedAt         time.Time             `json:"created_at"`
@@ -197,6 +201,7 @@ type ManifestResponse struct {
 	RepoID             uuid.UUID      `json:"repo_id"`
 	RepoGithubFullName string         `json:"repo_github_full_name"`
 	ManifestVersion    string         `json:"manifest_version"`
+	ShadowMode         bool           `json:"shadow_mode"`
 	GeneratedAt        time.Time      `json:"generated_at"`
 	Items              []ManifestItem `json:"items"`
 }
@@ -287,6 +292,8 @@ type IngestRunResponse struct {
 	RepoID                uuid.UUID                     `json:"repo_id"`
 	RepoGithubFullName    string                        `json:"repo_github_full_name"`
 	CIVerdict             string                        `json:"ci_verdict"`
+	ShadowMode            bool                          `json:"shadow_mode"`
+	ShadowVerdict         *string                       `json:"shadow_verdict,omitempty"`
 	ManifestVersion       *string                       `json:"manifest_version"`
 	RerunJobID            *uuid.UUID                    `json:"rerun_job_id,omitempty"`
 	PolicyOverridesActive PolicyOverridesSummary        `json:"policy_overrides_active"`
@@ -343,15 +350,34 @@ func (s *Service) GetQuarantineManifest(ctx context.Context, repoID uuid.UUID, m
 
 	var resp ManifestResponse
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		repo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
-			OrgID: tc.OrgID,
-			ID:    repoID,
-		})
+		resolvedPolicy, repo, err := resolveRepoPolicyWithRepoTx(ctx, q, tc.OrgID, repoID)
 		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
 			return err
+		}
+
+		// Shadow Mode (Slice 6B): never instruct CI clients to skip tests; return an empty
+		// manifest with shadow_mode=true so the full suite executes natively.
+		if resolvedPolicy.Effective.ShadowMode {
+			h := sha256.New()
+			h.Write([]byte(tc.OrgID.String() + ":" + repoID.String() + ":" + modeFilter + ":shadow"))
+			version := "mv1_" + hex.EncodeToString(h.Sum(nil))[:24]
+			if err := q.InsertManifestSnapshotIfAbsent(ctx, sqlcdb.InsertManifestSnapshotIfAbsentParams{
+				OrgID:           tc.OrgID,
+				RepoID:          repoID,
+				ManifestVersion: version,
+				SpecKeys:        []byte("[]"),
+			}); err != nil {
+				return err
+			}
+			resp = ManifestResponse{
+				RepoID:             repoID,
+				RepoGithubFullName: repo.GithubFullName,
+				ManifestVersion:    version,
+				ShadowMode:         true,
+				GeneratedAt:        time.Now().UTC(),
+				Items:              []ManifestItem{},
+			}
+			return nil
 		}
 
 		rows, err := q.ListRepoQuarantineManifest(ctx, sqlcdb.ListRepoQuarantineManifestParams{
@@ -540,6 +566,14 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			return err
 		}
 
+		// Enforce human-override repropose cooldown for agent proposals so rejected/reverted
+		// specs cannot be immediately re-proposed in a loop.
+		now := time.Now().UTC()
+		if targetState == StateProposedQuarantine && tc.IsAgent() &&
+			spec.ReproposeCooldownUntil != nil && now.Before(*spec.ReproposeCooldownUntil) {
+			return fmt.Errorf("%w: active until %s", ErrReproposeCooldownActive, spec.ReproposeCooldownUntil.UTC().Format(time.RFC3339))
+		}
+
 		// Ensure no active record already exists for this spec.
 		if _, err := q.GetActiveQuarantineBySpecID(ctx, sqlcdb.GetActiveQuarantineBySpecIDParams{
 			OrgID:      tc.OrgID,
@@ -580,7 +614,6 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 		}
 
 		// 4. Create quarantine_record + update test_specs.current_state atomically.
-		now := time.Now().UTC()
 		var quarantinedAt, slaDueAt *time.Time
 		var approvedBy pgtype.Text
 		if targetState == StateQuarantined {
@@ -596,6 +629,11 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			ownerSource = ownership.SourceManual
 		}
 
+		autonomyOrigin := AutonomyOriginHuman
+		if tc.IsAgent() {
+			autonomyOrigin = AutonomyOriginAgentProposal
+		}
+
 		rec, err := q.CreateQuarantineRecord(ctx, sqlcdb.CreateQuarantineRecordParams{
 			OrgID:           tc.OrgID,
 			TestSpecID:      spec.ID,
@@ -609,6 +647,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			QuarantinedAt:   quarantinedAt,
 			ResolvedAt:      nil,
 			OwnerSource:     ownerSource,
+			AutonomyOrigin:  autonomyOrigin,
 		})
 		if err != nil {
 			return err
@@ -1012,7 +1051,14 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 				}); err != nil {
 					return err
 				}
+				if err := recordProposalHumanFeedbackTx(ctx, q, tc.OrgID, spec.RepoID, rec, spec.ID, "approved", decisionSurface, fmt.Sprintf("Approved via %s transition", decisionSurface), tc.ActorID); err != nil {
+					return err
+				}
 			case fromState == StateProposedQuarantine && toState == StateHealthy:
+				rejectNote := fmt.Sprintf("Rejected via %s transition", decisionSurface)
+				if in.ReasonSummary != nil && strings.TrimSpace(*in.ReasonSummary) != "" {
+					rejectNote = strings.TrimSpace(*in.ReasonSummary)
+				}
 				if err := q.ResolvePendingApprovalByRecordAndType(ctx, sqlcdb.ResolvePendingApprovalByRecordAndTypeParams{
 					OrgID:              tc.OrgID,
 					QuarantineRecordID: rec.ID,
@@ -1020,8 +1066,25 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 					Decision:           ApprovalDecisionRejected,
 					DecidedByUser:      pgtype.Text{String: tc.ActorID, Valid: true},
 					DecisionSurface:    decisionSurface,
-					DecisionNotes:      fmt.Sprintf("Rejected via %s transition", decisionSurface),
+					DecisionNotes:      rejectNote,
 				}); err != nil {
+					return err
+				}
+				var cooldownUntil *time.Time
+				if resolvedPolicy.Effective.ReproposeCooldownHours > 0 {
+					cd := now.Add(time.Duration(resolvedPolicy.Effective.ReproposeCooldownHours) * time.Hour)
+					cooldownUntil = &cd
+				}
+				if err := q.SetTestSpecReproposeCooldown(ctx, sqlcdb.SetTestSpecReproposeCooldownParams{
+					OrgID:                   tc.OrgID,
+					ID:                      spec.ID,
+					ReproposeCooldownUntil:  cooldownUntil,
+					LastHumanOverrideReason: truncateError(rejectNote, 1000),
+					LastHumanOverrideBy:     pgtype.Text{String: tc.ActorID, Valid: true},
+				}); err != nil {
+					return err
+				}
+				if err := recordProposalHumanFeedbackTx(ctx, q, tc.OrgID, spec.RepoID, rec, spec.ID, "rejected", decisionSurface, rejectNote, tc.ActorID); err != nil {
 					return err
 				}
 			case fromState == StateProposedUnquarantine && toState == StateHealthy:
@@ -1230,6 +1293,7 @@ func (s *Service) ListQuarantines(ctx context.Context, f ListQuarantinesFilter) 
 				r.EnforcementMode, r.ReasonSummary, r.OwnerHandle, r.OwnerTeam, r.OwnerSource, r.CreatedByActor,
 				r.ApprovedByUser, r.MaskedCiHits, r.SlaDueAt, r.SlaNotifiedTier, r.SlaLastNotifiedAt,
 				r.QuarantinedAt, r.ResolvedAt, r.LastConfirmedAt, r.ConsecutivePasses, r.FixPrUrl,
+				r.AutonomyOrigin, r.RevertedByUser, r.RevertedAt, r.RevertReason,
 				r.CreatedAt, r.UpdatedAt, sigs, nil,
 			))
 		}
@@ -1363,10 +1427,15 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			Total:     len(in.Observations),
 			RunErrors: len(in.RunErrors),
 		}
+		isShadowRun := resolvedPolicy.Effective.ShadowMode && boundRerun == nil && runType == "ci"
 		ciVerdict := VerdictPass
+		nativeVerdict := VerdictPass
 		if len(in.RunErrors) > 0 {
 			ciVerdict = VerdictFail
+			nativeVerdict = VerdictFail
 		}
+		shadowWouldSkipCount := 0
+		shadowMaskedSoftFailCount := 0
 
 		var tally rerunTally
 		if len(in.RunErrors) > 0 {
@@ -1477,12 +1546,18 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 
 				if obs.RawOutcome == report.OutcomePassed {
 					// Strictly clean pass (zero failed attempts): eligible for burn-in / recovery credit.
+					if isShadowRun && activeRec != nil && IsActiveQuarantineState(matchedSpecState) && activeRec.EnforcementMode == policy.ModeSkip {
+						shadowWouldSkipCount++
+					}
 					if matchesBoundRerun {
 						tally.recordCleanPass(obs.Variant)
-					} else if boundRerun == nil && activeRec != nil && matchedSpecState == StateQuarantined {
+					} else if !isShadowRun && boundRerun == nil && activeRec != nil && matchedSpecState == StateQuarantined {
 						passedQuarantinedSpecs[activeRec.ID] = activeRec.TestSpecID
 					}
 				} else {
+					if isShadowRun && activeRec != nil && IsActiveQuarantineState(matchedSpecState) && activeRec.EnforcementMode == policy.ModeSkip {
+						shadowWouldSkipCount++
+					}
 					// OutcomeFlaky passed only on retry: keep CI verdict green, but NEVER credit as
 					// a clean recovery pass and fail bound burn-in / reset passive consecutive passes.
 					if matchesBoundRerun {
@@ -1494,7 +1569,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					}
 					if activeRec != nil {
 						failedQuarantinedRecs[activeRec.ID] = true
-						if boundRerun == nil || activeRec.ID != boundRerun.QuarantineRecordID {
+						if !isShadowRun && (boundRerun == nil || activeRec.ID != boundRerun.QuarantineRecordID) {
 							if err := q.ResetQuarantineConsecutivePasses(ctx, sqlcdb.ResetQuarantineConsecutivePassesParams{
 								OrgID: tc.OrgID,
 								ID:    activeRec.ID,
@@ -1524,6 +1599,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				summary.Skipped++
 
 			case obs.RawOutcome.IsFailure():
+				nativeVerdict = VerdictFail
 				fp := fingerprint.ComputeStage1(fingerprint.FailureInput{
 					ErrorType:     obs.ErrorType,
 					ErrorMessage:  obs.ErrorMessage,
@@ -1581,7 +1657,13 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					if matched {
 						ev.effectiveOutcome = EffectiveQuarantinedKnown
 						summary.QuarantinedKnown++
-						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
+						if isShadowRun {
+							if activeRec.EnforcementMode == policy.ModeSkip {
+								shadowWouldSkipCount++
+							} else {
+								shadowMaskedSoftFailCount++
+							}
+						} else if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
 							tally.Failed++
 							tally.SawKnownFailure = true
 							if activeRec.ID == boundRerun.QuarantineRecordID {
@@ -1605,7 +1687,11 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 						if specPolicy.Effective.DriftBlocksCI {
 							ciVerdict = VerdictFail
 						}
-						if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
+						if isShadowRun {
+							if activeRec.EnforcementMode == policy.ModeSkip {
+								shadowWouldSkipCount++
+							}
+						} else if boundRerun != nil && (spec.ID == boundRerun.TestSpecID || activeRec.ID == boundRerun.QuarantineRecordID) {
 							tally.Failed++
 							tally.SawDriftFailure = true
 							if activeRec.ID == boundRerun.QuarantineRecordID {
@@ -1678,6 +1764,17 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			rerunExecKey = pgtype.Text{String: rk, Valid: true}
 		}
 
+		// In Shadow Mode, mirror the native test-runner exit code in authoritative ci_verdict
+		// while preserving the counterfactual platform verdict in shadow_verdict.
+		var shadowVerdictParam pgtype.Text
+		var shadowVerdictPtr *string
+		if isShadowRun {
+			sv := ciVerdict
+			shadowVerdictParam = pgtype.Text{String: sv, Valid: true}
+			shadowVerdictPtr = &sv
+			ciVerdict = nativeVerdict
+		}
+
 		run, err := q.CreateTestRun(ctx, sqlcdb.CreateTestRunParams{
 			OrgID:             tc.OrgID,
 			RepoID:            in.RepoID,
@@ -1691,6 +1788,8 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			ResolvedPolicy:    resolvedPolicyBytes,
 			RerunJobID:        in.RerunJobID,
 			RerunExecutionKey: rerunExecKey,
+			ShadowMode:        isShadowRun,
+			ShadowVerdict:     shadowVerdictParam,
 		})
 		if err != nil {
 			var pgErr *pgconn.PgError
@@ -1848,7 +1947,8 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 				// On Stage 1 fingerprint miss for an actively quarantined spec, atomically enqueue
 				// DriftClassifyArgs with OriginRecoveryCycle inside this same WithTenantTx
 				// (failing closed with ErrJobQueueUnavailable if the queue is unconfigured).
-				if ev.fingerprintMiss && ev.quarantineRecordID != nil {
+				// In Shadow Mode, never invoke external LLMs or mutate live drift state.
+				if !isShadowRun && ev.fingerprintMiss && ev.quarantineRecordID != nil {
 					originCycle := ev.originRecoveryCycle
 					if err := s.enqueueTx(ctx, tx, DriftClassifyArgs{
 						OrgID:               tc.OrgID,
@@ -1860,21 +1960,36 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					}
 				}
 
-				// Built-in Agent Quarantine Proposal trigger (Invariants #9, #12, #17):
-				// On organic PR CI unquarantined failures for a HEALTHY spec, check via the
-				// org_id-leading partial index whether distinct failing PRs with the same Stage 1
-				// structural_hash reached resolved_policy.auto_propose_min_distinct_prs, and
-				// atomically enqueue ProposalEvaluateArgs (zero sync GitHub/LLM calls in ingestion).
+				// Built-in Agent Proposal & Evidence-Based Autonomy trigger (Invariants #9, #12, #17):
+				// On organic PR CI unquarantined failures for a HEALTHY spec outside human cooldown,
+				// check via the org_id-leading partial index whether distinct failing PRs with the
+				// same Stage 1 structural_hash reached the effective PR threshold and atomically
+				// enqueue ProposalEvaluateArgs (zero sync GitHub/LLM calls in ingestion).
+				autoEnabled := ev.specPolicy.Effective.AutoProposeEnabled ||
+					ev.specPolicy.Effective.AutoQuarantineMode == policy.AutoQuarantineModeSoftFail
+				inCooldown := ev.spec.ReproposeCooldownUntil != nil && time.Now().UTC().Before(*ev.spec.ReproposeCooldownUntil)
 				if boundRerun == nil &&
 					runType == "ci" &&
 					in.PRNumber != nil && *in.PRNumber > 0 &&
 					ev.effectiveOutcome == EffectiveUnquarantinedFailure &&
 					State(ev.spec.CurrentState) == StateHealthy &&
-					ev.specPolicy.Effective.AutoProposeEnabled &&
+					autoEnabled &&
+					!inCooldown &&
 					ev.structuralHash.Valid && strings.TrimSpace(ev.structuralHash.String) != "" &&
 					s.hasJobInserter() &&
 					github.PullRequestClientConfigured(s.getPullRequestClient()) {
-					windowStart := time.Now().UTC().Add(-time.Duration(ev.specPolicy.Effective.AutoProposeWindowHours) * time.Hour)
+					wantAutoSoftFail := ev.specPolicy.Effective.AutoQuarantineMode == policy.AutoQuarantineModeSoftFail &&
+						!ev.spec.HumanLocked &&
+						!ev.specPolicy.Effective.AutonomyPaused &&
+						!ev.specPolicy.Effective.RequireHumanApproval &&
+						ev.specPolicy.Effective.AllowAutoQuarantine
+					minPRs := ev.specPolicy.Effective.AutoProposeMinDistinctPRs
+					winHours := ev.specPolicy.Effective.AutoProposeWindowHours
+					if wantAutoSoftFail {
+						minPRs = ev.specPolicy.Effective.AutoQuarantineMinDistinctPRs
+						winHours = ev.specPolicy.Effective.AutoQuarantineWindowHours
+					}
+					windowStart := time.Now().UTC().Add(-time.Duration(winHours) * time.Hour)
 					distinctPRs, cErr := q.CountDistinctFailingPRsForSpecHash(ctx, sqlcdb.CountDistinctFailingPRsForSpecHashParams{
 						OrgID:          tc.OrgID,
 						TestSpecID:     ev.spec.ID,
@@ -1884,7 +1999,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					if cErr != nil {
 						return cErr
 					}
-					if int(distinctPRs) >= ev.specPolicy.Effective.AutoProposeMinDistinctPRs {
+					if int(distinctPRs) >= minPRs {
 						if err := s.enqueueTx(ctx, tx, ProposalEvaluateArgs{
 							OrgID:           tc.OrgID,
 							TestSpecID:      ev.spec.ID,
@@ -2000,6 +2115,8 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			"repo_id":                 in.RepoID,
 			"rerun_job_id":            in.RerunJobID,
 			"ci_verdict":              ciVerdict,
+			"shadow_mode":             isShadowRun,
+			"shadow_verdict":          shadowVerdictPtr,
 			"manifest_version":        manifestVerPtr,
 			"summary":                 summary,
 			"run_errors":              in.RunErrors,
@@ -2020,9 +2137,27 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			return err
 		}
 
-		// 6. Atomically update daily CI analytics rollup (strictly leaf-ordered inside WithTenantTx).
-		if err := recordAnalyticsDailyRunTx(ctx, q, tc.OrgID, in.RepoID, runType, boundRerun != nil, ciVerdict, summary, run.CreatedAt); err != nil {
-			return err
+		// 6. Atomically update daily CI or Shadow ROI analytics rollup (strictly leaf-ordered inside WithTenantTx).
+		if isShadowRun {
+			wouldUnblock := int32(0)
+			if nativeVerdict == VerdictFail && shadowVerdictPtr != nil && *shadowVerdictPtr == VerdictPass {
+				wouldUnblock = 1
+			}
+			if err := q.UpsertAnalyticsDailyShadowMetrics(ctx, sqlcdb.UpsertAnalyticsDailyShadowMetricsParams{
+				OrgID:                     tc.OrgID,
+				RepoID:                    in.RepoID,
+				BucketDate:                pgtype.Date{Time: utcDayFloor(run.CreatedAt), Valid: true},
+				ShadowRunsTotal:           1,
+				ShadowRunsWouldUnblock:    wouldUnblock,
+				ShadowMaskedKnownFailures: int32(shadowMaskedSoftFailCount),
+				ShadowSkippedWouldCount:   int32(shadowWouldSkipCount),
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := recordAnalyticsDailyRunTx(ctx, q, tc.OrgID, in.RepoID, runType, boundRerun != nil, ciVerdict, summary, run.CreatedAt); err != nil {
+				return err
+			}
 		}
 
 		resp = IngestRunResponse{
@@ -2030,6 +2165,8 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			RepoID:             in.RepoID,
 			RepoGithubFullName: repoRow.GithubFullName,
 			CIVerdict:          ciVerdict,
+			ShadowMode:         isShadowRun,
+			ShadowVerdict:      shadowVerdictPtr,
 			ManifestVersion:    manifestVerPtr,
 			RerunJobID:         in.RerunJobID,
 			PolicyOverridesActive: PolicyOverridesSummary{
@@ -2220,6 +2357,7 @@ func loadQuarantineDetailTx(ctx context.Context, q *sqlcdb.Queries, orgID, recor
 		row.EnforcementMode, row.ReasonSummary, row.OwnerHandle, row.OwnerTeam, row.OwnerSource, row.CreatedByActor,
 		row.ApprovedByUser, row.MaskedCiHits, row.SlaDueAt, row.SlaNotifiedTier, row.SlaLastNotifiedAt,
 		row.QuarantinedAt, row.ResolvedAt, row.LastConfirmedAt, row.ConsecutivePasses, row.FixPrUrl,
+		row.AutonomyOrigin, row.RevertedByUser, row.RevertedAt, row.RevertReason,
 		row.CreatedAt, row.UpdatedAt, sigs, events,
 	), nil
 }
@@ -2263,6 +2401,10 @@ func toQuarantineDetailDTO(
 	quarantinedAt, resolvedAt, lastConfirmedAt *time.Time,
 	consecutivePasses int32,
 	fixPRURL string,
+	autonomyOrigin string,
+	revertedBy pgtype.Text,
+	revertedAt *time.Time,
+	revertReason string,
 	createdAt, updatedAt time.Time,
 	sigs []FailureSignatureDTO,
 	events []DomainEventDTO,
@@ -2271,6 +2413,14 @@ func toQuarantineDetailDTO(
 	if approvedBy.Valid {
 		v := approvedBy.String
 		approvedPtr = &v
+	}
+	var revertedByPtr *string
+	if revertedBy.Valid {
+		v := revertedBy.String
+		revertedByPtr = &v
+	}
+	if strings.TrimSpace(autonomyOrigin) == "" {
+		autonomyOrigin = AutonomyOriginHuman
 	}
 	if sigs == nil {
 		sigs = []FailureSignatureDTO{}
@@ -2303,6 +2453,10 @@ func toQuarantineDetailDTO(
 		LastConfirmedAt:   lastConfirmedAt,
 		ConsecutivePasses: consecutivePasses,
 		FixPRURL:          fixPRURL,
+		AutonomyOrigin:    autonomyOrigin,
+		RevertedByUser:    revertedByPtr,
+		RevertedAt:        revertedAt,
+		RevertReason:      revertReason,
 		Signatures:        sigs,
 		Events:            events,
 		CreatedAt:         createdAt,

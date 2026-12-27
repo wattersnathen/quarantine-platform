@@ -49,10 +49,11 @@ INSERT INTO quarantine_records (
     sla_due_at,
     quarantined_at,
     resolved_at,
-    owner_source
+    owner_source,
+    autonomy_origin
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
 `
 
 type CreateQuarantineRecordParams struct {
@@ -68,6 +69,7 @@ type CreateQuarantineRecordParams struct {
 	QuarantinedAt   *time.Time  `json:"quarantined_at"`
 	ResolvedAt      *time.Time  `json:"resolved_at"`
 	OwnerSource     string      `json:"owner_source"`
+	AutonomyOrigin  string      `json:"autonomy_origin"`
 }
 
 func (q *Queries) CreateQuarantineRecord(ctx context.Context, arg CreateQuarantineRecordParams) (QuarantineRecord, error) {
@@ -84,6 +86,7 @@ func (q *Queries) CreateQuarantineRecord(ctx context.Context, arg CreateQuaranti
 		arg.QuarantinedAt,
 		arg.ResolvedAt,
 		arg.OwnerSource,
+		arg.AutonomyOrigin,
 	)
 	var i QuarantineRecord
 	err := row.Scan(
@@ -110,6 +113,10 @@ func (q *Queries) CreateQuarantineRecord(ctx context.Context, arg CreateQuaranti
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
+		&i.AutonomyOrigin,
+		&i.RevertedByUser,
+		&i.RevertedAt,
+		&i.RevertReason,
 	)
 	return i, err
 }
@@ -127,10 +134,12 @@ INSERT INTO test_runs (
     ci_verdict,
     resolved_policy,
     rerun_job_id,
-    rerun_execution_key
+    rerun_execution_key,
+    shadow_mode,
+    shadow_verdict
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key, shadow_mode, shadow_verdict
 `
 
 type CreateTestRunParams struct {
@@ -146,6 +155,8 @@ type CreateTestRunParams struct {
 	ResolvedPolicy    []byte      `json:"resolved_policy"`
 	RerunJobID        *uuid.UUID  `json:"rerun_job_id"`
 	RerunExecutionKey pgtype.Text `json:"rerun_execution_key"`
+	ShadowMode        bool        `json:"shadow_mode"`
+	ShadowVerdict     pgtype.Text `json:"shadow_verdict"`
 }
 
 func (q *Queries) CreateTestRun(ctx context.Context, arg CreateTestRunParams) (TestRun, error) {
@@ -162,6 +173,8 @@ func (q *Queries) CreateTestRun(ctx context.Context, arg CreateTestRunParams) (T
 		arg.ResolvedPolicy,
 		arg.RerunJobID,
 		arg.RerunExecutionKey,
+		arg.ShadowMode,
+		arg.ShadowVerdict,
 	)
 	var i TestRun
 	err := row.Scan(
@@ -179,6 +192,8 @@ func (q *Queries) CreateTestRun(ctx context.Context, arg CreateTestRunParams) (T
 		&i.CreatedAt,
 		&i.RerunJobID,
 		&i.RerunExecutionKey,
+		&i.ShadowMode,
+		&i.ShadowVerdict,
 	)
 	return i, err
 }
@@ -261,7 +276,7 @@ func (q *Queries) CreateTestRunResult(ctx context.Context, arg CreateTestRunResu
 }
 
 const getActiveQuarantineBySpecID = `-- name: GetActiveQuarantineBySpecID :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL
 `
@@ -298,6 +313,10 @@ func (q *Queries) GetActiveQuarantineBySpecID(ctx context.Context, arg GetActive
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
+		&i.AutonomyOrigin,
+		&i.RevertedByUser,
+		&i.RevertedAt,
+		&i.RevertReason,
 	)
 	return i, err
 }
@@ -350,6 +369,10 @@ SELECT
     qr.consecutive_passes,
     qr.recovery_cycle,
     qr.fix_pr_url,
+    qr.autonomy_origin,
+    qr.reverted_by_user,
+    qr.reverted_at,
+    qr.revert_reason,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -392,6 +415,10 @@ type GetQuarantineDetailByIDRow struct {
 	ConsecutivePasses int32       `json:"consecutive_passes"`
 	RecoveryCycle     int32       `json:"recovery_cycle"`
 	FixPrUrl          string      `json:"fix_pr_url"`
+	AutonomyOrigin    string      `json:"autonomy_origin"`
+	RevertedByUser    pgtype.Text `json:"reverted_by_user"`
+	RevertedAt        *time.Time  `json:"reverted_at"`
+	RevertReason      string      `json:"revert_reason"`
 	CreatedAt         time.Time   `json:"created_at"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 	RepoID            uuid.UUID   `json:"repo_id"`
@@ -428,6 +455,10 @@ func (q *Queries) GetQuarantineDetailByID(ctx context.Context, arg GetQuarantine
 		&i.ConsecutivePasses,
 		&i.RecoveryCycle,
 		&i.FixPrUrl,
+		&i.AutonomyOrigin,
+		&i.RevertedByUser,
+		&i.RevertedAt,
+		&i.RevertReason,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.RepoID,
@@ -443,7 +474,7 @@ func (q *Queries) GetQuarantineDetailByID(ctx context.Context, arg GetQuarantine
 }
 
 const getQuarantineRecordByIDForUpdate = `-- name: GetQuarantineRecordByIDForUpdate :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
 FROM quarantine_records
 WHERE org_id = $1 AND id = $2
 FOR UPDATE
@@ -481,6 +512,10 @@ func (q *Queries) GetQuarantineRecordByIDForUpdate(ctx context.Context, arg GetQ
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
+		&i.AutonomyOrigin,
+		&i.RevertedByUser,
+		&i.RevertedAt,
+		&i.RevertReason,
 	)
 	return i, err
 }
@@ -512,7 +547,7 @@ func (q *Queries) GetQuarantineRecordMetaByID(ctx context.Context, arg GetQuaran
 }
 
 const getTestRunByID = `-- name: GetTestRunByID :one
-SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key
+SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key, shadow_mode, shadow_verdict
 FROM test_runs
 WHERE org_id = $1 AND id = $2
 `
@@ -540,12 +575,14 @@ func (q *Queries) GetTestRunByID(ctx context.Context, arg GetTestRunByIDParams) 
 		&i.CreatedAt,
 		&i.RerunJobID,
 		&i.RerunExecutionKey,
+		&i.ShadowMode,
+		&i.ShadowVerdict,
 	)
 	return i, err
 }
 
 const getTestSpecByIDForUpdate = `-- name: GetTestSpecByIDForUpdate :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1 AND id = $2
 FOR UPDATE
@@ -577,12 +614,20 @@ func (q *Queries) GetTestSpecByIDForUpdate(ctx context.Context, arg GetTestSpecB
 		&i.TestTitle,
 		&i.OwnerSource,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 	)
 	return i, err
 }
 
 const getTestSpecByKey = `-- name: GetTestSpecByKey :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1 AND test_key = $2
 `
@@ -613,6 +658,14 @@ func (q *Queries) GetTestSpecByKey(ctx context.Context, arg GetTestSpecByKeyPara
 		&i.TestTitle,
 		&i.OwnerSource,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 	)
 	return i, err
 }
@@ -635,6 +688,14 @@ SELECT
     ts.current_state,
     ts.last_seen_at,
     ts.last_seen_on_default_branch_at,
+    ts.human_locked,
+    ts.human_lock_reason,
+    ts.human_locked_by,
+    ts.human_locked_at,
+    ts.repropose_cooldown_until,
+    ts.last_human_override_reason,
+    ts.last_human_override_by,
+    ts.last_human_override_at,
     ts.created_at,
     ts.updated_at
 FROM test_specs ts
@@ -649,24 +710,32 @@ type GetTestSpecDetailByIDParams struct {
 }
 
 type GetTestSpecDetailByIDRow struct {
-	ID                        uuid.UUID  `json:"id"`
-	OrgID                     uuid.UUID  `json:"org_id"`
-	RepoID                    uuid.UUID  `json:"repo_id"`
-	RepoGithubFullName        string     `json:"repo_github_full_name"`
-	TestKey                   string     `json:"test_key"`
-	Suite                     string     `json:"suite"`
-	FilePath                  string     `json:"file_path"`
-	DescribeHierarchy         []string   `json:"describe_hierarchy"`
-	TestTitle                 string     `json:"test_title"`
-	CanonicalName             string     `json:"canonical_name"`
-	VariantKey                string     `json:"variant_key"`
-	OwnerTeam                 string     `json:"owner_team"`
-	OwnerSource               string     `json:"owner_source"`
-	CurrentState              string     `json:"current_state"`
-	LastSeenAt                time.Time  `json:"last_seen_at"`
-	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
+	ID                        uuid.UUID   `json:"id"`
+	OrgID                     uuid.UUID   `json:"org_id"`
+	RepoID                    uuid.UUID   `json:"repo_id"`
+	RepoGithubFullName        string      `json:"repo_github_full_name"`
+	TestKey                   string      `json:"test_key"`
+	Suite                     string      `json:"suite"`
+	FilePath                  string      `json:"file_path"`
+	DescribeHierarchy         []string    `json:"describe_hierarchy"`
+	TestTitle                 string      `json:"test_title"`
+	CanonicalName             string      `json:"canonical_name"`
+	VariantKey                string      `json:"variant_key"`
+	OwnerTeam                 string      `json:"owner_team"`
+	OwnerSource               string      `json:"owner_source"`
+	CurrentState              string      `json:"current_state"`
+	LastSeenAt                time.Time   `json:"last_seen_at"`
+	LastSeenOnDefaultBranchAt *time.Time  `json:"last_seen_on_default_branch_at"`
+	HumanLocked               bool        `json:"human_locked"`
+	HumanLockReason           string      `json:"human_lock_reason"`
+	HumanLockedBy             pgtype.Text `json:"human_locked_by"`
+	HumanLockedAt             *time.Time  `json:"human_locked_at"`
+	ReproposeCooldownUntil    *time.Time  `json:"repropose_cooldown_until"`
+	LastHumanOverrideReason   string      `json:"last_human_override_reason"`
+	LastHumanOverrideBy       pgtype.Text `json:"last_human_override_by"`
+	LastHumanOverrideAt       *time.Time  `json:"last_human_override_at"`
+	CreatedAt                 time.Time   `json:"created_at"`
+	UpdatedAt                 time.Time   `json:"updated_at"`
 }
 
 func (q *Queries) GetTestSpecDetailByID(ctx context.Context, arg GetTestSpecDetailByIDParams) (GetTestSpecDetailByIDRow, error) {
@@ -689,6 +758,14 @@ func (q *Queries) GetTestSpecDetailByID(ctx context.Context, arg GetTestSpecDeta
 		&i.CurrentState,
 		&i.LastSeenAt,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -976,6 +1053,10 @@ SELECT
     qr.consecutive_passes,
     qr.recovery_cycle,
     qr.fix_pr_url,
+    qr.autonomy_origin,
+    qr.reverted_by_user,
+    qr.reverted_at,
+    qr.revert_reason,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -1026,6 +1107,10 @@ type ListQuarantinesRow struct {
 	ConsecutivePasses int32       `json:"consecutive_passes"`
 	RecoveryCycle     int32       `json:"recovery_cycle"`
 	FixPrUrl          string      `json:"fix_pr_url"`
+	AutonomyOrigin    string      `json:"autonomy_origin"`
+	RevertedByUser    pgtype.Text `json:"reverted_by_user"`
+	RevertedAt        *time.Time  `json:"reverted_at"`
+	RevertReason      string      `json:"revert_reason"`
 	CreatedAt         time.Time   `json:"created_at"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 	RepoID            uuid.UUID   `json:"repo_id"`
@@ -1073,6 +1158,10 @@ func (q *Queries) ListQuarantines(ctx context.Context, arg ListQuarantinesParams
 			&i.ConsecutivePasses,
 			&i.RecoveryCycle,
 			&i.FixPrUrl,
+			&i.AutonomyOrigin,
+			&i.RevertedByUser,
+			&i.RevertedAt,
+			&i.RevertReason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.RepoID,
@@ -1116,6 +1205,10 @@ SELECT
     qr.consecutive_passes,
     qr.recovery_cycle,
     qr.fix_pr_url,
+    qr.autonomy_origin,
+    qr.reverted_by_user,
+    qr.reverted_at,
+    qr.revert_reason,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -1159,6 +1252,10 @@ type ListQuarantinesBySpecIDRow struct {
 	ConsecutivePasses int32       `json:"consecutive_passes"`
 	RecoveryCycle     int32       `json:"recovery_cycle"`
 	FixPrUrl          string      `json:"fix_pr_url"`
+	AutonomyOrigin    string      `json:"autonomy_origin"`
+	RevertedByUser    pgtype.Text `json:"reverted_by_user"`
+	RevertedAt        *time.Time  `json:"reverted_at"`
+	RevertReason      string      `json:"revert_reason"`
 	CreatedAt         time.Time   `json:"created_at"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 	RepoID            uuid.UUID   `json:"repo_id"`
@@ -1201,6 +1298,10 @@ func (q *Queries) ListQuarantinesBySpecID(ctx context.Context, arg ListQuarantin
 			&i.ConsecutivePasses,
 			&i.RecoveryCycle,
 			&i.FixPrUrl,
+			&i.AutonomyOrigin,
+			&i.RevertedByUser,
+			&i.RevertedAt,
+			&i.RevertReason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.RepoID,
@@ -1597,6 +1698,14 @@ SELECT
     ts.current_state,
     ts.last_seen_at,
     ts.last_seen_on_default_branch_at,
+    ts.human_locked,
+    ts.human_lock_reason,
+    ts.human_locked_by,
+    ts.human_locked_at,
+    ts.repropose_cooldown_until,
+    ts.last_human_override_reason,
+    ts.last_human_override_by,
+    ts.last_human_override_at,
     ts.created_at,
     ts.updated_at,
     qr.id AS active_quarantine_id,
@@ -1663,6 +1772,14 @@ type ListTestSpecsRow struct {
 	CurrentState              string      `json:"current_state"`
 	LastSeenAt                time.Time   `json:"last_seen_at"`
 	LastSeenOnDefaultBranchAt *time.Time  `json:"last_seen_on_default_branch_at"`
+	HumanLocked               bool        `json:"human_locked"`
+	HumanLockReason           string      `json:"human_lock_reason"`
+	HumanLockedBy             pgtype.Text `json:"human_locked_by"`
+	HumanLockedAt             *time.Time  `json:"human_locked_at"`
+	ReproposeCooldownUntil    *time.Time  `json:"repropose_cooldown_until"`
+	LastHumanOverrideReason   string      `json:"last_human_override_reason"`
+	LastHumanOverrideBy       pgtype.Text `json:"last_human_override_by"`
+	LastHumanOverrideAt       *time.Time  `json:"last_human_override_at"`
 	CreatedAt                 time.Time   `json:"created_at"`
 	UpdatedAt                 time.Time   `json:"updated_at"`
 	ActiveQuarantineID        *uuid.UUID  `json:"active_quarantine_id"`
@@ -1707,6 +1824,14 @@ func (q *Queries) ListTestSpecs(ctx context.Context, arg ListTestSpecsParams) ([
 			&i.CurrentState,
 			&i.LastSeenAt,
 			&i.LastSeenOnDefaultBranchAt,
+			&i.HumanLocked,
+			&i.HumanLockReason,
+			&i.HumanLockedBy,
+			&i.HumanLockedAt,
+			&i.ReproposeCooldownUntil,
+			&i.LastHumanOverrideReason,
+			&i.LastHumanOverrideBy,
+			&i.LastHumanOverrideAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ActiveQuarantineID,
@@ -1816,7 +1941,7 @@ SET status = $3,
     fix_pr_url = $13,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, reverted_by_user, reverted_at, revert_reason
 `
 
 type UpdateQuarantineRecordTransitionParams struct {
@@ -1876,6 +2001,10 @@ func (q *Queries) UpdateQuarantineRecordTransition(ctx context.Context, arg Upda
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
+		&i.AutonomyOrigin,
+		&i.RevertedByUser,
+		&i.RevertedAt,
+		&i.RevertReason,
 	)
 	return i, err
 }
@@ -1885,7 +2014,7 @@ UPDATE test_specs
 SET current_state = $3,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 `
 
 type UpdateTestSpecStateParams struct {
@@ -1915,6 +2044,14 @@ func (q *Queries) UpdateTestSpecState(ctx context.Context, arg UpdateTestSpecSta
 		&i.TestTitle,
 		&i.OwnerSource,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 	)
 	return i, err
 }
@@ -2011,7 +2148,7 @@ SET suite = EXCLUDED.suite,
     variant_key = EXCLUDED.variant_key,
     last_seen_at = now(),
     updated_at = now()
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 `
 
 type UpsertTestSpecParams struct {
@@ -2059,6 +2196,14 @@ func (q *Queries) UpsertTestSpec(ctx context.Context, arg UpsertTestSpecParams) 
 		&i.TestTitle,
 		&i.OwnerSource,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 	)
 	return i, err
 }

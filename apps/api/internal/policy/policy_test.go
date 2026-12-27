@@ -275,3 +275,66 @@ func TestResolve_AITelemetryBudgetsAndOrgHardCeiling(t *testing.T) {
 		t.Fatalf("expected error for hard_max_daily_agent_tokens in repo quarantine.yaml")
 	}
 }
+
+func TestResolve_AutonomyTemplatesOrgCeilingsHumanLocksAndPause(t *testing.T) {
+	// 1. evidence_autonomous expands auto_quarantine_mode=auto_soft_fail & auto_unquarantine_after_burnin=true.
+	repoEv := []byte(`{
+		"autonomy_template": "evidence_autonomous",
+		"burn_in_runs": 3,
+		"spec_overrides": [
+			{
+				"file_pattern": "tests/payments/**",
+				"require_human_approval": true,
+				"allow_auto_quarantine": false
+			}
+		]
+	}`)
+	snap := ResolveForSpec(nil, "org:1", repoEv, "repo:1", &SpecMatchContext{FilePath: "tests/checkout/cart.spec.ts"})
+	if snap.Effective.AutonomyTemplate != TemplateEvidenceAutonomous ||
+		snap.Effective.AutoQuarantineMode != AutoQuarantineModeSoftFail ||
+		!snap.Effective.AutoUnquarantineAfterBurnIn ||
+		snap.Effective.BurnInRuns != 3 {
+		t.Fatalf("unexpected evidence_autonomous snapshot: %+v", snap.Effective)
+	}
+
+	// 2. Per-spec human lock degrades payments/** back to human approval for both quarantine and unquarantine.
+	lockedSnap := ResolveForSpec(nil, "org:1", repoEv, "repo:1", &SpecMatchContext{FilePath: "tests/payments/charge.spec.ts"})
+	if !lockedSnap.Effective.RequireHumanApproval ||
+		lockedSnap.Effective.AllowAutoQuarantine ||
+		lockedSnap.Effective.AutoQuarantineMode != AutoQuarantineModePropose ||
+		lockedSnap.Effective.AutoUnquarantineAfterBurnIn {
+		t.Fatalf("expected payments/** spec_override to require human approval, got %+v", lockedSnap.Effective)
+	}
+
+	// 3. Org hard ceilings clamp auto_quarantine_mode and burn_in_runs floor.
+	orgHard := []byte(`{
+		"hard_disallow_auto_quarantine": true,
+		"hard_min_burn_in_runs": 6,
+		"hard_max_auto_quarantine_ratio": 0.10
+	}`)
+	clampedSnap := Resolve(orgHard, "org:strict", repoEv, "repo:1", nil)
+	if clampedSnap.Effective.AutoQuarantineMode != AutoQuarantineModePropose ||
+		clampedSnap.Effective.BurnInRuns != 6 ||
+		clampedSnap.Effective.HardMaxAutoQuarantineRatio != 0.10 {
+		t.Fatalf("expected org hard limits applied, got %+v", clampedSnap.Effective)
+	}
+
+	// 4. Org-level Pause Autonomy kill-switch cannot be unpaused by repo_config.
+	orgPaused := []byte(`{"autonomy_paused": true}`)
+	repoUnpause := []byte(`{"autonomy_template": "evidence_autonomous", "autonomy_paused": false}`)
+	pausedSnap := Resolve(orgPaused, "org:paused", repoUnpause, "repo:1", nil)
+	if !pausedSnap.Effective.AutonomyPaused ||
+		pausedSnap.Effective.AutoQuarantineMode != AutoQuarantineModePropose ||
+		pausedSnap.Effective.AutoUnquarantineAfterBurnIn ||
+		pausedSnap.Effective.AutonomyTemplate != TemplateEvidenceAutonomous {
+		t.Fatalf("expected org pause kill-switch to override repo unpause while preserving template, got %+v", pausedSnap.Effective)
+	}
+
+	// 5. Reject auto_quarantine_mode=skip and repo-level hard_* ceilings.
+	if _, err := DecodeStrictJSON([]byte(`{"auto_quarantine_mode": "skip"}`), false); err == nil {
+		t.Fatalf("expected auto_quarantine_mode=skip to be rejected")
+	}
+	if _, err := ParseAndValidateYAML([]byte("hard_disallow_auto_quarantine: true\n"), "abc1234"); err == nil {
+		t.Fatalf("expected hard_disallow_auto_quarantine to be rejected in repo YAML")
+	}
+}

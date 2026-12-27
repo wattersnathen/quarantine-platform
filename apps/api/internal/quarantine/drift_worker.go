@@ -137,6 +137,18 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			return nil
 		}
 
+		// Shadow Mode guard: never invoke external LLMs or mutate live drift state when shadow_mode=true.
+		if readPolicy, _, pErr := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, recDetail.RepoID, &policy.SpecMatchContext{
+			FilePath: recDetail.FilePath,
+			Suite:    recDetail.Suite,
+			Variant:  recDetail.VariantKey,
+		}); pErr != nil {
+			return pErr
+		} else if readPolicy.Effective.ShadowMode {
+			alreadyDone = true
+			return nil
+		}
+
 		// Recovery-cycle boundary check (Invariant #24): if a newer recovery cycle has already
 		// started since this failure was ingested, discard this stale classification cleanly.
 		expectedCycle = recDetail.RecoveryCycle
@@ -751,6 +763,9 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		})
 		if err != nil {
 			return err
+		}
+		if resolvedPolicy.Effective.ShadowMode {
+			return nil
 		}
 
 		stackAnchorBytes, err := json.Marshal(nonNilStringSlice(observedFP.StackAnchor))
