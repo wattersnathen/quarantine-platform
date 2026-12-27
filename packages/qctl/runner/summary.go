@@ -2,7 +2,10 @@ package runner
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
+
+	"github.com/google/uuid"
 
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
@@ -214,27 +217,30 @@ func FormatMarkdownSummary(resp *IngestRunResponse, observations []report.TestOb
 			rev, strings.Join(resp.PolicyOverridesActive.NonDefaultKeys, "`, `"))
 	}
 
-	if dashboardURL != "" {
-		base := strings.TrimRight(strings.TrimSpace(dashboardURL), "/")
-		fmt.Fprintf(&sum, "\n[Inspect Run `%s` in Quarantine Platform](%s/runs/%s)\n", resp.RunID, base, resp.RunID)
+	safeBase := sanitizeDashboardBaseURL(dashboardURL)
+	if detailsURL := buildDashboardDetailsURL(dashboardURL, resp); detailsURL != "" {
+		fmt.Fprintf(&sum, "\n[Open Quarantine Platform](%s) · Run `%s`\n", detailsURL, resp.RunID)
 	}
 
 	if len(blocking) > 0 {
 		sum.WriteString("\n#### Blocking Failures\n\n")
 		for _, cr := range blocking {
 			msg := firstLineError(cr.Observation)
+			specLink := formatSpecInspectLink(safeBase, cr.Item.TestSpecID)
 			if msg != "" {
-				fmt.Fprintf(&sum, "- **%s**%s (`%s`): %s\n",
+				fmt.Fprintf(&sum, "- **%s**%s (`%s`)%s: %s\n",
 					cr.Item.CanonicalName,
 					formatVariantSuffix(cr.Item.VariantKey),
 					nonEmptyFilePath(cr.Item, cr.Observation),
+					specLink,
 					msg,
 				)
 			} else {
-				fmt.Fprintf(&sum, "- **%s**%s (`%s`)\n",
+				fmt.Fprintf(&sum, "- **%s**%s (`%s`)%s\n",
 					cr.Item.CanonicalName,
 					formatVariantSuffix(cr.Item.VariantKey),
 					nonEmptyFilePath(cr.Item, cr.Observation),
+					specLink,
 				)
 			}
 		}
@@ -252,10 +258,12 @@ func FormatMarkdownSummary(resp *IngestRunResponse, observations []report.TestOb
 	if len(drift) > 0 {
 		fmt.Fprintf(&details, "<details open>\n<summary>Drift Warnings (%d) — New Unrecognized Failure Signature</summary>\n\n", len(drift))
 		for _, cr := range drift {
-			fmt.Fprintf(&details, "- **%s**%s (`%s`)",
+			specLink := formatSpecInspectLink(safeBase, cr.Item.TestSpecID)
+			fmt.Fprintf(&details, "- **%s**%s (`%s`)%s",
 				cr.Item.CanonicalName,
 				formatVariantSuffix(cr.Item.VariantKey),
 				nonEmptyFilePath(cr.Item, cr.Observation),
+				specLink,
 			)
 			if msg := firstLineError(cr.Observation); msg != "" {
 				fmt.Fprintf(&details, ": %s", msg)
@@ -330,4 +338,54 @@ func firstLineError(obs *report.TestObservation) string {
 		msg = msg[:nl]
 	}
 	return truncateSnippet(msg, 180)
+}
+
+func sanitizeDashboardBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n()?#<>\"'[]\\`") {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return trimmed
+	}
+	if scheme == "http" && isLoopbackHost(strings.ToLower(u.Hostname())) {
+		return trimmed
+	}
+	return ""
+}
+
+// buildDashboardDetailsURL resolves a real Web UI route for GitHub Check Run deep links:
+//   - Single blocking failure with TestSpecID -> /specs/{id} (direct 1-click quarantine view)
+//   - Drift warnings with zero blocking failures -> /drift (Drift Workbench)
+//   - Otherwise -> /specs (Specs Explorer)
+func buildDashboardDetailsURL(dashboardURL string, resp *IngestRunResponse) string {
+	base := sanitizeDashboardBaseURL(dashboardURL)
+	if base == "" || resp == nil {
+		return ""
+	}
+	blocking, _, drift, _ := classifyResults(resp, nil)
+	if len(blocking) == 1 && blocking[0].Item.TestSpecID != uuid.Nil {
+		return base + "/specs/" + blocking[0].Item.TestSpecID.String()
+	}
+	if len(blocking) == 0 && len(drift) > 0 {
+		return base + "/drift"
+	}
+	return base + "/specs"
+}
+
+func formatSpecInspectLink(safeBase string, specID uuid.UUID) string {
+	if safeBase == "" || specID == uuid.Nil {
+		return ""
+	}
+	return fmt.Sprintf(" ([inspect](%s/specs/%s))", safeBase, specID.String())
 }

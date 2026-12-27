@@ -24,6 +24,9 @@ jobs:
           report-path: test-results/results.json
           suite: web-e2e
           command: npx playwright test --reporter=json
+          # External repos without Go pre-installed can pin a Linux release binary:
+          qctl-download-url: ${{ vars.QCTL_DOWNLOAD_URL }}
+          qctl-sha256: ${{ vars.QCTL_SHA256 }}
 ```
 
 ## How It Works

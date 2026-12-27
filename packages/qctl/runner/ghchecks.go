@@ -41,10 +41,7 @@ func BuildCheckRunPayload(cfg GitHubChecksConfig, resp *IngestRunResponse, obser
 
 	title, summary, text := FormatMarkdownSummary(resp, observations, cfg.DashboardURL)
 
-	var detailsURL string
-	if resp != nil && strings.TrimSpace(cfg.DashboardURL) != "" {
-		detailsURL = strings.TrimRight(strings.TrimSpace(cfg.DashboardURL), "/") + "/runs/" + resp.RunID.String()
-	}
+	detailsURL := buildDashboardDetailsURL(cfg.DashboardURL, resp)
 
 	summary = boundGitHubText(summary, maxGitHubCheckFieldChars, detailsURL)
 	text = boundGitHubText(text, maxGitHubCheckFieldChars, detailsURL)

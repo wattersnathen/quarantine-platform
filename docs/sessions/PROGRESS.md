@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 4 — Agentic Ecosystem, Go MCP Server & HITL Governance (`4C` Done — All Planned Phases `1A`–`4C` Complete!)
-- **Next Recommended Slice**: Post-Phase 4 Pilot Verification / Next Roadmap Planning (all slices `1A`–`4C` complete)
+- **Active Phase**: Phase 5 — Post-MVP Pilot Verification (`5A` Wiring & Dev-Stack Prep Complete; Live Sandbox Execution Next!)
+- **Next Recommended Slice**: `5A — Live Pilot Verification` (execute Steps 1–5 live against sandbox GitHub repo per `docs/pilot-runbook.md`)
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`
 
 ---
@@ -33,9 +33,36 @@
 - [x] **`4B` — Tenant-Scoped Go MCP Server & Agent Webhooks**: `/mcp` resources & tools reusing Go domain services + `WithTenantTx`, signed outbound webhooks with short-lived single-record agent tokens, negative agent-RBAC integration tests.
 - [x] **`4C` — Approvals Inbox + Phase 4 Checkpoint**: Next.js Approvals Inbox (diff-overlap evidence + audit trail), end-to-end agentic smoke test, Phase 4 checkpoint, and `docs/adr/004-agent-governance-and-mcp.md`.
 
+### Phase 5 — Live Sandbox Pilot Verification
+- [ ] **`5A` — Live Pilot Verification**: Prove end-to-end MVP (Steps 1–5) against a real sandbox GitHub repo running Playwright in GitHub Actions connected to local Docker Compose Postgres/MinIO + Go API + Next.js Web UI. *(Pre-pilot wiring & dev-stack fixes landed via `bugfix/5a-pilot-wiring-and-devstack`; live sandbox execution next.)*
+
 ---
 
 ## Last Session Handoff
+- **Date**: 2026-12-26
+- **Completed (`5A` Prep — `bugfix/5a-pilot-wiring-and-devstack`)**:
+  - Audited the local dev stack, CI wrappers, and Tier 1 Playwright reporter ahead of the live sandbox pilot and resolved 4 isolated pre-pilot wiring gaps on `bugfix/5a-pilot-wiring-and-devstack`:
+    1. **`@quarantine/playwright-reporter`** (`packages/playwright-reporter/src/skip.ts`, `reporter.ts`, `tests/reporter.test.ts`):
+       - Updated `withQuarantineSkip` to bypass discovery-time skip manifest fetch/injection when `options.skipManifest === false`, `QUARANTINE_SKIP_MANIFEST=false|0|no`, or `QUARANTINE_RUN_TYPE` is a deliberate rerun (`quarantine_rerun`, `burn_in`, `diagnose`) so Heartbeat/Burn-In/Diagnose runs always execute quarantined specs.
+       - Updated `resolvePRNumber` to auto-detect `pr_number` from `GITHUB_REF` (`^refs/pull/(\d+)/`) with strict positive `int32` validation when `options.prNumber` and `QUARANTINE_PR_NUMBER` are unset, enabling Step 4 `ProposalEvaluateWorker` on Tier 1 PR runs.
+    2. **`qctl` & `packages/gha-action`** (`packages/qctl/runner/ghchecks.go`, `summary.go`, `ghchecks_test.go`, `cmd/qctl/main.go`, `packages/gha-action/action.yml`, `README.md`):
+       - Replaced broken `/runs/{run_id}` Check Run deep links with real Next.js routes (`/specs/{test_spec_id}` for single blocking failure, `/drift` for drift-only runs, `/specs` otherwise, plus per-spec `([inspect](.../specs/{id}))` links) with strict `sanitizeDashboardBaseURL` validation (HTTPS or loopback HTTP only, rejecting userinfo, queries, fragments, empty hosts, and Markdown/HTML metacharacters).
+       - Added `--github-head-sha` / `QUARANTINE_GITHUB_HEAD_SHA` (`github-head-sha` defaulting to `${{ github.event.pull_request.head.sha || github.sha }}`) so Check Runs attach cleanly to PR head commits while `/ingest/runs` retains `GITHUB_SHA`.
+       - Added optional pinned HTTPS binary download inputs (`qctl-download-url` + `qctl-sha256`) to `packages/gha-action/action.yml` with `--proto '=https' --proto-redir '=https' --tlsv1.2`, `--` option terminator, `mktemp` staging, and `sha256sum -c -` verification with failure cleanup.
+    3. **Local Dev Stack & Packaging** (`infra/docker-compose.yml`, `Makefile`, `apps/api/.env.example`):
+       - Added `minio-init` one-shot container (`profiles: ["storage"]`) to idempotently create the `quarantine-artifacts` bucket on fresh MinIO volumes (using exec-form entrypoint and `$$`-escaped container vars).
+       - Added `up-storage`, `build-qctl-linux`, and `pack-reporter` targets to `Makefile` (and updated `down` to include `--profile storage`).
+       - Added `apps/api/.env.example` documenting Postgres `app_user`, Clerk JWKS/Issuer, AES-256-GCM integration encryption key, MinIO `ARTIFACT_S3_PUBLIC_ENDPOINT`, optional `GEMINI_API_KEY`, Mode A single-org-pinned GitHub PATs, and Mode B GitHub App credentials.
+    4. **Pilot Runbook** (`docs/pilot-runbook.md`):
+       - Authored end-to-end live pilot guide covering safe `cloudflared` dual-tunnel setup (API + MinIO), safe `GEMINI_API_KEY` setup & unconfigured fallback, Mode A (single-org-pinned PAT + repo webhook with `path_prefixes: ["tests"]`), Mode B (future GitHub App multi-tenant validation), sandbox repo packaging, all 5 verification steps, and post-pilot cleanup.
+  - Executed fresh read-only `Adversarial PR Auditor` review across all 8 domains and resolved all 5 confirmed findings (1 HIGH: Docker Compose `$$`-escaping in `minio-init`; 3 MEDIUM: `curl` `--` + `--proto-redir '=https'` + `mktemp` cleanup in `action.yml`, stricter `sanitizeDashboardBaseURL` host/query/fragment/metacharacter checks + regression tests, real-newline `GITHUB_APP_PRIVATE_KEY="$(cat ...)"` in runbook/`.env.example`; 1 LOW: Mode B per-tenant webhook URL vs `GITHUB_WEBHOOK_SECRET` note).
+  - Verified `gofmt -l .`, `go vet ./...`, `docker compose --profile storage config`, `go test -race -count=1 ./...` (all 16 Go packages), `make build-qctl-linux`, and `make test-reporter` (13/13 unit + live Playwright E2E) 100% green.
+- **Gotchas / Edge Cases Discovered**:
+  - **Docker Compose single-`$` interpolation in inline `entrypoint:` scripts**: Unescaped `$VAR` / `$((...))` inside `docker-compose.yml` is interpolated from the *host* environment before the container launches, turning unset container vars into empty strings. Always double-escape container shell variables (`$$VAR`, `$$((...))`) and validate with `docker compose --profile storage config`.
+  - **GitHub App PEM newline handling**: `apps/api/cmd/server/main.go` feeds `GITHUB_APP_PRIVATE_KEY` directly to `encoding/pem.Decode` without unescaping literal `\n`; load real multiline PEM content via `$(cat /path/to/app.private-key.pem)` rather than `\n`-escaped single-line strings.
+- **Next Session Prompt Suggestion**: *"Merge PR for `bugfix/5a-pilot-wiring-and-devstack`, then start a fresh session to execute `5A — Live Pilot Verification` (Steps 1–5) following `docs/pilot-runbook.md` against a new sandbox GitHub repo."*
+
+### Previous Session (`4C`) Summary
 - **Date**: 2026-12-26
 - **Completed (`4C` — Approvals Inbox + Phase 4 Checkpoint)**:
   - Added typed Approvals & Agent Delivery contracts (`ApprovalRequest`, `ApprovalEvidencePayload`, `EvaluatedPRDiffEvidence`, `SemanticCheckEvidence`, `DecideApprovalResponse`, `AgentWebhookDelivery`) to `apps/web/src/lib/types.ts` and client methods (`listApprovals`, `listApprovalsByQuarantine`, `decideApprovalRequest`, `listAgentDeliveriesByQuarantine`) to `apps/web/src/lib/api-client.ts`.

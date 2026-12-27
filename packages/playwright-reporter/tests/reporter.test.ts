@@ -859,3 +859,162 @@ test('regression: artifact upload circuit-breaks on 503, rejects symlinks, and n
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('withQuarantineSkip bypasses skip manifest on QUARANTINE_SKIP_MANIFEST=false and deliberate rerun types', () => {
+  const manifest: ManifestResponse = {
+    repo_id: 'repo-1',
+    repo_github_full_name: 'acme/web',
+    manifest_version: 'mv1_bypass',
+    generated_at: '2026-12-26T00:00:00Z',
+    items: [
+      {
+        quarantine_record_id: 'qr-1',
+        test_spec_id: 'sp-1',
+        test_key: 'tk-1',
+        suite: 'web-e2e',
+        file_path: 'flaky.spec.ts',
+        describe_hierarchy: ['Checkout'],
+        test_title: 'flaky submit',
+        canonical_name: 'Checkout > flaky submit',
+        variant_key: 'chromium',
+        current_state: 'QUARANTINED',
+        enforcement_mode: 'skip',
+      },
+    ],
+  };
+
+  const baseCfg: PlaywrightConfigLike = {
+    projects: [{ name: 'chromium' }],
+    reporter: [['@quarantine/playwright-reporter', {}]],
+  };
+
+  const prevSkip = process.env.QUARANTINE_SKIP_MANIFEST;
+  const prevRunType = process.env.QUARANTINE_RUN_TYPE;
+  try {
+    // 1. Explicit option skipManifest=false bypasses manifest injection.
+    delete process.env.QUARANTINE_SKIP_MANIFEST;
+    delete process.env.QUARANTINE_RUN_TYPE;
+    const optBypassed = withQuarantineSkip(baseCfg, { manifest, suite: 'web-e2e', skipManifest: false });
+    assert.equal(optBypassed.projects?.[0]?.grepInvert, undefined);
+
+    // 2. Env QUARANTINE_SKIP_MANIFEST=false / 0 bypasses manifest injection.
+    for (const val of ['false', 'FALSE', '0', 'no']) {
+      process.env.QUARANTINE_SKIP_MANIFEST = val;
+      const envBypassed = withQuarantineSkip(baseCfg, { manifest, suite: 'web-e2e' });
+      assert.equal(envBypassed.projects?.[0]?.grepInvert, undefined, `expected bypass for QUARANTINE_SKIP_MANIFEST=${val}`);
+    }
+    delete process.env.QUARANTINE_SKIP_MANIFEST;
+
+    // 3. Deliberate rerun types (quarantine_rerun, burn_in, diagnose) MUST execute quarantined specs.
+    for (const rt of ['quarantine_rerun', 'burn_in', 'diagnose']) {
+      process.env.QUARANTINE_RUN_TYPE = rt;
+      const rerunBypassed = withQuarantineSkip(baseCfg, { manifest, suite: 'web-e2e' });
+      assert.equal(rerunBypassed.projects?.[0]?.grepInvert, undefined, `expected bypass for QUARANTINE_RUN_TYPE=${rt}`);
+    }
+
+    // 4. Normal CI run still applies discovery-time skip exclusion.
+    process.env.QUARANTINE_RUN_TYPE = 'ci';
+    const applied = withQuarantineSkip(baseCfg, { manifest, suite: 'web-e2e' });
+    assert.ok(applied.projects?.[0]?.grepInvert instanceof RegExp);
+  } finally {
+    if (prevSkip === undefined) delete process.env.QUARANTINE_SKIP_MANIFEST;
+    else process.env.QUARANTINE_SKIP_MANIFEST = prevSkip;
+    if (prevRunType === undefined) delete process.env.QUARANTINE_RUN_TYPE;
+    else process.env.QUARANTINE_RUN_TYPE = prevRunType;
+  }
+});
+
+test('QuarantinePlaywrightReporter auto-detects pr_number from GITHUB_REF when QUARANTINE_PR_NUMBER is unset', async () => {
+  const capturedPRs: Array<number | undefined> = [];
+  const apiStub = await startLocalServer(async (req, res) => {
+    const raw = (await readBody(req)).toString('utf8');
+    if (req.url === '/api/v1/ingest/runs') {
+      const parsed = JSON.parse(raw) as IngestRunRequest;
+      capturedPRs.push(parsed.pr_number);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          run_id: 'run-pr-detect',
+          repo_id: parsed.repo_id,
+          repo_github_full_name: 'acme/web',
+          ci_verdict: 'pass',
+          manifest_version: null,
+          policy_overrides_active: { non_default_keys: [] },
+          summary: {
+            total: 1,
+            passed: 1,
+            skipped: 0,
+            skipped_by_manifest: 0,
+            quarantined_known: 0,
+            quarantined_drift: 0,
+            unquarantined_failures: 0,
+            regression_escalated_failures: 0,
+            run_errors: 0,
+          },
+          results: [],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const runOnce = async () => {
+    const reporter = new QuarantinePlaywrightReporter({
+      apiUrl: apiStub.url,
+      apiKey: 'qtk_live_pr_detect',
+      repoId: 'repo-1',
+      allowInsecureLoopback: true,
+      uploadArtifacts: false,
+      consoleOutput: false,
+    });
+    reporter.onBegin(
+      { version: '1.66.1', rootDir: '/tmp', projects: [{ name: 'chromium', testDir: '/tmp' }], grep: /.*/ } as unknown as FullConfig,
+      {} as Suite,
+    );
+    reporter.onTestEnd(
+      {
+        id: 't-pr-1',
+        title: 'passes',
+        expectedStatus: 'passed',
+        location: { file: '/tmp/a.spec.ts', line: 1, column: 1 },
+        tags: [],
+        annotations: [],
+        repeatEachIndex: 0,
+        titlePath: () => ['chromium', 'a.spec.ts', 'passes'],
+        outcome: () => 'expected',
+        parent: { project: () => ({ name: 'chromium', testDir: '/tmp' }) },
+      } as unknown as TestCase,
+      { status: 'passed', duration: 10, attachments: [], errors: [] } as unknown as TestResult,
+    );
+    await reporter.onEnd({ status: 'passed' } as FullResult);
+  };
+
+  const prevPR = process.env.QUARANTINE_PR_NUMBER;
+  const prevRef = process.env.GITHUB_REF;
+  try {
+    // 1. Detects PR number from GITHUB_REF=refs/pull/42/merge.
+    delete process.env.QUARANTINE_PR_NUMBER;
+    process.env.GITHUB_REF = 'refs/pull/42/merge';
+    await runOnce();
+
+    // 2. Explicit QUARANTINE_PR_NUMBER takes precedence over GITHUB_REF.
+    process.env.QUARANTINE_PR_NUMBER = '99';
+    process.env.GITHUB_REF = 'refs/pull/42/merge';
+    await runOnce();
+
+    // 3. Non-PR ref (refs/heads/main) omits pr_number.
+    delete process.env.QUARANTINE_PR_NUMBER;
+    process.env.GITHUB_REF = 'refs/heads/main';
+    await runOnce();
+
+    assert.deepEqual(capturedPRs, [42, 99, undefined]);
+  } finally {
+    if (prevPR === undefined) delete process.env.QUARANTINE_PR_NUMBER;
+    else process.env.QUARANTINE_PR_NUMBER = prevPR;
+    if (prevRef === undefined) delete process.env.GITHUB_REF;
+    else process.env.GITHUB_REF = prevRef;
+    await apiStub.close();
+  }
+});

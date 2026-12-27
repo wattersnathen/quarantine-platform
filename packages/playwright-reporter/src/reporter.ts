@@ -530,14 +530,32 @@ function resolveRunType(opt?: RunType): RunType {
   return 'ci';
 }
 
+const MAX_INT32 = 2147483647;
+const PR_REF_REGEX = /^refs\/pull\/(\d+)\//;
+const STRICT_DIGITS_REGEX = /^\d+$/;
+
+function parsePositiveInt32(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!STRICT_DIGITS_REGEX.test(trimmed)) return undefined;
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(n) || n <= 0 || n > MAX_INT32) return undefined;
+  return n;
+}
+
 function resolvePRNumber(opt?: number): number | undefined {
-  if (typeof opt === 'number' && Number.isInteger(opt) && opt > 0) {
+  if (typeof opt === 'number' && Number.isInteger(opt) && opt > 0 && opt <= MAX_INT32) {
     return opt;
   }
-  const raw = (process.env.QUARANTINE_PR_NUMBER ?? '').trim();
-  if (!raw) return undefined;
-  const n = Number.parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : undefined;
+  const envPR = parsePositiveInt32(process.env.QUARANTINE_PR_NUMBER ?? '');
+  if (envPR !== undefined) {
+    return envPR;
+  }
+  const ghRef = (process.env.GITHUB_REF ?? '').trim();
+  const match = PR_REF_REGEX.exec(ghRef);
+  if (match && match[1]) {
+    return parsePositiveInt32(match[1]);
+  }
+  return undefined;
 }
 
 async function runWithConcurrency<T>(

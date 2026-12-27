@@ -94,6 +94,7 @@ func runCmd(args []string) int {
 	ghChecksEnabled := fs.Bool("github-checks", envBoolOrDefault("QUARANTINE_GITHUB_CHECKS", false), "Publish GitHub Check Run with blocking annotations and collapsed masked flakes")
 	ghToken := fs.String("github-token", "", "GitHub App installation token or GITHUB_TOKEN for Check Runs (env: QUARANTINE_GITHUB_TOKEN / GITHUB_TOKEN)")
 	ghRepo := fs.String("github-repo", envOrDefault("QUARANTINE_GITHUB_REPO", os.Getenv("GITHUB_REPOSITORY")), "GitHub repository in owner/repo format")
+	ghHeadSHA := fs.String("github-head-sha", envOrDefault("QUARANTINE_GITHUB_HEAD_SHA", ""), "Optional commit SHA for GitHub Check Run attachment (defaults to --commit-sha; env: QUARANTINE_GITHUB_HEAD_SHA)")
 	ghAPIURL := fs.String("github-api-url", envOrDefault("GITHUB_API_URL", runner.DefaultGitHubAPIURL), "GitHub REST API base URL")
 	ghCheckName := fs.String("github-check-name", envOrDefault("QUARANTINE_GITHUB_CHECK_NAME", runner.DefaultCheckName), "GitHub Check Run name")
 	dashboardURL := fs.String("dashboard-url", envOrDefault("QUARANTINE_DASHBOARD_URL", ""), "Optional Quarantine Platform Web UI base URL for deep links")
@@ -160,6 +161,11 @@ func runCmd(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	resolvedGHHeadSHA := strings.TrimSpace(*ghHeadSHA)
+	if resolvedGHHeadSHA == "" {
+		resolvedGHHeadSHA = *commitSHA
+	}
+
 	outcome, err := runner.Execute(ctx, runner.Config{
 		APIURL:            *apiURL,
 		APIKey:            resolvedAPIKey,
@@ -187,7 +193,7 @@ func runCmd(args []string) int {
 			APIURL:       *ghAPIURL,
 			Token:        resolvedGHToken,
 			Repository:   *ghRepo,
-			HeadSHA:      *commitSHA,
+			HeadSHA:      resolvedGHHeadSHA,
 			CheckName:    *ghCheckName,
 			DashboardURL: *dashboardURL,
 		},
