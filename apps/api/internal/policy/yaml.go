@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"regexp"
 	"strings"
@@ -252,7 +253,7 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 		return fmt.Errorf("config_revision exceeds maximum length of %d characters", MaxRevisionBytes)
 	}
 	if !allowOrgHardLimits {
-		if ov.HardMaxSLADays != nil || ov.HardMaxQuarantinedSpecsCap != nil || ov.HardMaxStaleRetireDays != nil {
+		if ov.HardMaxSLADays != nil || ov.HardMaxQuarantinedSpecsCap != nil || ov.HardMaxStaleRetireDays != nil || ov.HardMaxDailyAgentTokens != nil {
 			return errors.New("hard_max_* ceilings can only be set on org_policy, not repo_config")
 		}
 	}
@@ -264,6 +265,12 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 	}
 	if ov.HardMaxStaleRetireDays != nil && (*ov.HardMaxStaleRetireDays < MinStaleSpecRetireDays || *ov.HardMaxStaleRetireDays > MaxStaleSpecRetireDays) {
 		return fmt.Errorf("hard_max_stale_retire_days must be between %d and %d", MinStaleSpecRetireDays, MaxStaleSpecRetireDays)
+	}
+	if ov.HardMaxDailyAgentTokens != nil && (*ov.HardMaxDailyAgentTokens < MinMCPDailyResponseTokenCeiling || *ov.HardMaxDailyAgentTokens > MaxMCPDailyResponseTokenCeiling) {
+		return fmt.Errorf("hard_max_daily_agent_tokens must be between %d and %d", MinMCPDailyResponseTokenCeiling, MaxMCPDailyResponseTokenCeiling)
+	}
+	if ov.AIDailyCostCapUSD != nil && (math.IsNaN(*ov.AIDailyCostCapUSD) || math.IsInf(*ov.AIDailyCostCapUSD, 0)) {
+		return errors.New("ai_daily_cost_cap_usd must be a finite number")
 	}
 	if ov.DefaultEnforcementMode != nil {
 		m := strings.TrimSpace(*ov.DefaultEnforcementMode)

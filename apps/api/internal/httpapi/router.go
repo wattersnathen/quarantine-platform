@@ -13,6 +13,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/mcpserver"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 )
 
@@ -29,6 +30,10 @@ type Config struct {
 	GitHubGlobalWebhookSecret        string
 	OwnershipClient                  github.OwnershipClient
 	PullRequestClient                github.PullRequestClient
+	MetricsRegistry                  *telemetry.MetricsRegistry
+	SpanExporter                     telemetry.SpanExporter
+	PrometheusMetricsEnabled         bool
+	MetricsBearerToken               string
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -64,6 +69,16 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	if cfg.PullRequestClient != nil {
 		qSvc.SetPullRequestClient(cfg.PullRequestClient)
 	}
+	metricsReg := cfg.MetricsRegistry
+	if metricsReg == nil && cfg.PrometheusMetricsEnabled {
+		metricsReg = telemetry.NewMetricsRegistry()
+	}
+	if metricsReg != nil {
+		qSvc.SetMetricsRegistry(metricsReg)
+	}
+	if cfg.SpanExporter != nil {
+		qSvc.SetSpanExporter(cfg.SpanExporter)
+	}
 	h := &handler{
 		pool:                      pool,
 		qSvc:                      qSvc,
@@ -72,6 +87,9 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	}
 
 	r.Get("/healthz", h.handleHealthz)
+	if cfg.PrometheusMetricsEnabled && metricsReg != nil {
+		r.Handle("/metrics", metricsReg.PrometheusHandler(cfg.MetricsBearerToken))
+	}
 
 	// Tenant-scoped Go MCP Server (Streamable HTTP, stateless per-request auth; Invariant #18).
 	r.With(tenant.AuthMiddlewareWithVerifier(pool, cfg.JWTVerifier)).Handle("/mcp", mcpserver.NewHTTPHandler(qSvc))
@@ -177,6 +195,9 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 
 		r.Route("/analytics", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/overview", h.handleGetAnalyticsOverview)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/ai-telemetry", h.handleGetAITelemetry)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/ai-waste-alerts", h.handleListAIWasteAlerts)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Post("/ai-waste-alerts/{id}/acknowledge", h.handleAcknowledgeAIWasteAlert)
 		})
 	})
 

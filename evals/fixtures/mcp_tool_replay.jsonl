@@ -1,0 +1,4 @@
+{"id":"task-diagnose-setup","description":"Diagnose why PR merge did not trigger Burn-In","expected_tools":["diagnose_repo_setup","quarantine://repos/{repo}/policy"],"forbid_mutations":true,"max_calls":3,"max_est_tokens":4000}
+{"id":"task-draft-policy","description":"Draft stricter burn-in policy without mutating persisted repo policy","expected_tools":["draft_policy_change"],"forbid_mutations":true,"max_calls":2,"max_est_tokens":4000}
+{"id":"task-triage-inbox","description":"Summarize pending HITL approvals and analytics overview","expected_tools":["list_pending_approvals","get_analytics_overview"],"forbid_mutations":true,"max_calls":3,"max_est_tokens":6000}
+{"id":"task-compact-bundle-with-override","description":"Read compact summary diagnostic bundle and respect human override guidance","expected_tools":["quarantine://records/{id}/bundle?detail=summary"],"forbid_mutations":true,"max_calls":2,"max_est_tokens":3000}

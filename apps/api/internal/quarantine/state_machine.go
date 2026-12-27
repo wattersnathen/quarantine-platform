@@ -55,6 +55,8 @@ var (
 	ErrApprovalRequestExpired        = errors.New("approval request has expired")
 	ErrInvalidApprovalDecision       = errors.New("invalid approval decision (must be approve or reject)")
 	ErrInvalidApprovalRequestType    = errors.New("invalid approval request_type (must be QUARANTINE_PROPOSAL or UNQUARANTINE_PROPOSAL)")
+	ErrWasteAlertAlreadyResolved     = errors.New("waste alert is already acknowledged or resolved")
+	ErrMCPRateLimited                = errors.New("MCP per-record rate limit exceeded without state progress")
 	ErrNotFound                      = errors.New("resource not found")
 )
 

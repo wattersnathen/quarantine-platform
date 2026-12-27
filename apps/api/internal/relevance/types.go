@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 )
 
 // DefaultSemanticUnrelatedConfidence is the minimum confidence floor required from a
@@ -41,6 +43,7 @@ type RelevanceError struct {
 	Retryable  bool
 	Message    string
 	Err        error
+	Usage      telemetry.LLMUsage
 }
 
 func (e *RelevanceError) Error() string {
@@ -108,10 +111,12 @@ type RelevanceInput struct {
 
 // RelevanceVerdict is the structured JSON output returned by a RelevanceJudge.
 type RelevanceVerdict struct {
-	Verdict    SemanticVerdict `json:"verdict"`
-	Confidence float64         `json:"confidence"`
-	Summary    string          `json:"summary"`
-	Model      string          `json:"model"`
+	Verdict        SemanticVerdict    `json:"verdict"`
+	Confidence     float64            `json:"confidence"`
+	Summary        string             `json:"summary"`
+	Model          string             `json:"model"`
+	Usage          telemetry.LLMUsage `json:"usage,omitempty"`
+	RawSchemaValid *bool              `json:"raw_schema_valid,omitempty"`
 }
 
 // DeterministicOverlapResult captures the exact, auditable proof from the pure-Go

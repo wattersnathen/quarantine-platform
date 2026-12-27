@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 )
 
 const (
@@ -191,6 +193,7 @@ STRICT RULES:
 
 	userPrompt := "Compare the observed_failure against baseline_signatures in the untrusted EVIDENCE_JSON below.\n\n<EVIDENCE_JSON>\n" +
 		string(evidenceJSON) + "\n</EVIDENCE_JSON>"
+	promptVersion := telemetry.PromptVersionHash("drift_judge_v1", systemInstruction)
 
 	payload := map[string]any{
 		"system_instruction": map[string]any{
@@ -228,7 +231,9 @@ STRICT RULES:
 		},
 	}
 
+	startedAt := time.Now()
 	respBody, err := c.doJSON(ctx, endpoint, payload)
+	latencyMs := int(time.Since(startedAt).Milliseconds())
 	if err != nil {
 		return JudgeVerdict{}, err
 	}
@@ -241,45 +246,88 @@ STRICT RULES:
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata *struct {
+			PromptTokenCount        int `json:"promptTokenCount"`
+			CachedContentTokenCount int `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+			TotalTokenCount         int `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return JudgeVerdict{}, &ClassifyError{Retryable: true, Message: "failed to decode Gemini generateContent response", Err: err}
+		return JudgeVerdict{}, &ClassifyError{StatusCode: http.StatusOK, Retryable: true, Message: "failed to decode Gemini generateContent response", Err: err}
 	}
+
+	usage := telemetry.LLMUsage{
+		Provider:      "gemini",
+		Model:         c.judgeModel,
+		PromptVersion: promptVersion,
+		LatencyMs:     latencyMs,
+		HTTPStatus:    http.StatusOK,
+		UsageReported: parsed.UsageMetadata != nil,
+	}
+	if parsed.UsageMetadata != nil {
+		usage.InputTokens = parsed.UsageMetadata.PromptTokenCount
+		usage.CachedInputTokens = parsed.UsageMetadata.CachedContentTokenCount
+		usage.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount
+		usage.ThinkingTokens = parsed.UsageMetadata.ThoughtsTokenCount
+		usage.TotalTokens = parsed.UsageMetadata.TotalTokenCount
+	}
+	usage = usage.Normalize()
+
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
-		return JudgeVerdict{}, &ClassifyError{Retryable: true, Message: "Gemini returned empty candidates"}
+		return JudgeVerdict{}, &ClassifyError{StatusCode: http.StatusOK, Retryable: true, Message: "Gemini returned empty candidates", Usage: usage}
 	}
 
 	rawJSON := strings.TrimSpace(parsed.Candidates[0].Content.Parts[0].Text)
 	var out struct {
-		Verdict     string  `json:"verdict"`
-		Confidence  float64 `json:"confidence"`
-		DiffSummary string  `json:"diff_summary"`
+		Verdict     *string  `json:"verdict"`
+		Confidence  *float64 `json:"confidence"`
+		DiffSummary *string  `json:"diff_summary"`
 	}
 	if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
-		return JudgeVerdict{}, &ClassifyError{Retryable: true, Message: "Gemini returned malformed verdict JSON", Err: err}
+		return JudgeVerdict{}, &ClassifyError{StatusCode: http.StatusOK, Retryable: true, Message: "Gemini returned malformed verdict JSON", Err: err, Usage: usage}
 	}
 
-	verdict := Verdict(strings.ToUpper(strings.TrimSpace(out.Verdict)))
+	// Capture strict pre-normalization schema validity for Layer 2 eval scorecards before
+	// applying production fallback defaults.
+	rawVerdict := Verdict("")
+	if out.Verdict != nil {
+		rawVerdict = Verdict(strings.ToUpper(strings.TrimSpace(*out.Verdict)))
+	}
+	rawSchemaValid := out.Verdict != nil && ValidVerdict(rawVerdict) &&
+		out.Confidence != nil && *out.Confidence >= 0 && *out.Confidence <= 1 &&
+		out.DiffSummary != nil && strings.TrimSpace(*out.DiffSummary) != ""
+
+	verdict := rawVerdict
 	if !ValidVerdict(verdict) {
 		verdict = VerdictUncertain
 	}
-	conf := out.Confidence
+	conf := 0.0
+	if out.Confidence != nil {
+		conf = *out.Confidence
+	}
 	if conf < 0 {
 		conf = 0
 	}
 	if conf > 1 {
 		conf = 1
 	}
-	summary := truncateUTF8(strings.TrimSpace(out.DiffSummary), 2000)
+	summary := ""
+	if out.DiffSummary != nil {
+		summary = truncateUTF8(strings.TrimSpace(*out.DiffSummary), 2000)
+	}
 	if summary == "" {
 		summary = "Stage 2 similarity check completed."
 	}
 
 	return JudgeVerdict{
-		Verdict:     verdict,
-		Confidence:  conf,
-		DiffSummary: summary,
-		Model:       c.judgeModel,
+		Verdict:        verdict,
+		Confidence:     conf,
+		DiffSummary:    summary,
+		Model:          c.judgeModel,
+		Usage:          usage,
+		RawSchemaValid: &rawSchemaValid,
 	}, nil
 }
 

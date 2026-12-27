@@ -66,6 +66,49 @@ type AgentWebhookDelivery struct {
 	UpdatedAt          time.Time   `json:"updated_at"`
 }
 
+type AiWasteAlert struct {
+	ID                 uuid.UUID   `json:"id"`
+	OrgID              uuid.UUID   `json:"org_id"`
+	RepoID             *uuid.UUID  `json:"repo_id"`
+	QuarantineRecordID *uuid.UUID  `json:"quarantine_record_id"`
+	DetectorType       string      `json:"detector_type"`
+	Severity           string      `json:"severity"`
+	DedupeKey          string      `json:"dedupe_key"`
+	Status             string      `json:"status"`
+	Title              string      `json:"title"`
+	Summary            string      `json:"summary"`
+	RecommendedAction  string      `json:"recommended_action"`
+	Metadata           []byte      `json:"metadata"`
+	AcknowledgedByUser pgtype.Text `json:"acknowledged_by_user"`
+	AcknowledgedAt     *time.Time  `json:"acknowledged_at"`
+	ResolvedAt         *time.Time  `json:"resolved_at"`
+	CreatedAt          time.Time   `json:"created_at"`
+	UpdatedAt          time.Time   `json:"updated_at"`
+}
+
+type AnalyticsDailyAiMetric struct {
+	OrgID                      uuid.UUID   `json:"org_id"`
+	RepoBucketID               uuid.UUID   `json:"repo_bucket_id"`
+	RepoID                     *uuid.UUID  `json:"repo_id"`
+	BucketDate                 pgtype.Date `json:"bucket_date"`
+	LlmRequestsTotal           int32       `json:"llm_requests_total"`
+	LlmErrorsTotal             int32       `json:"llm_errors_total"`
+	LlmCircuitBrokenTotal      int32       `json:"llm_circuit_broken_total"`
+	LlmInputTokens             int64       `json:"llm_input_tokens"`
+	LlmCachedInputTokens       int64       `json:"llm_cached_input_tokens"`
+	LlmOutputTokens            int64       `json:"llm_output_tokens"`
+	LlmThinkingTokens          int64       `json:"llm_thinking_tokens"`
+	LlmTotalTokens             int64       `json:"llm_total_tokens"`
+	LlmEstimatedCostUsdMicros  int64       `json:"llm_estimated_cost_usd_micros"`
+	McpCallsTotal              int32       `json:"mcp_calls_total"`
+	McpErrorsTotal             int32       `json:"mcp_errors_total"`
+	McpRateLimitedTotal        int32       `json:"mcp_rate_limited_total"`
+	McpProductiveTransitions   int32       `json:"mcp_productive_transitions"`
+	McpEstimatedResponseTokens int64       `json:"mcp_estimated_response_tokens"`
+	CreatedAt                  time.Time   `json:"created_at"`
+	UpdatedAt                  time.Time   `json:"updated_at"`
+}
+
 type AnalyticsDailyRepoMetric struct {
 	OrgID                          uuid.UUID   `json:"org_id"`
 	RepoID                         uuid.UUID   `json:"repo_id"`
@@ -228,6 +271,56 @@ type IntegrationConfig struct {
 	Enabled              bool      `json:"enabled"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
+}
+
+type LlmUsageEvent struct {
+	ID                     uuid.UUID     `json:"id"`
+	OrgID                  uuid.UUID     `json:"org_id"`
+	RepoID                 *uuid.UUID    `json:"repo_id"`
+	QuarantineRecordID     *uuid.UUID    `json:"quarantine_record_id"`
+	Provider               string        `json:"provider"`
+	Model                  string        `json:"model"`
+	PromptVersion          string        `json:"prompt_version"`
+	Operation              string        `json:"operation"`
+	InputTokens            int32         `json:"input_tokens"`
+	CachedInputTokens      int32         `json:"cached_input_tokens"`
+	OutputTokens           int32         `json:"output_tokens"`
+	ThinkingTokens         int32         `json:"thinking_tokens"`
+	TotalTokens            int32         `json:"total_tokens"`
+	LatencyMs              int32         `json:"latency_ms"`
+	HttpStatus             int32         `json:"http_status"`
+	RetryAttempt           int32         `json:"retry_attempt"`
+	EstimatedCostUsdMicros int64         `json:"estimated_cost_usd_micros"`
+	OutcomeVerdict         string        `json:"outcome_verdict"`
+	Confidence             pgtype.Float8 `json:"confidence"`
+	ErrorCode              string        `json:"error_code"`
+	CircuitBroken          bool          `json:"circuit_broken"`
+	CreatedAt              time.Time     `json:"created_at"`
+}
+
+type McpToolInvocation struct {
+	ID                      uuid.UUID   `json:"id"`
+	OrgID                   uuid.UUID   `json:"org_id"`
+	RepoID                  *uuid.UUID  `json:"repo_id"`
+	QuarantineRecordID      *uuid.UUID  `json:"quarantine_record_id"`
+	ActorID                 string      `json:"actor_id"`
+	ActorType               string      `json:"actor_type"`
+	ApiKeyID                *uuid.UUID  `json:"api_key_id"`
+	AgentScopedTokenID      *uuid.UUID  `json:"agent_scoped_token_id"`
+	ClientName              string      `json:"client_name"`
+	ClientVersion           string      `json:"client_version"`
+	Method                  string      `json:"method"`
+	TargetName              string      `json:"target_name"`
+	DetailLevel             string      `json:"detail_level"`
+	RequestBytes            int32       `json:"request_bytes"`
+	ResponseBytes           int32       `json:"response_bytes"`
+	EstimatedResponseTokens int32       `json:"estimated_response_tokens"`
+	LatencyMs               int32       `json:"latency_ms"`
+	Status                  string      `json:"status"`
+	ErrorCode               string      `json:"error_code"`
+	ProductiveTransition    bool        `json:"productive_transition"`
+	AdvisoryAgentTokensUsed pgtype.Int4 `json:"advisory_agent_tokens_used"`
+	CreatedAt               time.Time   `json:"created_at"`
 }
 
 type OrgGithubInstallation struct {

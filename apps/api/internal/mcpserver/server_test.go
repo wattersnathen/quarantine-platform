@@ -35,19 +35,44 @@ func TestParseRepoActiveURI(t *testing.T) {
 	}
 }
 
+func TestParseRepoPolicyURI(t *testing.T) {
+	id := uuid.New()
+	got, ok := parseRepoPolicyURI("quarantine://repos/" + id.String() + "/policy")
+	if !ok || got != id.String() {
+		t.Fatalf("expected UUID %s, got (%q, %v)", id, got, ok)
+	}
+	got, ok = parseRepoPolicyURI("quarantine://repos/acme%2Fweb/policy")
+	if !ok || got != "acme/web" {
+		t.Fatalf("expected acme/web, got (%q, %v)", got, ok)
+	}
+	if _, ok := parseRepoPolicyURI("quarantine://repos/acme%2Fweb/active"); ok {
+		t.Fatalf("expected active URI to fail parseRepoPolicyURI")
+	}
+}
+
 func TestParseRecordBundleURI(t *testing.T) {
 	id := uuid.New()
-	got, ok := parseRecordBundleURI("quarantine://records/" + id.String() + "/bundle")
-	if !ok || got != id {
-		t.Fatalf("expected %s, got (%s, %v)", id, got, ok)
+	got, detail, ok := parseRecordBundleURIWithDetail("quarantine://records/" + id.String() + "/bundle")
+	if !ok || got != id || detail != "" {
+		t.Fatalf("expected (%s, '', true), got (%s, %q, %v)", id, got, detail, ok)
+	}
+	got, detail, ok = parseRecordBundleURIWithDetail("quarantine://records/" + id.String() + "/bundle?detail=summary")
+	if !ok || got != id || detail != "summary" {
+		t.Fatalf("expected (%s, 'summary', true), got (%s, %q, %v)", id, got, detail, ok)
+	}
+	got, detail, ok = parseRecordBundleURIWithDetail("quarantine://records/" + id.String() + "/bundle?detail=full")
+	if !ok || got != id || detail != "full" {
+		t.Fatalf("expected (%s, 'full', true), got (%s, %q, %v)", id, got, detail, ok)
 	}
 	for _, bad := range []string{
 		"quarantine://records/not-a-uuid/bundle",
 		"quarantine://records/" + uuid.Nil.String() + "/bundle",
 		"quarantine://records/" + id.String() + "/active",
+		"quarantine://records/" + id.String() + "/bundle?detail=raw",
+		"quarantine://records/" + id.String() + "/bundle?foo=bar",
 	} {
-		if _, ok := parseRecordBundleURI(bad); ok {
-			t.Fatalf("expected %q to fail parseRecordBundleURI", bad)
+		if _, _, ok := parseRecordBundleURIWithDetail(bad); ok {
+			t.Fatalf("expected %q to fail parseRecordBundleURIWithDetail", bad)
 		}
 	}
 }

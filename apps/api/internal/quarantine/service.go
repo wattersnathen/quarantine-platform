@@ -24,6 +24,7 @@ import (
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/ownership"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/secrets"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/tenant"
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
@@ -56,6 +57,9 @@ type Service struct {
 	artifactPresigner                artifacts.Presigner
 	integrationCipher                secrets.Cipher
 	allowInsecureIntegrationLoopback bool
+	telemetryMu                      sync.RWMutex
+	metrics                          *telemetry.MetricsRegistry
+	spanExporter                     telemetry.SpanExporter
 }
 
 // NewService creates a quarantine domain Service backed by the app_user pgxpool.
@@ -84,6 +88,34 @@ func (s *Service) jobInserter() JobInserter {
 	j := s.jobs
 	s.jobsMu.RUnlock()
 	return j
+}
+
+// SetMetricsRegistry attaches a low-cardinality Prometheus metrics registry.
+func (s *Service) SetMetricsRegistry(reg *telemetry.MetricsRegistry) {
+	s.telemetryMu.Lock()
+	s.metrics = reg
+	s.telemetryMu.Unlock()
+}
+
+func (s *Service) metricsRegistry() *telemetry.MetricsRegistry {
+	s.telemetryMu.RLock()
+	r := s.metrics
+	s.telemetryMu.RUnlock()
+	return r
+}
+
+// SetSpanExporter attaches an optional OTLP/HTTP span exporter.
+func (s *Service) SetSpanExporter(exp telemetry.SpanExporter) {
+	s.telemetryMu.Lock()
+	s.spanExporter = exp
+	s.telemetryMu.Unlock()
+}
+
+func (s *Service) spanExp() telemetry.SpanExporter {
+	s.telemetryMu.RLock()
+	e := s.spanExporter
+	s.telemetryMu.RUnlock()
+	return e
 }
 
 // FailureSignatureDTO is the API/domain representation of a stored Stage 1 signature.

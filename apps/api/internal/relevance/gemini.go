@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/telemetry"
 )
 
 const (
@@ -224,6 +225,7 @@ STRICT RULES:
 
 	userPrompt := "Evaluate whether trigger_pr_files are semantically related to the failing spec in the untrusted EVIDENCE_JSON below.\n\n<EVIDENCE_JSON>\n" +
 		string(evidenceJSON) + "\n</EVIDENCE_JSON>"
+	promptVersion := telemetry.PromptVersionHash("pr_relevance_v1", systemInstruction)
 
 	payload := map[string]any{
 		"system_instruction": map[string]any{
@@ -272,6 +274,7 @@ STRICT RULES:
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-goog-api-key", c.apiKey)
 
+	startedAt := time.Now()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return RelevanceVerdict{}, &RelevanceError{
@@ -283,8 +286,9 @@ STRICT RULES:
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGeminiResponseBytes))
+	latencyMs := int(time.Since(startedAt).Milliseconds())
 	if err != nil {
-		return RelevanceVerdict{}, &RelevanceError{Retryable: true, Message: "read Gemini relevance response", Err: err}
+		return RelevanceVerdict{}, &RelevanceError{StatusCode: resp.StatusCode, Retryable: true, Message: "read Gemini relevance response", Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
@@ -303,44 +307,85 @@ STRICT RULES:
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata *struct {
+			PromptTokenCount        int `json:"promptTokenCount"`
+			CachedContentTokenCount int `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+			TotalTokenCount         int `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return RelevanceVerdict{}, &RelevanceError{Retryable: true, Message: "decode Gemini relevance response", Err: err}
+		return RelevanceVerdict{}, &RelevanceError{StatusCode: http.StatusOK, Retryable: true, Message: "decode Gemini relevance response", Err: err}
 	}
+
+	usage := telemetry.LLMUsage{
+		Provider:      "gemini",
+		Model:         c.judgeModel,
+		PromptVersion: promptVersion,
+		LatencyMs:     latencyMs,
+		HTTPStatus:    http.StatusOK,
+		UsageReported: parsed.UsageMetadata != nil,
+	}
+	if parsed.UsageMetadata != nil {
+		usage.InputTokens = parsed.UsageMetadata.PromptTokenCount
+		usage.CachedInputTokens = parsed.UsageMetadata.CachedContentTokenCount
+		usage.OutputTokens = parsed.UsageMetadata.CandidatesTokenCount
+		usage.ThinkingTokens = parsed.UsageMetadata.ThoughtsTokenCount
+		usage.TotalTokens = parsed.UsageMetadata.TotalTokenCount
+	}
+	usage = usage.Normalize()
+
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
-		return RelevanceVerdict{}, &RelevanceError{Retryable: true, Message: "Gemini returned empty candidates"}
+		return RelevanceVerdict{}, &RelevanceError{StatusCode: http.StatusOK, Retryable: true, Message: "Gemini returned empty candidates", Usage: usage}
 	}
 
 	var out struct {
-		Verdict    string  `json:"verdict"`
-		Confidence float64 `json:"confidence"`
-		Summary    string  `json:"summary"`
+		Verdict    *string  `json:"verdict"`
+		Confidence *float64 `json:"confidence"`
+		Summary    *string  `json:"summary"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(parsed.Candidates[0].Content.Parts[0].Text)), &out); err != nil {
-		return RelevanceVerdict{}, &RelevanceError{Retryable: true, Message: "Gemini returned malformed relevance verdict JSON", Err: err}
+		return RelevanceVerdict{}, &RelevanceError{StatusCode: http.StatusOK, Retryable: true, Message: "Gemini returned malformed relevance verdict JSON", Err: err, Usage: usage}
 	}
 
-	verdict := SemanticVerdict(strings.ToUpper(strings.TrimSpace(out.Verdict)))
+	rawVerdict := SemanticVerdict("")
+	if out.Verdict != nil {
+		rawVerdict = SemanticVerdict(strings.ToUpper(strings.TrimSpace(*out.Verdict)))
+	}
+	rawSchemaValid := out.Verdict != nil && ValidSemanticVerdict(rawVerdict) &&
+		out.Confidence != nil && *out.Confidence >= 0 && *out.Confidence <= 1 &&
+		out.Summary != nil && strings.TrimSpace(*out.Summary) != ""
+
+	verdict := rawVerdict
 	if !ValidSemanticVerdict(verdict) {
 		verdict = VerdictUncertain
 	}
-	conf := out.Confidence
+	conf := 0.0
+	if out.Confidence != nil {
+		conf = *out.Confidence
+	}
 	if conf < 0 {
 		conf = 0
 	}
 	if conf > 1 {
 		conf = 1
 	}
-	summary := truncateUTF8(strings.TrimSpace(out.Summary), 1000)
+	summary := ""
+	if out.Summary != nil {
+		summary = truncateUTF8(strings.TrimSpace(*out.Summary), 1000)
+	}
 	if summary == "" {
 		summary = "Semantic PR-diff relevance check completed."
 	}
 
 	return RelevanceVerdict{
-		Verdict:    verdict,
-		Confidence: conf,
-		Summary:    summary,
-		Model:      c.judgeModel,
+		Verdict:        verdict,
+		Confidence:     conf,
+		Summary:        summary,
+		Model:          c.judgeModel,
+		Usage:          usage,
+		RawSchemaValid: &rawSchemaValid,
 	}, nil
 }
 
