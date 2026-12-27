@@ -13,6 +13,28 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const cancelAllActiveRerunJobsByRecord = `-- name: CancelAllActiveRerunJobsByRecord :exec
+UPDATE rerun_jobs
+SET status = 'CANCELLED',
+    error_message = COALESCE(NULLIF(error_message, ''), $3),
+    completed_at = COALESCE(completed_at, now()),
+    updated_at = now()
+WHERE org_id = $1
+  AND quarantine_record_id = $2
+  AND status IN ('PENDING', 'DISPATCHED', 'RUNNING')
+`
+
+type CancelAllActiveRerunJobsByRecordParams struct {
+	OrgID              uuid.UUID `json:"org_id"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+	ErrorMessage       string    `json:"error_message"`
+}
+
+func (q *Queries) CancelAllActiveRerunJobsByRecord(ctx context.Context, arg CancelAllActiveRerunJobsByRecordParams) error {
+	_, err := q.db.Exec(ctx, cancelAllActiveRerunJobsByRecord, arg.OrgID, arg.QuarantineRecordID, arg.ErrorMessage)
+	return err
+}
+
 const cancelStaleActiveBurnInJobs = `-- name: CancelStaleActiveBurnInJobs :exec
 UPDATE rerun_jobs
 SET status = 'CANCELLED',

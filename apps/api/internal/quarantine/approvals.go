@@ -499,6 +499,38 @@ func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalIn
 			return err
 		}
 
+		// Record human override cooldown on rejected quarantine proposals and log Layer 3
+		// human-agreement feedback against originating pr_relevance_judge LLM calls.
+		if approval.RequestType == ApprovalTypeQuarantineProposal {
+			if dbDecision == ApprovalDecisionRejected {
+				var cooldownUntil *time.Time
+				if resolvedPolicy.Effective.ReproposeCooldownHours > 0 {
+					cd := now.Add(time.Duration(resolvedPolicy.Effective.ReproposeCooldownHours) * time.Hour)
+					cooldownUntil = &cd
+				}
+				overrideReason := notes
+				if overrideReason == "" {
+					overrideReason = "Rejected by human reviewer"
+				}
+				if err := q.SetTestSpecReproposeCooldown(ctx, sqlcdb.SetTestSpecReproposeCooldownParams{
+					OrgID:                   tc.OrgID,
+					ID:                      spec.ID,
+					ReproposeCooldownUntil:  cooldownUntil,
+					LastHumanOverrideReason: overrideReason,
+					LastHumanOverrideBy:     pgtype.Text{String: tc.ActorID, Valid: true},
+				}); err != nil {
+					return err
+				}
+			}
+			fbDecision := "approved"
+			if dbDecision == ApprovalDecisionRejected {
+				fbDecision = "rejected"
+			}
+			if err := recordProposalHumanFeedbackTx(ctx, q, tc.OrgID, spec.RepoID, rec, spec.ID, fbDecision, surface, notes, tc.ActorID); err != nil {
+				return err
+			}
+		}
+
 		evType := eventTypeForTransition(fromState, targetState)
 		payload, err := json.Marshal(map[string]any{
 			"quarantine_record_id": rec.ID,
@@ -748,12 +780,15 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 
 	// Phase 1: Short tenant-scoped read transaction (FORCE ROW LEVEL SECURITY).
 	var (
-		evalCtx      sqlcdb.GetProposalEvaluationContextRow
-		snap         policy.ResolvedPolicySnapshot
-		prFailures   []sqlcdb.ListRecentDistinctPRFailuresForSpecHashRow
-		pathPrefixes []string
-		skipWork     bool
-		suppressNow  string
+		evalCtx        sqlcdb.GetProposalEvaluationContextRow
+		snap           policy.ResolvedPolicySnapshot
+		prFailures     []sqlcdb.ListRecentDistinctPRFailuresForSpecHashRow
+		pathPrefixes   []string
+		minRequiredPRs int
+		maxTargetPRs   int
+		windowHours    int
+		skipWork       bool
+		suppressNow    string
 	)
 	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		var rErr error
@@ -797,8 +832,12 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		if rErr != nil {
 			return rErr
 		}
-		if !snap.Effective.AutoProposeEnabled {
+		if !snap.Effective.AutoProposeEnabled && snap.Effective.AutoQuarantineMode != policy.AutoQuarantineModeSoftFail {
 			skipWork = true
+			return nil
+		}
+		if evalCtx.SpecReproposeCooldownUntil != nil && time.Now().UTC().Before(*evalCtx.SpecReproposeCooldownUntil) {
+			suppressNow = "repropose_cooldown_active"
 			return nil
 		}
 
@@ -815,7 +854,26 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return nil
 		}
 
-		candidateLimit := snap.Effective.AutoProposeMinDistinctPRs * 2
+		wantAutoSoftFail := snap.Effective.AutoQuarantineMode == policy.AutoQuarantineModeSoftFail &&
+			!evalCtx.SpecHumanLocked &&
+			!snap.Effective.AutonomyPaused &&
+			!snap.Effective.RequireHumanApproval &&
+			snap.Effective.AllowAutoQuarantine
+		if wantAutoSoftFail && snap.Effective.AutoProposeEnabled {
+			minRequiredPRs = min(snap.Effective.AutoQuarantineMinDistinctPRs, snap.Effective.AutoProposeMinDistinctPRs)
+			maxTargetPRs = max(snap.Effective.AutoQuarantineMinDistinctPRs, snap.Effective.AutoProposeMinDistinctPRs)
+			windowHours = max(snap.Effective.AutoQuarantineWindowHours, snap.Effective.AutoProposeWindowHours)
+		} else if wantAutoSoftFail {
+			minRequiredPRs = snap.Effective.AutoQuarantineMinDistinctPRs
+			maxTargetPRs = snap.Effective.AutoQuarantineMinDistinctPRs
+			windowHours = snap.Effective.AutoQuarantineWindowHours
+		} else {
+			minRequiredPRs = snap.Effective.AutoProposeMinDistinctPRs
+			maxTargetPRs = snap.Effective.AutoProposeMinDistinctPRs
+			windowHours = snap.Effective.AutoProposeWindowHours
+		}
+
+		candidateLimit := maxTargetPRs * 2
 		if candidateLimit < maxProposalCandidatePRs {
 			candidateLimit = maxProposalCandidatePRs
 		}
@@ -823,8 +881,8 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			candidateLimit = 40
 		}
 
-		windowStart := time.Now().UTC().Add(-time.Duration(snap.Effective.AutoProposeWindowHours) * time.Hour)
-		// Do not count or evaluate a triggering failure that has already aged out of auto_propose_window_hours.
+		windowStart := time.Now().UTC().Add(-time.Duration(windowHours) * time.Hour)
+		// Do not count or evaluate a triggering failure that has already aged out of the window.
 		if evalCtx.ResultCreatedAt.Before(windowStart) {
 			skipWork = true
 			return nil
@@ -839,7 +897,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		if rErr != nil {
 			return rErr
 		}
-		if len(prFailures) < snap.Effective.AutoProposeMinDistinctPRs {
+		if len(prFailures) < minRequiredPRs {
 			skipWork = true
 			return nil
 		}
@@ -967,7 +1025,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		if prFail.PrNumber == triggerPR {
 			continue
 		}
-		if len(cleanPRRecords) >= snap.Effective.AutoProposeMinDistinctPRs {
+		if len(cleanPRRecords) >= maxTargetPRs {
 			break
 		}
 		otherFiles, otherVerifiedSHA, otherErr := fetchVerifiedPRFiles(ctx, prClient, github.PullRequestFilesRequest{
@@ -1026,7 +1084,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		}
 	}
 
-	if len(cleanPRRecords) < snap.Effective.AutoProposeMinDistinctPRs {
+	if len(cleanPRRecords) < minRequiredPRs {
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "insufficient_unrelated_prs", evaluatedPRs, nil)
 	}
 
@@ -1039,12 +1097,16 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	})
 
 	// Step 2b: Optional Semantic Relevance Judge — invoked ONLY AFTER deterministic overlap == false
-	// across >= min_distinct_prs distinct revision-verified PRs (Invariant #17).
+	// across >= requiredPRs distinct revision-verified PRs (Invariant #17).
 	semanticEvidence := map[string]any{
 		"status": "unconfigured",
 	}
+	semanticEvaluated := false
+	semanticConfidence := 0.0
+	var relevanceUsageEventID *uuid.UUID
 	if relevance.RelevanceJudgeConfigured(w.judge) {
 		repoIDForTel := evalCtx.RepoID
+		specIDForTel := evalCtx.TestSpecID
 		llmBlocked := false
 		blockReason := ""
 		if w.svc != nil {
@@ -1069,6 +1131,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			if w.svc != nil {
 				if telErr := w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
 					RepoID:        &repoIDForTel,
+					TestSpecID:    &specIDForTel,
 					Provider:      "circuit_breaker",
 					Model:         w.judge.Model(),
 					Operation:     "pr_relevance_judge",
@@ -1117,6 +1180,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 					}
 					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
 						RepoID:                 &repoIDForTel,
+						TestSpecID:             &specIDForTel,
 						Provider:               "gemini",
 						Model:                  w.judge.Model(),
 						PromptVersion:          errUsage.PromptVersion,
@@ -1150,8 +1214,9 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 						u.HTTPStatus = 200
 					}
 					confCopy := relVerdict.Confidence
-					_ = w.svc.RecordLLMUsageEvent(tenantCtx, RecordLLMUsageInput{
+					if evID, telErr := w.svc.RecordLLMUsageEventReturningID(tenantCtx, RecordLLMUsageInput{
 						RepoID:                 &repoIDForTel,
+						TestSpecID:             &specIDForTel,
 						Provider:               u.Provider,
 						Model:                  u.Model,
 						PromptVersion:          u.PromptVersion,
@@ -1167,7 +1232,9 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 						EstimatedCostUSDMicros: u.EstimatedCostUSDMicros,
 						OutcomeVerdict:         string(relVerdict.Verdict),
 						Confidence:             &confCopy,
-					})
+					}); telErr == nil && evID != uuid.Nil {
+						relevanceUsageEventID = &evID
+					}
 				}
 			}
 			if relErr != nil {
@@ -1191,6 +1258,8 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 				"confidence": relVerdict.Confidence,
 				"summary":    relVerdict.Summary,
 			}
+			semanticEvaluated = true
+			semanticConfidence = relVerdict.Confidence
 			switch relVerdict.Verdict {
 			case relevance.VerdictLikelyRelated:
 				return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "semantic_relevance_related", evaluatedPRs, semanticEvidence)
@@ -1205,9 +1274,17 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	}
 
 	// Phase 3: Short tenant-scoped write transaction (canonical lock order:
-	// repositories -> test_specs -> quarantine_records -> approval_requests -> domain_events -> River).
+	// organizations FOR SHARE -> repositories FOR NO KEY UPDATE -> test_specs -> quarantine_records -> approval_requests -> domain_events -> River).
+	// Acquiring FOR SHARE on organizations serializes cleanly with PauseOrgAutonomy (FOR NO KEY UPDATE)
+	// so an in-flight auto_soft_fail activation can never commit on a stale unpaused org snapshot.
 	var restartErr error
 	txErr := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, tx pgx.Tx) error {
+		if _, err := q.LockOrganizationForShare(tenantCtx, job.Args.OrgID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
 		if _, err := q.LockRepositoryForUpdate(tenantCtx, sqlcdb.LockRepositoryForUpdateParams{
 			OrgID: job.Args.OrgID,
 			ID:    evalCtx.RepoID,
@@ -1253,8 +1330,8 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		}
 
 		// Re-resolve spec policy under lock and revalidate collected PR evidence against the
-		// refreshed policy (enablement, budget, window_hours, and min_distinct_prs) so the
-		// committed approval always matches the recorded resolved_policy snapshot (Invariant #7).
+		// refreshed policy (cooldown, human lock, budget, ratio cap, window_hours, and min_distinct_prs)
+		// so the committed transition always matches the recorded resolved_policy snapshot (Invariant #7).
 		lockedSnap, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, specLocked.RepoID, &policy.SpecMatchContext{
 			FilePath: specLocked.FilePath,
 			Suite:    specLocked.Suite,
@@ -1263,9 +1340,15 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		if err != nil {
 			return err
 		}
-		if !lockedSnap.Effective.AutoProposeEnabled {
+		if !lockedSnap.Effective.AutoProposeEnabled && lockedSnap.Effective.AutoQuarantineMode != policy.AutoQuarantineModeSoftFail {
 			return nil
 		}
+
+		now := time.Now().UTC()
+		if specLocked.ReproposeCooldownUntil != nil && now.Before(*specLocked.ReproposeCooldownUntil) {
+			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "repropose_cooldown_active", evaluatedPRs, semanticEvidence)
+		}
+
 		activeCount, err := q.CountActiveQuarantinesByRepo(tenantCtx, sqlcdb.CountActiveQuarantinesByRepoParams{
 			OrgID:  job.Args.OrgID,
 			RepoID: specLocked.RepoID,
@@ -1274,10 +1357,222 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return err
 		}
 		if int(activeCount) >= lockedSnap.Effective.MaxQuarantinedSpecs {
+			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "budget_exceeded", evaluatedPRs, semanticEvidence)
+		}
+
+		// Evaluate evidence-based auto_soft_fail gates (strictly platform-detected CI failures,
+		// actor="policy-engine", never auto-skip, bounded by absolute budget & projected ratio cap).
+		canAutoSoftFail := lockedSnap.Effective.AutoQuarantineMode == policy.AutoQuarantineModeSoftFail &&
+			!specLocked.HumanLocked &&
+			!lockedSnap.Effective.AutonomyPaused &&
+			!lockedSnap.Effective.RequireHumanApproval &&
+			lockedSnap.Effective.AllowAutoQuarantine
+		autonomyFallbackReason := ""
+		if lockedSnap.Effective.AutoQuarantineMode == policy.AutoQuarantineModeSoftFail && !canAutoSoftFail {
+			switch {
+			case specLocked.HumanLocked || lockedSnap.Effective.RequireHumanApproval || !lockedSnap.Effective.AllowAutoQuarantine:
+				autonomyFallbackReason = "spec_human_locked"
+			case lockedSnap.Effective.AutonomyPaused:
+				autonomyFallbackReason = "autonomy_paused"
+			}
+		}
+
+		var autoPRNumbers []int32
+		if canAutoSoftFail {
+			autoWinStart := now.Add(-time.Duration(lockedSnap.Effective.AutoQuarantineWindowHours) * time.Hour)
+			if !evalCtx.ResultCreatedAt.Before(autoWinStart) {
+				for _, recPR := range cleanPRRecords {
+					if !recPR.CreatedAt.Before(autoWinStart) {
+						autoPRNumbers = append(autoPRNumbers, recPR.PRNumber)
+					}
+				}
+			}
+			if len(autoPRNumbers) < lockedSnap.Effective.AutoQuarantineMinDistinctPRs {
+				canAutoSoftFail = false
+				autonomyFallbackReason = "insufficient_auto_quarantine_prs"
+			}
+		}
+		if canAutoSoftFail && semanticEvaluated && semanticConfidence < lockedSnap.Effective.AutoQuarantineMinConfidence {
+			canAutoSoftFail = false
+			autonomyFallbackReason = "below_auto_quarantine_confidence"
+		}
+		if canAutoSoftFail {
+			trackedSpecs, tErr := q.CountTrackedSpecsByRepo(tenantCtx, sqlcdb.CountTrackedSpecsByRepoParams{
+				OrgID:  job.Args.OrgID,
+				RepoID: specLocked.RepoID,
+			})
+			if tErr != nil {
+				return tErr
+			}
+			activeAutoCount, aErr := q.CountActiveAutoQuarantinesByRepo(tenantCtx, sqlcdb.CountActiveAutoQuarantinesByRepoParams{
+				OrgID:  job.Args.OrgID,
+				RepoID: specLocked.RepoID,
+			})
+			if aErr != nil {
+				return aErr
+			}
+			if trackedSpecs <= 0 || float64(activeAutoCount+1)/float64(trackedSpecs) > lockedSnap.Effective.HardMaxAutoQuarantineRatio+1e-9 {
+				canAutoSoftFail = false
+				autonomyFallbackReason = "auto_quarantine_ratio_exceeded"
+			}
+		}
+
+		// Shadow Mode: record counterfactual autonomy.shadow.would_quarantine WITHOUT mutating spec state.
+		if lockedSnap.Effective.ShadowMode {
+			wouldMode := policy.AutoQuarantineModePropose
+			wouldPRs := make([]int32, 0, len(cleanPRRecords))
+			if canAutoSoftFail {
+				wouldMode = policy.AutoQuarantineModeSoftFail
+				wouldPRs = autoPRNumbers
+			} else {
+				lockedWindowStart := now.Add(-time.Duration(lockedSnap.Effective.AutoProposeWindowHours) * time.Hour)
+				for _, recPR := range cleanPRRecords {
+					if !recPR.CreatedAt.Before(lockedWindowStart) {
+						wouldPRs = append(wouldPRs, recPR.PRNumber)
+					}
+				}
+				if !lockedSnap.Effective.AutoProposeEnabled || len(wouldPRs) < lockedSnap.Effective.AutoProposeMinDistinctPRs {
+					return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "shadow_insufficient_evidence", evaluatedPRs, semanticEvidence)
+				}
+			}
+			shadowPayload, err := json.Marshal(map[string]any{
+				"repo_id":                 specLocked.RepoID,
+				"test_spec_id":            specLocked.ID,
+				"trigger_result_id":       evalCtx.TestRunResultID,
+				"would_mode":              wouldMode,
+				"fallback_reason":         autonomyFallbackReason,
+				"unrelated_pr_numbers":    wouldPRs,
+				"evaluated_prs":           evaluatedPRs,
+				"semantic_check":          semanticEvidence,
+				"primary_structural_hash": fp.StructuralHash,
+				"resolved_policy":         lockedSnap,
+			})
+			if err != nil {
+				return err
+			}
+			_, err = q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+				OrgID:       job.Args.OrgID,
+				EventType:   "autonomy.shadow.would_quarantine",
+				AggregateID: specLocked.ID,
+				ActorID:     "policy-engine",
+				ActorType:   "system",
+				Payload:     shadowPayload,
+			})
+			return err
+		}
+
+		// Active evidence-gated auto_soft_fail activation (platform policy-engine, strictly soft_fail,
+		// reversible via 1-click Undo; NEVER executed by an actor_type='agent' principal — Invariant #15).
+		if canAutoSoftFail {
+			if err := ValidateSystemTransition(StateHealthy, StateQuarantined); err != nil {
+				return err
+			}
+			due := now.Add(time.Duration(lockedSnap.Effective.SLADays) * 24 * time.Hour)
+			reasonSummary := fmt.Sprintf(
+				"Auto-quarantined (soft_fail) by policy-engine: identical Stage 1 signature across %d unrelated PRs with verified zero diff overlap.",
+				len(autoPRNumbers),
+			)
+			rec, err := q.CreateQuarantineRecord(tenantCtx, sqlcdb.CreateQuarantineRecordParams{
+				OrgID:           job.Args.OrgID,
+				TestSpecID:      specLocked.ID,
+				Status:          string(StateQuarantined),
+				EnforcementMode: policy.ModeSoftFail,
+				ReasonSummary:   reasonSummary,
+				OwnerHandle:     "",
+				CreatedByActor:  "policy-engine",
+				ApprovedByUser:  pgtype.Text{},
+				SlaDueAt:        &due,
+				QuarantinedAt:   &now,
+				ResolvedAt:      nil,
+				OwnerSource:     "",
+				AutonomyOrigin:  AutonomyOriginPolicyEngine,
+				LlmUsageEventID: relevanceUsageEventID,
+			})
+			if err != nil {
+				return err
+			}
+			if _, err := q.UpdateTestSpecState(tenantCtx, sqlcdb.UpdateTestSpecStateParams{
+				OrgID:        job.Args.OrgID,
+				ID:           specLocked.ID,
+				CurrentState: string(StateQuarantined),
+			}); err != nil {
+				return err
+			}
+			if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true); err != nil {
+				return err
+			}
+			if err := recordAnalyticsLifecycleTransitionTx(tenantCtx, q, job.Args.OrgID, specLocked.RepoID, StateQuarantined, nil, &now, nil); err != nil {
+				return err
+			}
+			if err := q.UpsertAnalyticsDailyAutonomyMetrics(tenantCtx, sqlcdb.UpsertAnalyticsDailyAutonomyMetricsParams{
+				OrgID:                      job.Args.OrgID,
+				RepoID:                     specLocked.RepoID,
+				BucketDate:                 pgtype.Date{Time: utcDayFloor(now), Valid: true},
+				AutoQuarantinesActivated:   1,
+				AutoQuarantinesReverted:    0,
+				AutoUnquarantinesCompleted: 0,
+			}); err != nil {
+				return err
+			}
+
+			evPayload, err := json.Marshal(map[string]any{
+				"quarantine_record_id":    rec.ID,
+				"test_spec_id":            specLocked.ID,
+				"repo_id":                 specLocked.RepoID,
+				"from_state":              StateHealthy,
+				"to_state":                StateQuarantined,
+				"enforcement_mode":        policy.ModeSoftFail,
+				"autonomy_origin":         AutonomyOriginPolicyEngine,
+				"reversible_via":          fmt.Sprintf("/api/v1/quarantines/%s/revert", rec.ID),
+				"reason_summary":          reasonSummary,
+				"primary_structural_hash": fp.StructuralHash,
+				"unrelated_pr_numbers":    autoPRNumbers,
+				"evaluated_prs":           evaluatedPRs,
+				"semantic_check":          semanticEvidence,
+				"resolved_policy":         lockedSnap,
+			})
+			if err != nil {
+				return err
+			}
+			ev, err := q.InsertDomainEvent(tenantCtx, sqlcdb.InsertDomainEventParams{
+				OrgID:       job.Args.OrgID,
+				EventType:   "quarantine.activated",
+				AggregateID: rec.ID,
+				ActorID:     "policy-engine",
+				ActorType:   "system",
+				Payload:     evPayload,
+			})
+			if err != nil {
+				return err
+			}
+			if err := enqueueIntegrationNotificationsTx(tenantCtx, q, tx, w.svc.jobInserter(), job.Args.OrgID, integrationNotificationInput{
+				EventType:      "quarantine.autonomy.activated",
+				RecordID:       rec.ID,
+				IdempotencyKey: fmt.Sprintf("quarantine.autonomy.activated:%s", ev.EventID),
+			}); err != nil {
+				return err
+			}
+			if w.svc.hasJobInserter() && github.OwnershipClientConfigured(w.svc.ownershipClient()) {
+				if err := w.svc.enqueueTx(tenantCtx, tx, ResolveOwnershipArgs{
+					OrgID:              job.Args.OrgID,
+					QuarantineRecordID: rec.ID,
+					Force:              false,
+				}, nil); err != nil {
+					return fmt.Errorf("enqueue ownership resolve job: %w", err)
+				}
+			}
 			return nil
 		}
 
-		now := time.Now().UTC()
+		// Standard HITL proposal path (or safe fallback when auto_soft_fail gate fell back).
+		if !lockedSnap.Effective.AutoProposeEnabled {
+			reason := autonomyFallbackReason
+			if reason == "" {
+				reason = "auto_propose_disabled"
+			}
+			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, reason, evaluatedPRs, semanticEvidence)
+		}
+
 		lockedWindowStart := now.Add(-time.Duration(lockedSnap.Effective.AutoProposeWindowHours) * time.Hour)
 		if evalCtx.ResultCreatedAt.Before(lockedWindowStart) {
 			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "policy_changed_insufficient_evidence", evaluatedPRs, semanticEvidence)
@@ -1319,6 +1614,8 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			QuarantinedAt:   nil,
 			ResolvedAt:      nil,
 			OwnerSource:     "",
+			AutonomyOrigin:  AutonomyOriginAgentProposal,
+			LlmUsageEventID: relevanceUsageEventID,
 		})
 		if err != nil {
 			return err
@@ -1349,6 +1646,9 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			"checked_stack_files":   triggerOverlap.CheckedStackFiles,
 			"semantic_check":        semanticEvidence,
 			"resolved_policy":       lockedSnap,
+		}
+		if autonomyFallbackReason != "" {
+			evidencePayload["autonomy_fallback_reason"] = autonomyFallbackReason
 		}
 
 		approvalRow, err := createApprovalRequestTx(

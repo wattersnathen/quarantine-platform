@@ -1300,6 +1300,16 @@ func (s *Service) HandleSlackInteractionWebhook(
 		}
 		return SlackInteractionResult{ResponseType: "ephemeral", Text: "Rejected unquarantine proposal; spec remains QUARANTINED."}, nil
 
+	case slack.ActionAutonomyRevertUndo:
+		if _, err := s.RevertQuarantine(tenantCtx, RevertQuarantineInput{
+			RecordID: recordID,
+			Reason:   fmt.Sprintf("Reverted automated quarantine via Slack 1-click Undo (%s)", tc.ActorID),
+			Surface:  "slack",
+		}); err != nil {
+			return SlackInteractionResult{}, err
+		}
+		return SlackInteractionResult{ResponseType: "ephemeral", Text: "Reverted auto-quarantine via 1-click Undo; spec returned to HEALTHY with repropose cooldown active."}, nil
+
 	default:
 		return SlackInteractionResult{}, fmt.Errorf("%w: unsupported slack action_id %q", ErrValidation, action.ActionID)
 	}

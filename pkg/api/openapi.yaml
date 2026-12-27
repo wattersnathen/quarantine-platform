@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.13.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 6A — AI/MCP Telemetry, Waste Detectors, Evals Foundation & /mcp v2).
+  version: 0.14.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 6B — Configurable Evidence-Based Autonomy Engine, Shadow Mode & Layer 3 Human-Agreement Feedback).
 servers:
   - url: http://localhost:8080
 security:
@@ -1647,6 +1647,159 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
 
+  /api/v1/orgs/current/autonomy/pause:
+    post:
+      summary: Pause or resume organization-wide autonomy without losing saved policy rules (human approver only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PauseAutonomyRequest"
+      responses:
+        "200":
+          description: Updated organization details and resolved org policy baseline
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationPolicyResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/repos/{id}/autonomy/pause:
+    post:
+      summary: Pause or resume repository-level autonomy without losing saved policy rules (human approver only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PauseAutonomyRequest"
+      responses:
+        "200":
+          description: Updated repository resolved policy and budget utilization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EffectivePolicyWithBudget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/quarantines/{id}/revert:
+    post:
+      summary: 1-click Undo reverting an active policy-engine auto-quarantine back to HEALTHY with cooldown and Layer 3 feedback (human approver only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevertQuarantineRequest"
+      responses:
+        "200":
+          description: Reverted quarantine detail and cooldown timestamp
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevertQuarantineResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/specs/{id}/human-lock:
+    put:
+      summary: Pin or clear a per-spec human lock blocking automated quarantine and auto-unquarantine (human approver only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateSpecHumanLockRequest"
+      responses:
+        "200":
+          description: Updated test spec summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TestSpecSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/analytics/shadow-roi:
+    get:
+      summary: Get tenant-scoped Shadow Mode ROI and autonomy activity metrics
+      parameters:
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 365
+            default: 30
+        - name: repo_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Shadow ROI summary, daily trend series, and per-repo breakdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ShadowROISummaryResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /mcp:
     post:
       summary: Tenant-scoped Go MCP Server v2 (Streamable HTTP JSON-RPC 2.0, stateless per-request auth & metered)
@@ -2177,6 +2330,30 @@ components:
           type: integer
         ai_auto_revoke_runaway_agent_token:
           type: boolean
+        autonomy_template:
+          type: string
+          enum: [supervised_hitl, guardrailed_recovery, evidence_autonomous, custom]
+        shadow_mode:
+          type: boolean
+        autonomy_paused:
+          type: boolean
+        auto_quarantine_mode:
+          type: string
+          enum: [propose, auto_soft_fail]
+        auto_quarantine_min_distinct_prs:
+          type: integer
+        auto_quarantine_window_hours:
+          type: integer
+        auto_quarantine_min_confidence:
+          type: number
+        repropose_cooldown_hours:
+          type: integer
+        require_human_approval:
+          type: boolean
+        allow_auto_quarantine:
+          type: boolean
+        hard_max_auto_quarantine_ratio:
+          type: number
         agents_cannot_self_approve:
           type: boolean
         jira_done_requires_burnin:
@@ -2267,7 +2444,7 @@ components:
 
     QuarantineManifest:
       type: object
-      required: [repo_id, repo_github_full_name, manifest_version, generated_at, items]
+      required: [repo_id, repo_github_full_name, manifest_version, shadow_mode, generated_at, items]
       properties:
         repo_id:
           type: string
@@ -2276,6 +2453,8 @@ components:
           type: string
         manifest_version:
           type: string
+        shadow_mode:
+          type: boolean
         generated_at:
           type: string
           format: date-time
@@ -2351,6 +2530,9 @@ components:
         rerun_execution_key:
           type: string
           description: Required unique shard/execution idempotency key when rerun_job_id is provided (prevents duplicate iteration credit)
+        native_exit_code:
+          type: [integer, "null"]
+          description: Optional native exit code from the test runner process; used in Shadow Mode to guarantee observe-only ci_verdict preserves nonzero runner exits even when parsed observations passed
         suite:
           type: string
           description: Suite name when supplying raw_report
@@ -2418,6 +2600,11 @@ components:
         ci_verdict:
           type: string
           enum: [pass, fail]
+        shadow_mode:
+          type: boolean
+        shadow_verdict:
+          type: [string, "null"]
+          enum: [pass, fail, null]
         manifest_version:
           type: [string, "null"]
         rerun_job_id:
@@ -2587,6 +2774,16 @@ components:
           type: integer
         fix_pr_url:
           type: string
+        autonomy_origin:
+          type: string
+          enum: [human, agent_proposal, policy_engine]
+        reverted_by_user:
+          type: [string, "null"]
+        reverted_at:
+          type: [string, "null"]
+          format: date-time
+        revert_reason:
+          type: string
         signatures:
           type: array
           items:
@@ -2686,6 +2883,25 @@ components:
           type: string
           format: date-time
         last_seen_on_default_branch_at:
+          type: [string, "null"]
+          format: date-time
+        human_locked:
+          type: boolean
+        human_lock_reason:
+          type: string
+        human_locked_by:
+          type: [string, "null"]
+        human_locked_at:
+          type: [string, "null"]
+          format: date-time
+        repropose_cooldown_until:
+          type: [string, "null"]
+          format: date-time
+        last_human_override_reason:
+          type: string
+        last_human_override_by:
+          type: [string, "null"]
+        last_human_override_at:
           type: [string, "null"]
           format: date-time
         created_at:
@@ -3408,6 +3624,21 @@ components:
           type: integer
         proposal_ttl_hours:
           type: integer
+        auto_quarantine_mode:
+          type: string
+          enum: [propose, auto_soft_fail]
+        auto_quarantine_min_distinct_prs:
+          type: integer
+        auto_quarantine_window_hours:
+          type: integer
+        auto_quarantine_min_confidence:
+          type: number
+        repropose_cooldown_hours:
+          type: integer
+        require_human_approval:
+          type: boolean
+        allow_auto_quarantine:
+          type: boolean
 
     PolicyOverridesInput:
       type: object
@@ -3456,6 +3687,28 @@ components:
           type: integer
         ai_auto_revoke_runaway_agent_token:
           type: boolean
+        autonomy_template:
+          type: string
+          enum: [supervised_hitl, guardrailed_recovery, evidence_autonomous, custom]
+        shadow_mode:
+          type: boolean
+        autonomy_paused:
+          type: boolean
+        auto_quarantine_mode:
+          type: string
+          enum: [propose, auto_soft_fail]
+        auto_quarantine_min_distinct_prs:
+          type: integer
+        auto_quarantine_window_hours:
+          type: integer
+        auto_quarantine_min_confidence:
+          type: number
+        repropose_cooldown_hours:
+          type: integer
+        require_human_approval:
+          type: boolean
+        allow_auto_quarantine:
+          type: boolean
         agents_cannot_self_approve:
           type: boolean
           description: Non-overridable Invariant #15 (false attempts are clamped to true with provenance)
@@ -3474,6 +3727,15 @@ components:
         hard_max_daily_agent_tokens:
           type: integer
           description: Organization-level hard ceiling for daily MCP response token budget (rejected with 400 on repo-level endpoints)
+        hard_disallow_auto_quarantine:
+          type: boolean
+          description: Organization-level hard ceiling clamping auto_quarantine_mode to propose across all repos/specs
+        hard_min_burn_in_runs:
+          type: integer
+          description: Organization-level hard floor for burn_in_runs across all repos/specs
+        hard_max_auto_quarantine_ratio:
+          type: number
+          description: Organization-level hard ceiling (0.01..1.0) on active policy-engine auto-quarantines / tracked specs
         spec_overrides:
           type: array
           items:
@@ -4405,6 +4667,106 @@ components:
             type: object
             additionalProperties: true
         mcp_by_target:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        human_agreement_summary:
+          type: array
+          items:
+            $ref: "#/components/schemas/LLMHumanAgreementSummary"
+        generated_at:
+          type: string
+          format: date-time
+
+    PauseAutonomyRequest:
+      type: object
+      required: [paused]
+      properties:
+        paused:
+          type: boolean
+        reason:
+          type: string
+
+    RevertQuarantineRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+        surface:
+          type: string
+          enum: [api, web, slack]
+          default: api
+
+    RevertQuarantineResponse:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          $ref: "#/components/schemas/QuarantineDetail"
+        cooldown_until:
+          type: [string, "null"]
+          format: date-time
+
+    UpdateSpecHumanLockRequest:
+      type: object
+      required: [human_locked]
+      properties:
+        human_locked:
+          type: boolean
+        reason:
+          type: string
+
+    LLMHumanAgreementSummary:
+      type: object
+      required: [llm_operation, model, prompt_version, total_feedback, agreed_count, disagreed_count, reverted_count, agreement_rate_pct, avg_agreed_confidence, avg_disagreed_confidence]
+      properties:
+        llm_operation:
+          type: string
+          enum: [drift_judge, pr_relevance_judge, ui_assistant]
+        model:
+          type: string
+        prompt_version:
+          type: string
+        total_feedback:
+          type: integer
+        agreed_count:
+          type: integer
+        disagreed_count:
+          type: integer
+        reverted_count:
+          type: integer
+        agreement_rate_pct:
+          type: number
+        avg_agreed_confidence:
+          type: number
+        avg_disagreed_confidence:
+          type: number
+
+    ShadowROISummaryResponse:
+      type: object
+      required: [window_days, from_date, to_date, summary, daily_series, repo_rollups, generated_at]
+      properties:
+        window_days:
+          type: integer
+        from_date:
+          type: string
+          format: date
+        to_date:
+          type: string
+          format: date
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        summary:
+          type: object
+          additionalProperties: true
+        daily_series:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        repo_rollups:
           type: array
           items:
             type: object

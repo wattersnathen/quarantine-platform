@@ -51,6 +51,14 @@ type TestSpecSummary struct {
 	CurrentState              State      `json:"current_state"`
 	LastSeenAt                time.Time  `json:"last_seen_at"`
 	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
+	HumanLocked               bool       `json:"human_locked"`
+	HumanLockReason           string     `json:"human_lock_reason"`
+	HumanLockedBy             *string    `json:"human_locked_by"`
+	HumanLockedAt             *time.Time `json:"human_locked_at"`
+	ReproposeCooldownUntil    *time.Time `json:"repropose_cooldown_until"`
+	LastHumanOverrideReason   string     `json:"last_human_override_reason"`
+	LastHumanOverrideBy       *string    `json:"last_human_override_by"`
+	LastHumanOverrideAt       *time.Time `json:"last_human_override_at"`
 	CreatedAt                 time.Time  `json:"created_at"`
 	UpdatedAt                 time.Time  `json:"updated_at"`
 	ActiveQuarantineID        *uuid.UUID `json:"active_quarantine_id"`
@@ -176,6 +184,14 @@ func (s *Service) ListSpecs(ctx context.Context, filter ListSpecsFilter) (ListSp
 				CurrentState:              State(r.CurrentState),
 				LastSeenAt:                r.LastSeenAt,
 				LastSeenOnDefaultBranchAt: r.LastSeenOnDefaultBranchAt,
+				HumanLocked:               r.HumanLocked,
+				HumanLockReason:           r.HumanLockReason,
+				HumanLockedBy:             pgTextPtr(r.HumanLockedBy),
+				HumanLockedAt:             r.HumanLockedAt,
+				ReproposeCooldownUntil:    r.ReproposeCooldownUntil,
+				LastHumanOverrideReason:   r.LastHumanOverrideReason,
+				LastHumanOverrideBy:       pgTextPtr(r.LastHumanOverrideBy),
+				LastHumanOverrideAt:       r.LastHumanOverrideAt,
 				CreatedAt:                 r.CreatedAt,
 				UpdatedAt:                 r.UpdatedAt,
 				ActiveQuarantineID:        r.ActiveQuarantineID,
@@ -267,43 +283,7 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 			results = append(results, toSpecRunResult(rr))
 		}
 
-		summary := TestSpecSummary{
-			ID:                        specRow.ID,
-			OrgID:                     specRow.OrgID,
-			RepoID:                    specRow.RepoID,
-			RepoGithubFullName:        specRow.RepoGithubFullName,
-			TestKey:                   specRow.TestKey,
-			Suite:                     specRow.Suite,
-			FilePath:                  specRow.FilePath,
-			DescribeHierarchy:         nonNilStringSlice(specRow.DescribeHierarchy),
-			TestTitle:                 specRow.TestTitle,
-			CanonicalName:             specRow.CanonicalName,
-			VariantKey:                specRow.VariantKey,
-			OwnerTeam:                 specRow.OwnerTeam,
-			OwnerSource:               specRow.OwnerSource,
-			CurrentState:              State(specRow.CurrentState),
-			LastSeenAt:                specRow.LastSeenAt,
-			LastSeenOnDefaultBranchAt: specRow.LastSeenOnDefaultBranchAt,
-			CreatedAt:                 specRow.CreatedAt,
-			UpdatedAt:                 specRow.UpdatedAt,
-		}
-		if active != nil {
-			idCopy := active.ID
-			modeCopy := active.EnforcementMode
-			hitsCopy := active.MaskedCIHits
-			summary.ActiveQuarantineID = &idCopy
-			summary.ActiveEnforcementMode = &modeCopy
-			summary.ActiveMaskedCIHits = &hitsCopy
-			summary.ActiveSLADueAt = active.SLADueAt
-		}
-		if len(results) > 0 {
-			rawCopy := results[0].RawOutcome
-			effCopy := results[0].EffectiveOutcome
-			tCopy := results[0].CreatedAt
-			summary.LatestRawOutcome = &rawCopy
-			summary.LatestEffectiveOutcome = &effCopy
-			summary.LatestRunAt = &tCopy
-		}
+		summary := toTestSpecSummaryFromDetail(specRow, active, results)
 
 		detail = TestSpecDetail{
 			Spec:              summary,
@@ -314,6 +294,55 @@ func (s *Service) GetSpecDetail(ctx context.Context, specID uuid.UUID) (TestSpec
 		return nil
 	})
 	return detail, err
+}
+
+func toTestSpecSummaryFromDetail(specRow sqlcdb.GetTestSpecDetailByIDRow, active *QuarantineDetailDTO, results []SpecRunResult) TestSpecSummary {
+	summary := TestSpecSummary{
+		ID:                        specRow.ID,
+		OrgID:                     specRow.OrgID,
+		RepoID:                    specRow.RepoID,
+		RepoGithubFullName:        specRow.RepoGithubFullName,
+		TestKey:                   specRow.TestKey,
+		Suite:                     specRow.Suite,
+		FilePath:                  specRow.FilePath,
+		DescribeHierarchy:         nonNilStringSlice(specRow.DescribeHierarchy),
+		TestTitle:                 specRow.TestTitle,
+		CanonicalName:             specRow.CanonicalName,
+		VariantKey:                specRow.VariantKey,
+		OwnerTeam:                 specRow.OwnerTeam,
+		OwnerSource:               specRow.OwnerSource,
+		CurrentState:              State(specRow.CurrentState),
+		LastSeenAt:                specRow.LastSeenAt,
+		LastSeenOnDefaultBranchAt: specRow.LastSeenOnDefaultBranchAt,
+		HumanLocked:               specRow.HumanLocked,
+		HumanLockReason:           specRow.HumanLockReason,
+		HumanLockedBy:             pgTextPtr(specRow.HumanLockedBy),
+		HumanLockedAt:             specRow.HumanLockedAt,
+		ReproposeCooldownUntil:    specRow.ReproposeCooldownUntil,
+		LastHumanOverrideReason:   specRow.LastHumanOverrideReason,
+		LastHumanOverrideBy:       pgTextPtr(specRow.LastHumanOverrideBy),
+		LastHumanOverrideAt:       specRow.LastHumanOverrideAt,
+		CreatedAt:                 specRow.CreatedAt,
+		UpdatedAt:                 specRow.UpdatedAt,
+	}
+	if active != nil {
+		idCopy := active.ID
+		modeCopy := active.EnforcementMode
+		hitsCopy := active.MaskedCIHits
+		summary.ActiveQuarantineID = &idCopy
+		summary.ActiveEnforcementMode = &modeCopy
+		summary.ActiveMaskedCIHits = &hitsCopy
+		summary.ActiveSLADueAt = active.SLADueAt
+	}
+	if len(results) > 0 {
+		rawCopy := results[0].RawOutcome
+		effCopy := results[0].EffectiveOutcome
+		tCopy := results[0].CreatedAt
+		summary.LatestRawOutcome = &rawCopy
+		summary.LatestEffectiveOutcome = &effCopy
+		summary.LatestRunAt = &tCopy
+	}
+	return summary
 }
 
 func toSpecRunResult(rr sqlcdb.ListRecentResultsBySpecIDRow) SpecRunResult {

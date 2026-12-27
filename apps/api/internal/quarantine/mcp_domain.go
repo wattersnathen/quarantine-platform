@@ -42,6 +42,8 @@ type HumanOverrideContextDTO struct {
 	DecisionSurface string     `json:"decision_surface"`
 	Reason          string     `json:"reason"`
 	DecidedAt       *time.Time `json:"decided_at,omitempty"`
+	CooldownUntil   *time.Time `json:"cooldown_until,omitempty"`
+	HumanLocked     bool       `json:"human_locked,omitempty"`
 	Guidance        string     `json:"guidance"`
 }
 

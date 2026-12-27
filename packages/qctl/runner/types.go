@@ -87,6 +87,7 @@ type ManifestResponse struct {
 	RepoID             uuid.UUID      `json:"repo_id"`
 	RepoGithubFullName string         `json:"repo_github_full_name"`
 	ManifestVersion    string         `json:"manifest_version"`
+	ShadowMode         bool           `json:"shadow_mode"`
 	GeneratedAt        time.Time      `json:"generated_at"`
 	Items              []ManifestItem `json:"items"`
 }
@@ -103,6 +104,7 @@ type IngestRunRequest struct {
 	ManifestVersion   string                   `json:"manifest_version,omitempty"`
 	RerunJobID        *uuid.UUID               `json:"rerun_job_id,omitempty"`
 	RerunExecutionKey string                   `json:"rerun_execution_key,omitempty"`
+	NativeExitCode    *int                     `json:"native_exit_code,omitempty"`
 	Observations      []report.TestObservation `json:"observations"`
 	RunErrors         []report.RunError        `json:"run_errors,omitempty"`
 }
@@ -145,6 +147,8 @@ type IngestRunResponse struct {
 	RepoID                uuid.UUID              `json:"repo_id"`
 	RepoGithubFullName    string                 `json:"repo_github_full_name"`
 	CIVerdict             string                 `json:"ci_verdict"`
+	ShadowMode            bool                   `json:"shadow_mode"`
+	ShadowVerdict         *string                `json:"shadow_verdict,omitempty"`
 	ManifestVersion       *string                `json:"manifest_version"`
 	PolicyOverridesActive PolicyOverridesSummary `json:"policy_overrides_active"`
 	Summary               IngestRunSummary       `json:"summary"`

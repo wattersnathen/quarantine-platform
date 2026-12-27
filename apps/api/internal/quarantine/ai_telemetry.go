@@ -62,6 +62,7 @@ func (AITelemetryAuditArgs) InsertOpts() river.InsertOpts {
 type RecordLLMUsageInput struct {
 	RepoID                 *uuid.UUID
 	QuarantineRecordID     *uuid.UUID
+	TestSpecID             *uuid.UUID
 	Provider               string
 	Model                  string
 	PromptVersion          string
@@ -220,18 +221,19 @@ type MCPTargetBreakdownDTO struct {
 
 // AITelemetrySummaryDTO is returned by GET /api/v1/analytics/ai-telemetry.
 type AITelemetrySummaryDTO struct {
-	WindowDays           int                        `json:"window_days"`
-	WindowStart          string                     `json:"window_start"`
-	WindowEnd            string                     `json:"window_end"`
-	RepoID               *uuid.UUID                 `json:"repo_id,omitempty"`
-	LLMTotals            AILlmTotalsDTO             `json:"llm_totals"`
-	MCPTotals            AIMcpTotalsDTO             `json:"mcp_totals"`
-	BudgetStatus         AIBudgetStatusDTO          `json:"budget_status"`
-	OpenWasteAlertsCount int64                      `json:"open_waste_alerts_count"`
-	DailySeries          []AIDailyPointDTO          `json:"daily_series"`
-	LLMByOperation       []LLMOperationBreakdownDTO `json:"llm_by_operation"`
-	MCPByTarget          []MCPTargetBreakdownDTO    `json:"mcp_by_target"`
-	GeneratedAt          time.Time                  `json:"generated_at"`
+	WindowDays            int                           `json:"window_days"`
+	WindowStart           string                        `json:"window_start"`
+	WindowEnd             string                        `json:"window_end"`
+	RepoID                *uuid.UUID                    `json:"repo_id,omitempty"`
+	LLMTotals             AILlmTotalsDTO                `json:"llm_totals"`
+	MCPTotals             AIMcpTotalsDTO                `json:"mcp_totals"`
+	BudgetStatus          AIBudgetStatusDTO             `json:"budget_status"`
+	OpenWasteAlertsCount  int64                         `json:"open_waste_alerts_count"`
+	DailySeries           []AIDailyPointDTO             `json:"daily_series"`
+	LLMByOperation        []LLMOperationBreakdownDTO    `json:"llm_by_operation"`
+	MCPByTarget           []MCPTargetBreakdownDTO       `json:"mcp_by_target"`
+	HumanAgreementSummary []LLMHumanAgreementSummaryDTO `json:"human_agreement_summary"`
+	GeneratedAt           time.Time                     `json:"generated_at"`
 }
 
 // AIWasteAlertDTO is the API representation of an ai_waste_alerts row.
@@ -274,9 +276,16 @@ type ListAIWasteAlertsResponse struct {
 // RecordLLMUsageEvent persists a single LLM/embedding usage event and updates daily AI rollups
 // atomically inside WithTenantTx, then emits low-cardinality Prometheus metrics and optional OTLP spans.
 func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInput) error {
+	_, err := s.RecordLLMUsageEventReturningID(ctx, in)
+	return err
+}
+
+// RecordLLMUsageEventReturningID persists a single LLM/embedding usage event and returns its
+// inserted UUID so downstream records/incidents can bind Layer 3 feedback to the exact evaluation.
+func (s *Service) RecordLLMUsageEventReturningID(ctx context.Context, in RecordLLMUsageInput) (uuid.UUID, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
-		return tenant.ErrMissingTenantContext
+		return uuid.Nil, tenant.ErrMissingTenantContext
 	}
 	provider := strings.TrimSpace(in.Provider)
 	if provider == "" {
@@ -290,7 +299,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 	switch op {
 	case "drift_embed", "drift_judge", "pr_relevance_judge", "ui_assistant":
 	default:
-		return fmt.Errorf("%w: invalid llm operation %q", ErrValidation, op)
+		return uuid.Nil, fmt.Errorf("%w: invalid llm operation %q", ErrValidation, op)
 	}
 	retryAttempt := in.RetryAttempt
 	if retryAttempt < 1 {
@@ -336,11 +345,13 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 	}
 
 	todayUTC := utcDateOnly(time.Now().UTC())
+	var insertedID uuid.UUID
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		if _, err := q.InsertLLMUsageEvent(ctx, sqlcdb.InsertLLMUsageEventParams{
+		evRow, err := q.InsertLLMUsageEvent(ctx, sqlcdb.InsertLLMUsageEventParams{
 			OrgID:                  tc.OrgID,
 			RepoID:                 in.RepoID,
 			QuarantineRecordID:     in.QuarantineRecordID,
+			TestSpecID:             in.TestSpecID,
 			Provider:               norm.Provider,
 			Model:                  norm.Model,
 			PromptVersion:          norm.PromptVersion,
@@ -358,9 +369,11 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 			Confidence:             confParam,
 			ErrorCode:              errCode,
 			CircuitBroken:          in.CircuitBroken,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		insertedID = evRow.ID
 
 		return q.UpsertAnalyticsDailyAIMetricsLLM(ctx, sqlcdb.UpsertAnalyticsDailyAIMetricsLLMParams{
 			OrgID:                     tc.OrgID,
@@ -378,7 +391,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 		})
 	})
 	if err != nil {
-		return err
+		return uuid.Nil, err
 	}
 
 	metricStatus := "ok"
@@ -412,7 +425,7 @@ func (s *Service) RecordLLMUsageEvent(ctx context.Context, in RecordLLMUsageInpu
 			ErrorCode:      errCode,
 		})
 	}
-	return nil
+	return insertedID, nil
 }
 
 // CheckLLMBudgetAndCircuitBreaker evaluates org/repo monthly token budget, daily USD cap,
@@ -1515,6 +1528,16 @@ func (s *Service) GetAITelemetrySummary(ctx context.Context, in AITelemetrySumma
 			return err
 		}
 
+		fbRows, err := q.ListLLMHumanAgreementSummary(ctx, sqlcdb.ListLLMHumanAgreementSummaryParams{
+			OrgID:       tc.OrgID,
+			CreatedAt:   startDate,
+			CreatedAt_2: windowEndExclusive,
+			RepoID:      repoFilter,
+		})
+		if err != nil {
+			return err
+		}
+
 		rowByDate := make(map[string]sqlcdb.ListAnalyticsDailyAISeriesRow, len(dailyRows))
 		for _, r := range dailyRows {
 			if r.BucketDate.Valid {
@@ -1605,6 +1628,26 @@ func (s *Service) GetAITelemetrySummary(ctx context.Context, in AITelemetrySumma
 			dailyCostPct = math.Round((float64(spend.DailyLlmCostUsdMicros)/float64(dailyCapMicros))*1000) / 10
 		}
 
+		humanAgreement := make([]LLMHumanAgreementSummaryDTO, 0, len(fbRows))
+		for _, r := range fbRows {
+			ratePct := 0.0
+			if r.TotalFeedback > 0 {
+				ratePct = math.Round((float64(r.AgreedCount)/float64(r.TotalFeedback))*1000) / 10
+			}
+			humanAgreement = append(humanAgreement, LLMHumanAgreementSummaryDTO{
+				LLMOperation:           r.LlmOperation,
+				Model:                  r.Model,
+				PromptVersion:          r.PromptVersion,
+				TotalFeedback:          r.TotalFeedback,
+				AgreedCount:            r.AgreedCount,
+				DisagreedCount:         r.DisagreedCount,
+				RevertedCount:          r.RevertedCount,
+				AgreementRatePct:       ratePct,
+				AvgAgreedConfidence:    math.Round(r.AvgAgreedConfidence*1000) / 1000,
+				AvgDisagreedConfidence: math.Round(r.AvgDisagreedConfidence*1000) / 1000,
+			})
+		}
+
 		out = AITelemetrySummaryDTO{
 			WindowDays:  days,
 			WindowStart: startDate.Format("2006-01-02"),
@@ -1624,11 +1667,12 @@ func (s *Service) GetAITelemetrySummary(ctx context.Context, in AITelemetrySumma
 				BudgetCapReached: (snap.Effective.AIMonthlyTokenBudget > 0 && spend.MonthlyLlmTokens >= int64(snap.Effective.AIMonthlyTokenBudget)) ||
 					(dailyCapMicros > 0 && spend.DailyLlmCostUsdMicros >= dailyCapMicros),
 			},
-			OpenWasteAlertsCount: openAlerts,
-			DailySeries:          series,
-			LLMByOperation:       llmOps,
-			MCPByTarget:          mcpTargets,
-			GeneratedAt:          now,
+			OpenWasteAlertsCount:  openAlerts,
+			DailySeries:           series,
+			LLMByOperation:        llmOps,
+			MCPByTarget:           mcpTargets,
+			HumanAgreementSummary: humanAgreement,
+			GeneratedAt:           now,
 		}
 		return nil
 	})

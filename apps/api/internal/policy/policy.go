@@ -16,6 +16,15 @@ const (
 	ModeSoftFail = "soft_fail"
 	ModeSkip     = "skip"
 
+	// Slice 6B autonomy templates and auto-quarantine modes.
+	TemplateSupervisedHITL      = "supervised_hitl"
+	TemplateGuardrailedRecovery = "guardrailed_recovery"
+	TemplateEvidenceAutonomous  = "evidence_autonomous"
+	TemplateCustom              = "custom"
+
+	AutoQuarantineModePropose  = "propose"
+	AutoQuarantineModeSoftFail = "auto_soft_fail"
+
 	// Non-overridable platform hard bounds.
 	MinSLADays                   = 1
 	MaxSLADays                   = 90
@@ -51,6 +60,19 @@ const (
 	MaxMCPBundleMaxEstTokens        = 64_000
 	MinMCPDailyResponseTokenCeiling = 10_000
 	MaxMCPDailyResponseTokenCeiling = 500_000_000
+
+	// Slice 6B evidence-based autonomy & cooldown bounds.
+	MinAutoQuarantineMinDistinctPRs = 2
+	MaxAutoQuarantineMinDistinctPRs = 20
+	MinAutoQuarantineWindowHours    = 1
+	MaxAutoQuarantineWindowHours    = 336
+	MinAutoQuarantineMinConfidence  = 0.50
+	MaxAutoQuarantineMinConfidence  = 1.00
+	MinReproposeCooldownHours       = 0
+	MaxReproposeCooldownHours       = 720
+	MinHardMaxAutoQuarantineRatio   = 0.01
+	MaxHardMaxAutoQuarantineRatio   = 1.00
+	DefaultMaxAutoQuarantineRatio   = 0.15
 )
 
 // EffectivePolicy holds the resolved runtime policy values applied to a repository, spec, or run.
@@ -76,6 +98,17 @@ type EffectivePolicy struct {
 	MCPBundleMaxEstTokens         int     `json:"mcp_bundle_max_est_tokens"`
 	MCPDailyResponseTokenCeiling  int     `json:"mcp_daily_response_token_ceiling"`
 	AIAutoRevokeRunawayAgentToken bool    `json:"ai_auto_revoke_runaway_agent_token"`
+	AutonomyTemplate              string  `json:"autonomy_template"`
+	ShadowMode                    bool    `json:"shadow_mode"`
+	AutonomyPaused                bool    `json:"autonomy_paused"`
+	AutoQuarantineMode            string  `json:"auto_quarantine_mode"`
+	AutoQuarantineMinDistinctPRs  int     `json:"auto_quarantine_min_distinct_prs"`
+	AutoQuarantineWindowHours     int     `json:"auto_quarantine_window_hours"`
+	AutoQuarantineMinConfidence   float64 `json:"auto_quarantine_min_confidence"`
+	ReproposeCooldownHours        int     `json:"repropose_cooldown_hours"`
+	RequireHumanApproval          bool    `json:"require_human_approval"`
+	AllowAutoQuarantine           bool    `json:"allow_auto_quarantine"`
+	HardMaxAutoQuarantineRatio    float64 `json:"hard_max_auto_quarantine_ratio"`
 	AgentsCannotSelfApprove       bool    `json:"agents_cannot_self_approve"`
 	JiraDoneRequiresBurnIn        bool    `json:"jira_done_requires_burnin"`
 }
@@ -129,23 +162,30 @@ type SpecMatchContext struct {
 // SpecOverrideRule defines conditional policy overrides matching a spec selector
 // (file_pattern glob, suite, and/or variant). Evaluated in order; later matching rules win.
 type SpecOverrideRule struct {
-	FilePattern                 string  `json:"file_pattern,omitempty" yaml:"file_pattern,omitempty"`
-	Suite                       string  `json:"suite,omitempty" yaml:"suite,omitempty"`
-	Variant                     string  `json:"variant,omitempty" yaml:"variant,omitempty"`
-	DefaultEnforcementMode      *string `json:"default_enforcement_mode,omitempty" yaml:"default_enforcement_mode,omitempty"`
-	SLADays                     *int    `json:"sla_days,omitempty" yaml:"sla_days,omitempty"`
-	SLAEscalationTeamHours      *int    `json:"sla_escalation_team_hours,omitempty" yaml:"sla_escalation_team_hours,omitempty"`
-	SLAEscalationEMHours        *int    `json:"sla_escalation_em_hours,omitempty" yaml:"sla_escalation_em_hours,omitempty"`
-	StaleSpecRetireDays         *int    `json:"stale_spec_retire_days,omitempty" yaml:"stale_spec_retire_days,omitempty"`
-	BurnInRuns                  *int    `json:"burn_in_runs,omitempty" yaml:"burn_in_runs,omitempty"`
-	RecoveryPassThreshold       *int    `json:"recovery_pass_threshold,omitempty" yaml:"recovery_pass_threshold,omitempty"`
-	HeartbeatIntervalHours      *int    `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
-	AutoUnquarantineAfterBurnIn *bool   `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
-	DriftBlocksCI               *bool   `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
-	AutoProposeEnabled          *bool   `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
-	AutoProposeMinDistinctPRs   *int    `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
-	AutoProposeWindowHours      *int    `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
-	ProposalTTLHours            *int    `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
+	FilePattern                  string   `json:"file_pattern,omitempty" yaml:"file_pattern,omitempty"`
+	Suite                        string   `json:"suite,omitempty" yaml:"suite,omitempty"`
+	Variant                      string   `json:"variant,omitempty" yaml:"variant,omitempty"`
+	DefaultEnforcementMode       *string  `json:"default_enforcement_mode,omitempty" yaml:"default_enforcement_mode,omitempty"`
+	SLADays                      *int     `json:"sla_days,omitempty" yaml:"sla_days,omitempty"`
+	SLAEscalationTeamHours       *int     `json:"sla_escalation_team_hours,omitempty" yaml:"sla_escalation_team_hours,omitempty"`
+	SLAEscalationEMHours         *int     `json:"sla_escalation_em_hours,omitempty" yaml:"sla_escalation_em_hours,omitempty"`
+	StaleSpecRetireDays          *int     `json:"stale_spec_retire_days,omitempty" yaml:"stale_spec_retire_days,omitempty"`
+	BurnInRuns                   *int     `json:"burn_in_runs,omitempty" yaml:"burn_in_runs,omitempty"`
+	RecoveryPassThreshold        *int     `json:"recovery_pass_threshold,omitempty" yaml:"recovery_pass_threshold,omitempty"`
+	HeartbeatIntervalHours       *int     `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
+	AutoUnquarantineAfterBurnIn  *bool    `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
+	DriftBlocksCI                *bool    `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
+	AutoProposeEnabled           *bool    `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
+	AutoProposeMinDistinctPRs    *int     `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
+	AutoProposeWindowHours       *int     `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
+	ProposalTTLHours             *int     `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
+	AutoQuarantineMode           *string  `json:"auto_quarantine_mode,omitempty" yaml:"auto_quarantine_mode,omitempty"`
+	AutoQuarantineMinDistinctPRs *int     `json:"auto_quarantine_min_distinct_prs,omitempty" yaml:"auto_quarantine_min_distinct_prs,omitempty"`
+	AutoQuarantineWindowHours    *int     `json:"auto_quarantine_window_hours,omitempty" yaml:"auto_quarantine_window_hours,omitempty"`
+	AutoQuarantineMinConfidence  *float64 `json:"auto_quarantine_min_confidence,omitempty" yaml:"auto_quarantine_min_confidence,omitempty"`
+	ReproposeCooldownHours       *int     `json:"repropose_cooldown_hours,omitempty" yaml:"repropose_cooldown_hours,omitempty"`
+	RequireHumanApproval         *bool    `json:"require_human_approval,omitempty" yaml:"require_human_approval,omitempty"`
+	AllowAutoQuarantine          *bool    `json:"allow_auto_quarantine,omitempty" yaml:"allow_auto_quarantine,omitempty"`
 }
 
 // Overrides represents an optional sparse policy layer (org, repo, or spec).
@@ -172,15 +212,28 @@ type Overrides struct {
 	MCPBundleMaxEstTokens         *int               `json:"mcp_bundle_max_est_tokens,omitempty" yaml:"mcp_bundle_max_est_tokens,omitempty"`
 	MCPDailyResponseTokenCeiling  *int               `json:"mcp_daily_response_token_ceiling,omitempty" yaml:"mcp_daily_response_token_ceiling,omitempty"`
 	AIAutoRevokeRunawayAgentToken *bool              `json:"ai_auto_revoke_runaway_agent_token,omitempty" yaml:"ai_auto_revoke_runaway_agent_token,omitempty"`
+	AutonomyTemplate              *string            `json:"autonomy_template,omitempty" yaml:"autonomy_template,omitempty"`
+	ShadowMode                    *bool              `json:"shadow_mode,omitempty" yaml:"shadow_mode,omitempty"`
+	AutonomyPaused                *bool              `json:"autonomy_paused,omitempty" yaml:"autonomy_paused,omitempty"`
+	AutoQuarantineMode            *string            `json:"auto_quarantine_mode,omitempty" yaml:"auto_quarantine_mode,omitempty"`
+	AutoQuarantineMinDistinctPRs  *int               `json:"auto_quarantine_min_distinct_prs,omitempty" yaml:"auto_quarantine_min_distinct_prs,omitempty"`
+	AutoQuarantineWindowHours     *int               `json:"auto_quarantine_window_hours,omitempty" yaml:"auto_quarantine_window_hours,omitempty"`
+	AutoQuarantineMinConfidence   *float64           `json:"auto_quarantine_min_confidence,omitempty" yaml:"auto_quarantine_min_confidence,omitempty"`
+	ReproposeCooldownHours        *int               `json:"repropose_cooldown_hours,omitempty" yaml:"repropose_cooldown_hours,omitempty"`
+	RequireHumanApproval          *bool              `json:"require_human_approval,omitempty" yaml:"require_human_approval,omitempty"`
+	AllowAutoQuarantine           *bool              `json:"allow_auto_quarantine,omitempty" yaml:"allow_auto_quarantine,omitempty"`
 	AgentsCannotSelfApprove       *bool              `json:"agents_cannot_self_approve,omitempty" yaml:"agents_cannot_self_approve,omitempty"`
 	JiraDoneRequiresBurnIn        *bool              `json:"jira_done_requires_burnin,omitempty" yaml:"jira_done_requires_burnin,omitempty"`
 	SpecOverrides                 []SpecOverrideRule `json:"spec_overrides,omitempty" yaml:"spec_overrides,omitempty"`
 
 	// Optional org-level hard ceilings (ignored on lower layers).
-	HardMaxSLADays             *int `json:"hard_max_sla_days,omitempty" yaml:"hard_max_sla_days,omitempty"`
-	HardMaxQuarantinedSpecsCap *int `json:"hard_max_quarantined_specs,omitempty" yaml:"hard_max_quarantined_specs,omitempty"`
-	HardMaxStaleRetireDays     *int `json:"hard_max_stale_retire_days,omitempty" yaml:"hard_max_stale_retire_days,omitempty"`
-	HardMaxDailyAgentTokens    *int `json:"hard_max_daily_agent_tokens,omitempty" yaml:"hard_max_daily_agent_tokens,omitempty"`
+	HardMaxSLADays             *int     `json:"hard_max_sla_days,omitempty" yaml:"hard_max_sla_days,omitempty"`
+	HardMaxQuarantinedSpecsCap *int     `json:"hard_max_quarantined_specs,omitempty" yaml:"hard_max_quarantined_specs,omitempty"`
+	HardMaxStaleRetireDays     *int     `json:"hard_max_stale_retire_days,omitempty" yaml:"hard_max_stale_retire_days,omitempty"`
+	HardMaxDailyAgentTokens    *int     `json:"hard_max_daily_agent_tokens,omitempty" yaml:"hard_max_daily_agent_tokens,omitempty"`
+	HardDisallowAutoQuarantine *bool    `json:"hard_disallow_auto_quarantine,omitempty" yaml:"hard_disallow_auto_quarantine,omitempty"`
+	HardMinBurnInRuns          *int     `json:"hard_min_burn_in_runs,omitempty" yaml:"hard_min_burn_in_runs,omitempty"`
+	HardMaxAutoQuarantineRatio *float64 `json:"hard_max_auto_quarantine_ratio,omitempty" yaml:"hard_max_auto_quarantine_ratio,omitempty"`
 }
 
 // Layer represents one named override layer in the deterministic precedence stack.
@@ -214,6 +267,17 @@ func PlatformDefaults() EffectivePolicy {
 		MCPBundleMaxEstTokens:         8_000,
 		MCPDailyResponseTokenCeiling:  2_000_000,
 		AIAutoRevokeRunawayAgentToken: false,
+		AutonomyTemplate:              TemplateSupervisedHITL,
+		ShadowMode:                    false,
+		AutonomyPaused:                false,
+		AutoQuarantineMode:            AutoQuarantineModePropose,
+		AutoQuarantineMinDistinctPRs:  3,
+		AutoQuarantineWindowHours:     72,
+		AutoQuarantineMinConfidence:   0.90,
+		ReproposeCooldownHours:        24,
+		RequireHumanApproval:          false,
+		AllowAutoQuarantine:           true,
+		HardMaxAutoQuarantineRatio:    DefaultMaxAutoQuarantineRatio,
 		AgentsCannotSelfApprove:       true,
 		JiraDoneRequiresBurnIn:        true,
 	}
@@ -291,20 +355,27 @@ func ResolveForSpec(orgRaw []byte, orgRef string, repoRaw []byte, repoRef string
 
 func (r SpecOverrideRule) toOverrides() Overrides {
 	return Overrides{
-		DefaultEnforcementMode:      r.DefaultEnforcementMode,
-		SLADays:                     r.SLADays,
-		SLAEscalationTeamHours:      r.SLAEscalationTeamHours,
-		SLAEscalationEMHours:        r.SLAEscalationEMHours,
-		StaleSpecRetireDays:         r.StaleSpecRetireDays,
-		BurnInRuns:                  r.BurnInRuns,
-		RecoveryPassThreshold:       r.RecoveryPassThreshold,
-		HeartbeatIntervalHours:      r.HeartbeatIntervalHours,
-		AutoUnquarantineAfterBurnIn: r.AutoUnquarantineAfterBurnIn,
-		DriftBlocksCI:               r.DriftBlocksCI,
-		AutoProposeEnabled:          r.AutoProposeEnabled,
-		AutoProposeMinDistinctPRs:   r.AutoProposeMinDistinctPRs,
-		AutoProposeWindowHours:      r.AutoProposeWindowHours,
-		ProposalTTLHours:            r.ProposalTTLHours,
+		DefaultEnforcementMode:       r.DefaultEnforcementMode,
+		SLADays:                      r.SLADays,
+		SLAEscalationTeamHours:       r.SLAEscalationTeamHours,
+		SLAEscalationEMHours:         r.SLAEscalationEMHours,
+		StaleSpecRetireDays:          r.StaleSpecRetireDays,
+		BurnInRuns:                   r.BurnInRuns,
+		RecoveryPassThreshold:        r.RecoveryPassThreshold,
+		HeartbeatIntervalHours:       r.HeartbeatIntervalHours,
+		AutoUnquarantineAfterBurnIn:  r.AutoUnquarantineAfterBurnIn,
+		DriftBlocksCI:                r.DriftBlocksCI,
+		AutoProposeEnabled:           r.AutoProposeEnabled,
+		AutoProposeMinDistinctPRs:    r.AutoProposeMinDistinctPRs,
+		AutoProposeWindowHours:       r.AutoProposeWindowHours,
+		ProposalTTLHours:             r.ProposalTTLHours,
+		AutoQuarantineMode:           r.AutoQuarantineMode,
+		AutoQuarantineMinDistinctPRs: r.AutoQuarantineMinDistinctPRs,
+		AutoQuarantineWindowHours:    r.AutoQuarantineWindowHours,
+		AutoQuarantineMinConfidence:  r.AutoQuarantineMinConfidence,
+		ReproposeCooldownHours:       r.ReproposeCooldownHours,
+		RequireHumanApproval:         r.RequireHumanApproval,
+		AllowAutoQuarantine:          r.AllowAutoQuarantine,
 	}
 }
 
@@ -358,6 +429,17 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 		"mcp_bundle_max_est_tokens":          {Source: SourcePlatformDefault},
 		"mcp_daily_response_token_ceiling":   {Source: SourcePlatformDefault},
 		"ai_auto_revoke_runaway_agent_token": {Source: SourcePlatformDefault},
+		"autonomy_template":                  {Source: SourcePlatformDefault},
+		"shadow_mode":                        {Source: SourcePlatformDefault},
+		"autonomy_paused":                    {Source: SourcePlatformDefault},
+		"auto_quarantine_mode":               {Source: SourcePlatformDefault},
+		"auto_quarantine_min_distinct_prs":   {Source: SourcePlatformDefault},
+		"auto_quarantine_window_hours":       {Source: SourcePlatformDefault},
+		"auto_quarantine_min_confidence":     {Source: SourcePlatformDefault},
+		"repropose_cooldown_hours":           {Source: SourcePlatformDefault},
+		"require_human_approval":             {Source: SourcePlatformDefault},
+		"allow_auto_quarantine":              {Source: SourcePlatformDefault},
+		"hard_max_auto_quarantine_ratio":     {Source: SourcePlatformDefault},
 		"agents_cannot_self_approve":         {Source: SourcePlatformDefault},
 		"jira_done_requires_burnin":          {Source: SourcePlatformDefault},
 	}
@@ -365,7 +447,7 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	clamped := make([]ClampedField, 0)
 	configRevision := ""
 
-	// Effective hard ceilings (platform ceiling, optionally tightened by org policy).
+	// Effective hard ceilings/floors (platform bounds, optionally tightened by org policy).
 	maxSLA := MaxSLADays
 	maxSLASource := "platform_hard_limit"
 	if orgOv.HardMaxSLADays != nil && *orgOv.HardMaxSLADays >= MinSLADays && *orgOv.HardMaxSLADays < maxSLA {
@@ -394,10 +476,57 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 		maxDailyAgentTokensSource = "org_hard_limit"
 	}
 
+	minBurnIn := MinBurnInRuns
+	minBurnInSource := "platform_hard_limit"
+	if orgOv.HardMinBurnInRuns != nil && *orgOv.HardMinBurnInRuns > minBurnIn && *orgOv.HardMinBurnInRuns <= MaxBurnInRuns {
+		minBurnIn = *orgOv.HardMinBurnInRuns
+		minBurnInSource = "org_hard_limit"
+	}
+
+	disallowAutoQuarantine := orgOv.HardDisallowAutoQuarantine != nil && *orgOv.HardDisallowAutoQuarantine
+	orgAutonomyPaused := orgOv.AutonomyPaused != nil && *orgOv.AutonomyPaused
+
+	if orgOv.HardMaxAutoQuarantineRatio != nil &&
+		*orgOv.HardMaxAutoQuarantineRatio >= MinHardMaxAutoQuarantineRatio &&
+		*orgOv.HardMaxAutoQuarantineRatio <= MaxHardMaxAutoQuarantineRatio {
+		eff.HardMaxAutoQuarantineRatio = *orgOv.HardMaxAutoQuarantineRatio
+		prov["hard_max_auto_quarantine_ratio"] = buildProvenance(SourceOrgPolicy, orgRef, eff.HardMaxAutoQuarantineRatio, defaults.HardMaxAutoQuarantineRatio, "")
+	}
+
 	for _, layer := range layers {
 		ov := layer.Overrides
 		if strings.TrimSpace(ov.ConfigRevision) != "" {
 			configRevision = strings.TrimSpace(ov.ConfigRevision)
+		}
+
+		if ov.AutonomyTemplate != nil {
+			tpl := strings.TrimSpace(*ov.AutonomyTemplate)
+			switch tpl {
+			case TemplateSupervisedHITL:
+				eff.AutonomyTemplate = tpl
+				prov["autonomy_template"] = buildProvenance(layer.Source, layer.Ref, tpl, defaults.AutonomyTemplate, "")
+				eff.AutoQuarantineMode = AutoQuarantineModePropose
+				prov["auto_quarantine_mode"] = buildProvenance(layer.Source, layer.Ref, eff.AutoQuarantineMode, defaults.AutoQuarantineMode, "")
+				eff.AutoUnquarantineAfterBurnIn = false
+				prov["auto_unquarantine_after_burnin"] = buildProvenance(layer.Source, layer.Ref, false, defaults.AutoUnquarantineAfterBurnIn, "")
+			case TemplateGuardrailedRecovery:
+				eff.AutonomyTemplate = tpl
+				prov["autonomy_template"] = buildProvenance(layer.Source, layer.Ref, tpl, defaults.AutonomyTemplate, "")
+				eff.AutoQuarantineMode = AutoQuarantineModePropose
+				prov["auto_quarantine_mode"] = buildProvenance(layer.Source, layer.Ref, eff.AutoQuarantineMode, defaults.AutoQuarantineMode, "")
+				eff.AutoUnquarantineAfterBurnIn = true
+				prov["auto_unquarantine_after_burnin"] = buildProvenance(layer.Source, layer.Ref, true, defaults.AutoUnquarantineAfterBurnIn, "")
+			case TemplateEvidenceAutonomous:
+				eff.AutonomyTemplate = tpl
+				prov["autonomy_template"] = buildProvenance(layer.Source, layer.Ref, tpl, defaults.AutonomyTemplate, "")
+				eff.AutoQuarantineMode = AutoQuarantineModeSoftFail
+				prov["auto_quarantine_mode"] = buildProvenance(layer.Source, layer.Ref, eff.AutoQuarantineMode, defaults.AutoQuarantineMode, "")
+				eff.AutoUnquarantineAfterBurnIn = true
+				prov["auto_unquarantine_after_burnin"] = buildProvenance(layer.Source, layer.Ref, true, defaults.AutoUnquarantineAfterBurnIn, "")
+			case TemplateCustom:
+				eff.AutonomyTemplate = tpl
+				prov["autonomy_template"] = buildProvenance(layer.Source, layer.Ref, tpl, defaults.AutonomyTemplate, "")
+			}
 		}
 
 		if ov.DefaultEnforcementMode != nil {
@@ -438,7 +567,7 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 
 		if ov.BurnInRuns != nil {
 			req := *ov.BurnInRuns
-			applied, clampedBy := clampInt("burn_in_runs", req, MinBurnInRuns, MaxBurnInRuns, "platform_hard_limit", &clamped)
+			applied, clampedBy := clampIntWithSources("burn_in_runs", req, minBurnIn, minBurnInSource, MaxBurnInRuns, "platform_hard_limit", &clamped)
 			eff.BurnInRuns = applied
 			prov["burn_in_runs"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.BurnInRuns, clampedBy)
 		}
@@ -542,6 +671,78 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 			v := *ov.AIAutoRevokeRunawayAgentToken
 			eff.AIAutoRevokeRunawayAgentToken = v
 			prov["ai_auto_revoke_runaway_agent_token"] = buildProvenance(layer.Source, layer.Ref, v, defaults.AIAutoRevokeRunawayAgentToken, "")
+		}
+
+		if ov.ShadowMode != nil {
+			v := *ov.ShadowMode
+			eff.ShadowMode = v
+			prov["shadow_mode"] = buildProvenance(layer.Source, layer.Ref, v, defaults.ShadowMode, "")
+		}
+
+		if ov.AutonomyPaused != nil {
+			v := *ov.AutonomyPaused
+			if !v && orgAutonomyPaused && layer.Source != SourceOrgPolicy {
+				eff.AutonomyPaused = true
+				clamped = append(clamped, ClampedField{
+					Key:         "autonomy_paused",
+					Requested:   false,
+					Applied:     true,
+					LimitSource: "org_hard_limit",
+					Reason:      "organization-level Pause Autonomy kill-switch cannot be unpaused by lower layers",
+				})
+				prov["autonomy_paused"] = buildProvenance(SourceOrgPolicy, orgRef, true, defaults.AutonomyPaused, "org_hard_limit")
+			} else {
+				eff.AutonomyPaused = v
+				prov["autonomy_paused"] = buildProvenance(layer.Source, layer.Ref, v, defaults.AutonomyPaused, "")
+			}
+		}
+
+		if ov.AutoQuarantineMode != nil {
+			mode := strings.TrimSpace(*ov.AutoQuarantineMode)
+			if mode == AutoQuarantineModePropose || mode == AutoQuarantineModeSoftFail {
+				eff.AutoQuarantineMode = mode
+				prov["auto_quarantine_mode"] = buildProvenance(layer.Source, layer.Ref, mode, defaults.AutoQuarantineMode, "")
+			}
+		}
+
+		if ov.AutoQuarantineMinDistinctPRs != nil {
+			req := *ov.AutoQuarantineMinDistinctPRs
+			applied, clampedBy := clampInt("auto_quarantine_min_distinct_prs", req, MinAutoQuarantineMinDistinctPRs, MaxAutoQuarantineMinDistinctPRs, "platform_hard_limit", &clamped)
+			eff.AutoQuarantineMinDistinctPRs = applied
+			prov["auto_quarantine_min_distinct_prs"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AutoQuarantineMinDistinctPRs, clampedBy)
+		}
+
+		if ov.AutoQuarantineWindowHours != nil {
+			req := *ov.AutoQuarantineWindowHours
+			applied, clampedBy := clampInt("auto_quarantine_window_hours", req, MinAutoQuarantineWindowHours, MaxAutoQuarantineWindowHours, "platform_hard_limit", &clamped)
+			eff.AutoQuarantineWindowHours = applied
+			prov["auto_quarantine_window_hours"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AutoQuarantineWindowHours, clampedBy)
+		}
+
+		if ov.AutoQuarantineMinConfidence != nil {
+			req := *ov.AutoQuarantineMinConfidence
+			applied, clampedBy := clampFloat("auto_quarantine_min_confidence", req, MinAutoQuarantineMinConfidence, MaxAutoQuarantineMinConfidence, "platform_hard_limit", &clamped)
+			eff.AutoQuarantineMinConfidence = applied
+			prov["auto_quarantine_min_confidence"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.AutoQuarantineMinConfidence, clampedBy)
+		}
+
+		if ov.ReproposeCooldownHours != nil {
+			req := *ov.ReproposeCooldownHours
+			applied, clampedBy := clampInt("repropose_cooldown_hours", req, MinReproposeCooldownHours, MaxReproposeCooldownHours, "platform_hard_limit", &clamped)
+			eff.ReproposeCooldownHours = applied
+			prov["repropose_cooldown_hours"] = buildProvenance(layer.Source, layer.Ref, applied, defaults.ReproposeCooldownHours, clampedBy)
+		}
+
+		if ov.RequireHumanApproval != nil {
+			v := *ov.RequireHumanApproval
+			eff.RequireHumanApproval = v
+			prov["require_human_approval"] = buildProvenance(layer.Source, layer.Ref, v, defaults.RequireHumanApproval, "")
+		}
+
+		if ov.AllowAutoQuarantine != nil {
+			v := *ov.AllowAutoQuarantine
+			eff.AllowAutoQuarantine = v
+			prov["allow_auto_quarantine"] = buildProvenance(layer.Source, layer.Ref, v, defaults.AllowAutoQuarantine, "")
 		}
 
 		// Hard non-overridable safety invariants (#14 & #15):
@@ -648,6 +849,86 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 		})
 		prov["mcp_daily_response_token_ceiling"] = buildProvenance(SourceOrgPolicy, orgRef, maxDailyAgentTokens, defaults.MCPDailyResponseTokenCeiling, maxDailyAgentTokensSource)
 	}
+	if eff.BurnInRuns < minBurnIn {
+		prev := eff.BurnInRuns
+		eff.BurnInRuns = minBurnIn
+		clamped = append(clamped, ClampedField{
+			Key:         "burn_in_runs",
+			Requested:   prev,
+			Applied:     minBurnIn,
+			LimitSource: minBurnInSource,
+			Reason:      fmt.Sprintf("inherited burn_in_runs is below hard floor %d", minBurnIn),
+		})
+		prov["burn_in_runs"] = buildProvenance(SourceOrgPolicy, orgRef, minBurnIn, defaults.BurnInRuns, minBurnInSource)
+	}
+	if disallowAutoQuarantine && eff.AutoQuarantineMode != AutoQuarantineModePropose {
+		prev := eff.AutoQuarantineMode
+		eff.AutoQuarantineMode = AutoQuarantineModePropose
+		clamped = append(clamped, ClampedField{
+			Key:         "auto_quarantine_mode",
+			Requested:   prev,
+			Applied:     AutoQuarantineModePropose,
+			LimitSource: "org_hard_limit",
+			Reason:      "organization policy sets hard_disallow_auto_quarantine=true",
+		})
+		prov["auto_quarantine_mode"] = buildProvenance(SourceOrgPolicy, orgRef, AutoQuarantineModePropose, defaults.AutoQuarantineMode, "org_hard_limit")
+	}
+	if (eff.RequireHumanApproval || !eff.AllowAutoQuarantine) && eff.AutoQuarantineMode != AutoQuarantineModePropose {
+		prev := eff.AutoQuarantineMode
+		eff.AutoQuarantineMode = AutoQuarantineModePropose
+		clamped = append(clamped, ClampedField{
+			Key:         "auto_quarantine_mode",
+			Requested:   prev,
+			Applied:     AutoQuarantineModePropose,
+			LimitSource: "human_lock_override",
+			Reason:      "require_human_approval=true or allow_auto_quarantine=false locks spec to human approval",
+		})
+		cur := prov["auto_quarantine_mode"]
+		cur.ClampedBy = "human_lock_override"
+		prov["auto_quarantine_mode"] = cur
+	}
+	if eff.RequireHumanApproval && eff.AutoUnquarantineAfterBurnIn {
+		eff.AutoUnquarantineAfterBurnIn = false
+		clamped = append(clamped, ClampedField{
+			Key:         "auto_unquarantine_after_burnin",
+			Requested:   true,
+			Applied:     false,
+			LimitSource: "human_lock_override",
+			Reason:      "require_human_approval=true requires human approval for unquarantine after Burn-In",
+		})
+		cur := prov["auto_unquarantine_after_burnin"]
+		cur.ClampedBy = "human_lock_override"
+		prov["auto_unquarantine_after_burnin"] = cur
+	}
+	if eff.AutonomyPaused {
+		if eff.AutoQuarantineMode != AutoQuarantineModePropose {
+			prev := eff.AutoQuarantineMode
+			eff.AutoQuarantineMode = AutoQuarantineModePropose
+			clamped = append(clamped, ClampedField{
+				Key:         "auto_quarantine_mode",
+				Requested:   prev,
+				Applied:     AutoQuarantineModePropose,
+				LimitSource: "autonomy_paused",
+				Reason:      "Pause Autonomy kill-switch temporarily degrades auto_quarantine_mode to propose",
+			})
+			cur := prov["auto_quarantine_mode"]
+			cur.ClampedBy = "autonomy_paused"
+			prov["auto_quarantine_mode"] = cur
+		}
+		if eff.AutoUnquarantineAfterBurnIn {
+			eff.AutoUnquarantineAfterBurnIn = false
+			clamped = append(clamped, ClampedField{
+				Key:         "auto_unquarantine_after_burnin",
+				Requested:   true,
+				Applied:     false,
+				LimitSource: "autonomy_paused",
+				Reason:      "Pause Autonomy kill-switch temporarily disables auto_unquarantine_after_burnin",
+			})
+			cur := prov["auto_unquarantine_after_burnin"]
+			cur.ClampedBy = "autonomy_paused"
+			prov["auto_unquarantine_after_burnin"] = cur
+		}
+	}
 
 	nonDefault := make([]string, 0)
 	if eff.DefaultEnforcementMode != defaults.DefaultEnforcementMode {
@@ -713,6 +994,39 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	if eff.AIAutoRevokeRunawayAgentToken != defaults.AIAutoRevokeRunawayAgentToken {
 		nonDefault = append(nonDefault, "ai_auto_revoke_runaway_agent_token")
 	}
+	if eff.AutonomyTemplate != defaults.AutonomyTemplate {
+		nonDefault = append(nonDefault, "autonomy_template")
+	}
+	if eff.ShadowMode != defaults.ShadowMode {
+		nonDefault = append(nonDefault, "shadow_mode")
+	}
+	if eff.AutonomyPaused != defaults.AutonomyPaused {
+		nonDefault = append(nonDefault, "autonomy_paused")
+	}
+	if eff.AutoQuarantineMode != defaults.AutoQuarantineMode {
+		nonDefault = append(nonDefault, "auto_quarantine_mode")
+	}
+	if eff.AutoQuarantineMinDistinctPRs != defaults.AutoQuarantineMinDistinctPRs {
+		nonDefault = append(nonDefault, "auto_quarantine_min_distinct_prs")
+	}
+	if eff.AutoQuarantineWindowHours != defaults.AutoQuarantineWindowHours {
+		nonDefault = append(nonDefault, "auto_quarantine_window_hours")
+	}
+	if eff.AutoQuarantineMinConfidence != defaults.AutoQuarantineMinConfidence {
+		nonDefault = append(nonDefault, "auto_quarantine_min_confidence")
+	}
+	if eff.ReproposeCooldownHours != defaults.ReproposeCooldownHours {
+		nonDefault = append(nonDefault, "repropose_cooldown_hours")
+	}
+	if eff.RequireHumanApproval != defaults.RequireHumanApproval {
+		nonDefault = append(nonDefault, "require_human_approval")
+	}
+	if eff.AllowAutoQuarantine != defaults.AllowAutoQuarantine {
+		nonDefault = append(nonDefault, "allow_auto_quarantine")
+	}
+	if eff.HardMaxAutoQuarantineRatio != defaults.HardMaxAutoQuarantineRatio {
+		nonDefault = append(nonDefault, "hard_max_auto_quarantine_ratio")
+	}
 	sort.Strings(nonDefault)
 
 	return ResolvedPolicySnapshot{
@@ -725,15 +1039,19 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 }
 
 func clampInt(key string, req, minVal, maxVal int, maxSource string, clamped *[]ClampedField) (int, string) {
+	return clampIntWithSources(key, req, minVal, "platform_hard_limit", maxVal, maxSource, clamped)
+}
+
+func clampIntWithSources(key string, req, minVal int, minSource string, maxVal int, maxSource string, clamped *[]ClampedField) (int, string) {
 	if req < minVal {
 		*clamped = append(*clamped, ClampedField{
 			Key:         key,
 			Requested:   req,
 			Applied:     minVal,
-			LimitSource: "platform_hard_limit",
+			LimitSource: minSource,
 			Reason:      fmt.Sprintf("%s must be >= %d", key, minVal),
 		})
-		return minVal, "platform_hard_limit"
+		return minVal, minSource
 	}
 	if req > maxVal {
 		*clamped = append(*clamped, ClampedField{

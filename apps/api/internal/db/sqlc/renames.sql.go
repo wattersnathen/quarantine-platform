@@ -292,7 +292,7 @@ func (q *Queries) ListTestSpecRenamesByRepo(ctx context.Context, arg ListTestSpe
 }
 
 const listTestSpecsByKeys = `-- name: ListTestSpecsByKeys :many
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1
   AND test_key = ANY($2::text[])
@@ -331,6 +331,14 @@ func (q *Queries) ListTestSpecsByKeys(ctx context.Context, arg ListTestSpecsByKe
 			&i.TestTitle,
 			&i.OwnerSource,
 			&i.LastSeenOnDefaultBranchAt,
+			&i.HumanLocked,
+			&i.HumanLockReason,
+			&i.HumanLockedBy,
+			&i.HumanLockedAt,
+			&i.ReproposeCooldownUntil,
+			&i.LastHumanOverrideReason,
+			&i.LastHumanOverrideBy,
+			&i.LastHumanOverrideAt,
 		); err != nil {
 			return nil, err
 		}
@@ -343,7 +351,7 @@ func (q *Queries) ListTestSpecsByKeys(ctx context.Context, arg ListTestSpecsByKe
 }
 
 const listTestSpecsByRepoAndFilePaths = `-- name: ListTestSpecsByRepoAndFilePaths :many
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1
   AND repo_id = $2
@@ -385,6 +393,14 @@ func (q *Queries) ListTestSpecsByRepoAndFilePaths(ctx context.Context, arg ListT
 			&i.TestTitle,
 			&i.OwnerSource,
 			&i.LastSeenOnDefaultBranchAt,
+			&i.HumanLocked,
+			&i.HumanLockReason,
+			&i.HumanLockedBy,
+			&i.HumanLockedAt,
+			&i.ReproposeCooldownUntil,
+			&i.LastHumanOverrideReason,
+			&i.LastHumanOverrideBy,
+			&i.LastHumanOverrideAt,
 		); err != nil {
 			return nil, err
 		}
@@ -397,7 +413,7 @@ func (q *Queries) ListTestSpecsByRepoAndFilePaths(ctx context.Context, arg ListT
 }
 
 const lockTestSpecsByIDsForUpdate = `-- name: LockTestSpecsByIDsForUpdate :many
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1
   AND id = ANY($2::uuid[])
@@ -437,6 +453,14 @@ func (q *Queries) LockTestSpecsByIDsForUpdate(ctx context.Context, arg LockTestS
 			&i.TestTitle,
 			&i.OwnerSource,
 			&i.LastSeenOnDefaultBranchAt,
+			&i.HumanLocked,
+			&i.HumanLockReason,
+			&i.HumanLockedBy,
+			&i.HumanLockedAt,
+			&i.ReproposeCooldownUntil,
+			&i.LastHumanOverrideReason,
+			&i.LastHumanOverrideBy,
+			&i.LastHumanOverrideAt,
 		); err != nil {
 			return nil, err
 		}
@@ -456,7 +480,7 @@ SET test_key = $3,
 WHERE org_id = $1
   AND id = $2
   AND current_state IN ('HEALTHY', 'RETIRED')
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 `
 
 type SupersedeInactiveTestSpecParams struct {
@@ -486,6 +510,14 @@ func (q *Queries) SupersedeInactiveTestSpec(ctx context.Context, arg SupersedeIn
 		&i.TestTitle,
 		&i.OwnerSource,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 	)
 	return i, err
 }
@@ -497,7 +529,7 @@ SET fix_pr_url = $3,
 WHERE org_id = $1
   AND id = $2
   AND resolved_at IS NULL
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url, autonomy_origin, llm_usage_event_id, reverted_by_user, reverted_at, revert_reason
 `
 
 type UpdateQuarantineFixPRURLParams struct {
@@ -533,6 +565,11 @@ func (q *Queries) UpdateQuarantineFixPRURL(ctx context.Context, arg UpdateQuaran
 		&i.SlaLastNotifiedAt,
 		&i.SlaDeliveryStatus,
 		&i.FixPrUrl,
+		&i.AutonomyOrigin,
+		&i.LlmUsageEventID,
+		&i.RevertedByUser,
+		&i.RevertedAt,
+		&i.RevertReason,
 	)
 	return i, err
 }
@@ -543,7 +580,7 @@ SET file_path = $3,
     test_key = $4,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 `
 
 type UpdateTestSpecPathAndKeyParams struct {
@@ -579,6 +616,14 @@ func (q *Queries) UpdateTestSpecPathAndKey(ctx context.Context, arg UpdateTestSp
 		&i.TestTitle,
 		&i.OwnerSource,
 		&i.LastSeenOnDefaultBranchAt,
+		&i.HumanLocked,
+		&i.HumanLockReason,
+		&i.HumanLockedBy,
+		&i.HumanLockedAt,
+		&i.ReproposeCooldownUntil,
+		&i.LastHumanOverrideReason,
+		&i.LastHumanOverrideBy,
+		&i.LastHumanOverrideAt,
 	)
 	return i, err
 }

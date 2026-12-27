@@ -402,6 +402,7 @@ INSERT INTO llm_usage_events (
     org_id,
     repo_id,
     quarantine_record_id,
+    test_spec_id,
     provider,
     model,
     prompt_version,
@@ -420,15 +421,16 @@ INSERT INTO llm_usage_events (
     error_code,
     circuit_broken
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
 )
-RETURNING id, org_id, repo_id, quarantine_record_id, provider, model, prompt_version, operation, input_tokens, cached_input_tokens, output_tokens, thinking_tokens, total_tokens, latency_ms, http_status, retry_attempt, estimated_cost_usd_micros, outcome_verdict, confidence, error_code, circuit_broken, created_at
+RETURNING id, org_id, repo_id, quarantine_record_id, provider, model, prompt_version, operation, input_tokens, cached_input_tokens, output_tokens, thinking_tokens, total_tokens, latency_ms, http_status, retry_attempt, estimated_cost_usd_micros, outcome_verdict, confidence, error_code, circuit_broken, created_at, test_spec_id
 `
 
 type InsertLLMUsageEventParams struct {
 	OrgID                  uuid.UUID     `json:"org_id"`
 	RepoID                 *uuid.UUID    `json:"repo_id"`
 	QuarantineRecordID     *uuid.UUID    `json:"quarantine_record_id"`
+	TestSpecID             *uuid.UUID    `json:"test_spec_id"`
 	Provider               string        `json:"provider"`
 	Model                  string        `json:"model"`
 	PromptVersion          string        `json:"prompt_version"`
@@ -453,6 +455,7 @@ func (q *Queries) InsertLLMUsageEvent(ctx context.Context, arg InsertLLMUsageEve
 		arg.OrgID,
 		arg.RepoID,
 		arg.QuarantineRecordID,
+		arg.TestSpecID,
 		arg.Provider,
 		arg.Model,
 		arg.PromptVersion,
@@ -495,6 +498,7 @@ func (q *Queries) InsertLLMUsageEvent(ctx context.Context, arg InsertLLMUsageEve
 		&i.ErrorCode,
 		&i.CircuitBroken,
 		&i.CreatedAt,
+		&i.TestSpecID,
 	)
 	return i, err
 }

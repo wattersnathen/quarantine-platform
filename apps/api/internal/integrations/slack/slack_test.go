@@ -193,6 +193,39 @@ func TestBuildSLABreachCard_EscapesAndRendersTier(t *testing.T) {
 	}
 }
 
+func TestBuildAutoQuarantinedCard_RendersUndoButtonAndEscapesMrkdwn(t *testing.T) {
+	recID := uuid.New()
+	fallback, blocks := BuildAutoQuarantinedCard(CardContext{
+		QuarantineRecordID: recID,
+		RepoFullName:       "acme/web",
+		Suite:              "playwright",
+		CanonicalName:      "Checkout <https://evil.test|click> & pay",
+		EnforcementMode:    "soft_fail",
+		ReasonSummary:      "Auto-quarantined after 3 unrelated PRs",
+		AppBaseURL:         "https://app.quarantine.dev",
+	})
+	if fallback == "" || len(blocks) != 3 {
+		t.Fatalf("expected 3 blocks and non-empty fallback, got %d (%q)", len(blocks), fallback)
+	}
+	if containsRawLink(fallback) {
+		t.Fatalf("expected mrkdwn characters escaped in auto-quarantine fallback text, got: %s", fallback)
+	}
+	section := blocks[1]["text"].(map[string]any)["text"].(string)
+	if containsRawLink(section) {
+		t.Fatalf("expected mrkdwn characters escaped in auto-quarantine section, got: %s", section)
+	}
+	elems := blocks[2]["elements"].([]map[string]any)
+	if len(elems) != 2 {
+		t.Fatalf("expected 2 action elements (Revert Undo + Inspect), got %d", len(elems))
+	}
+	if elems[0]["action_id"] != ActionAutonomyRevertUndo || elems[0]["style"] != "danger" {
+		t.Fatalf("expected danger Revert Undo button with action_id=%s, got %+v", ActionAutonomyRevertUndo, elems[0])
+	}
+	if elems[1]["url"] != "https://app.quarantine.dev/" {
+		t.Fatalf("expected Inspect URL button, got %+v", elems[1])
+	}
+}
+
 func containsRawLink(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] == '<' || s[i] == '>' {

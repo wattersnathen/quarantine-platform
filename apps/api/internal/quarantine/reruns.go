@@ -822,19 +822,25 @@ func (s *Service) applyRerunIngestionTx(
 			}
 
 		case RerunStatusPassed:
+			canAutoUnquarantine := resolvedPolicy.Effective.AutoUnquarantineAfterBurnIn &&
+				!spec.HumanLocked &&
+				!resolvedPolicy.Effective.AutonomyPaused &&
+				!resolvedPolicy.Effective.RequireHumanApproval
+
 			rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateProposedUnquarantine, resolvedPolicy, map[string]any{
 				"rerun_job_id":      jobRow.ID,
 				"passed_iterations": newPassed,
 				"required_burn_in":  policyRequired,
 				"trigger":           "burn_in_passed",
-				"skip_slack_notify": resolvedPolicy.Effective.AutoUnquarantineAfterBurnIn,
+				"skip_slack_notify": canAutoUnquarantine && !resolvedPolicy.Effective.ShadowMode,
 			})
 			if err != nil {
 				return "", err
 			}
 
-			// Optional policy-driven auto-unquarantine after verified Burn-In passes.
-			if resolvedPolicy.Effective.AutoUnquarantineAfterBurnIn {
+			// Optional policy-driven auto-unquarantine after verified Burn-In passes,
+			// strictly respecting per-spec human locks, Pause Autonomy kill-switch, and Shadow Mode.
+			if canAutoUnquarantine && !resolvedPolicy.Effective.ShadowMode {
 				rec, spec, err = transitionRecordSystemTx(ctx, q, tx, s.jobInserter(), tc, rec, spec, StateHealthy, resolvedPolicy, map[string]any{
 					"rerun_job_id":      jobRow.ID,
 					"passed_iterations": newPassed,
@@ -844,7 +850,42 @@ func (s *Service) applyRerunIngestionTx(
 				if err != nil {
 					return "", err
 				}
+				if err := q.UpsertAnalyticsDailyAutonomyMetrics(ctx, sqlcdb.UpsertAnalyticsDailyAutonomyMetricsParams{
+					OrgID:                      tc.OrgID,
+					RepoID:                     spec.RepoID,
+					BucketDate:                 pgtype.Date{Time: utcDayFloor(now), Valid: true},
+					AutoQuarantinesActivated:   0,
+					AutoQuarantinesReverted:    0,
+					AutoUnquarantinesCompleted: 1,
+				}); err != nil {
+					return "", err
+				}
 			} else {
+				if canAutoUnquarantine && resolvedPolicy.Effective.ShadowMode {
+					shadowPayload, mErr := json.Marshal(map[string]any{
+						"repo_id":              spec.RepoID,
+						"quarantine_record_id": rec.ID,
+						"test_spec_id":         spec.ID,
+						"rerun_job_id":         jobRow.ID,
+						"passed_iterations":    newPassed,
+						"required_burn_in":     policyRequired,
+						"recovery_cycle":       rec.RecoveryCycle,
+						"resolved_policy":      resolvedPolicy,
+					})
+					if mErr != nil {
+						return "", mErr
+					}
+					if _, err := q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+						OrgID:       tc.OrgID,
+						EventType:   "autonomy.shadow.would_unquarantine",
+						AggregateID: rec.ID,
+						ActorID:     "policy-engine",
+						ActorType:   "system",
+						Payload:     shadowPayload,
+					}); err != nil {
+						return "", err
+					}
+				}
 				// Record a unified PENDING UNQUARANTINE_PROPOSAL in approval_requests scoped to this recovery_cycle.
 				if _, err := createApprovalRequestTx(
 					ctx, q, tx,
@@ -858,6 +899,9 @@ func (s *Service) applyRerunIngestionTx(
 						"passed_iterations": newPassed,
 						"required_burn_in":  policyRequired,
 						"recovery_cycle":    rec.RecoveryCycle,
+						"human_locked":      spec.HumanLocked,
+						"autonomy_paused":   resolvedPolicy.Effective.AutonomyPaused,
+						"shadow_mode":       resolvedPolicy.Effective.ShadowMode,
 						"resolved_policy":   resolvedPolicy,
 					},
 					nil,

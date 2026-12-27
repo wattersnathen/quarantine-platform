@@ -604,6 +604,17 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 			return err
 		}
 
+		// Record Layer 3 human-agreement feedback against originating drift_judge call if present.
+		if in.Action == DriftActionAppendSignature || in.Action == DriftActionEscalateRegression {
+			driftSurface := "api"
+			if strings.HasPrefix(tc.ActorID, "slack:") {
+				driftSurface = "slack"
+			}
+			if err := recordDriftHumanFeedbackTx(ctx, q, tc.OrgID, spec.RepoID, rec.ID, spec.ID, inc, in.Action, driftSurface, notes, tc.ActorID); err != nil {
+				return err
+			}
+		}
+
 		switch in.Action {
 		case DriftActionAppendSignature:
 			if err := q.ResolveSiblingDriftIncidentsByHash(ctx, sqlcdb.ResolveSiblingDriftIncidentsByHashParams{

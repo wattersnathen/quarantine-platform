@@ -125,6 +125,14 @@ type AnalyticsDailyRepoMetric struct {
 	UnquarantineDurationSecondsSum int64       `json:"unquarantine_duration_seconds_sum"`
 	CreatedAt                      time.Time   `json:"created_at"`
 	UpdatedAt                      time.Time   `json:"updated_at"`
+	ShadowRunsTotal                int32       `json:"shadow_runs_total"`
+	ShadowRunsWouldUnblock         int32       `json:"shadow_runs_would_unblock"`
+	ShadowMaskedKnownFailures      int32       `json:"shadow_masked_known_failures"`
+	ShadowSkippedWouldCount        int32       `json:"shadow_skipped_would_count"`
+	ShadowDriftUnevaluatedCount    int32       `json:"shadow_drift_unevaluated_count"`
+	AutoQuarantinesActivated       int32       `json:"auto_quarantines_activated"`
+	AutoQuarantinesReverted        int32       `json:"auto_quarantines_reverted"`
+	AutoUnquarantinesCompleted     int32       `json:"auto_unquarantines_completed"`
 }
 
 type ApiKey struct {
@@ -220,6 +228,7 @@ type DriftIncident struct {
 	ResolvedAt                *time.Time    `json:"resolved_at"`
 	CreatedAt                 time.Time     `json:"created_at"`
 	UpdatedAt                 time.Time     `json:"updated_at"`
+	LlmUsageEventID           *uuid.UUID    `json:"llm_usage_event_id"`
 }
 
 type ExternalTicket struct {
@@ -273,6 +282,26 @@ type IntegrationConfig struct {
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
+type LlmHumanFeedback struct {
+	ID                 uuid.UUID     `json:"id"`
+	OrgID              uuid.UUID     `json:"org_id"`
+	RepoID             uuid.UUID     `json:"repo_id"`
+	QuarantineRecordID *uuid.UUID    `json:"quarantine_record_id"`
+	TestSpecID         *uuid.UUID    `json:"test_spec_id"`
+	LlmUsageEventID    *uuid.UUID    `json:"llm_usage_event_id"`
+	LlmOperation       string        `json:"llm_operation"`
+	Model              string        `json:"model"`
+	PromptVersion      string        `json:"prompt_version"`
+	LlmVerdict         string        `json:"llm_verdict"`
+	LlmConfidence      pgtype.Float8 `json:"llm_confidence"`
+	HumanDecision      string        `json:"human_decision"`
+	AgreedWithLlm      bool          `json:"agreed_with_llm"`
+	DecidedByUser      string        `json:"decided_by_user"`
+	DecisionSurface    string        `json:"decision_surface"`
+	Notes              string        `json:"notes"`
+	CreatedAt          time.Time     `json:"created_at"`
+}
+
 type LlmUsageEvent struct {
 	ID                     uuid.UUID     `json:"id"`
 	OrgID                  uuid.UUID     `json:"org_id"`
@@ -296,6 +325,7 @@ type LlmUsageEvent struct {
 	ErrorCode              string        `json:"error_code"`
 	CircuitBroken          bool          `json:"circuit_broken"`
 	CreatedAt              time.Time     `json:"created_at"`
+	TestSpecID             *uuid.UUID    `json:"test_spec_id"`
 }
 
 type McpToolInvocation struct {
@@ -392,6 +422,11 @@ type QuarantineRecord struct {
 	SlaLastNotifiedAt *time.Time  `json:"sla_last_notified_at"`
 	SlaDeliveryStatus string      `json:"sla_delivery_status"`
 	FixPrUrl          string      `json:"fix_pr_url"`
+	AutonomyOrigin    string      `json:"autonomy_origin"`
+	LlmUsageEventID   *uuid.UUID  `json:"llm_usage_event_id"`
+	RevertedByUser    pgtype.Text `json:"reverted_by_user"`
+	RevertedAt        *time.Time  `json:"reverted_at"`
+	RevertReason      string      `json:"revert_reason"`
 }
 
 type Repository struct {
@@ -446,6 +481,8 @@ type TestRun struct {
 	CreatedAt         time.Time   `json:"created_at"`
 	RerunJobID        *uuid.UUID  `json:"rerun_job_id"`
 	RerunExecutionKey pgtype.Text `json:"rerun_execution_key"`
+	ShadowMode        bool        `json:"shadow_mode"`
+	ShadowVerdict     pgtype.Text `json:"shadow_verdict"`
 }
 
 type TestRunResult struct {
@@ -465,26 +502,35 @@ type TestRunResult struct {
 	DurationMs        int32       `json:"duration_ms"`
 	RetryCount        int32       `json:"retry_count"`
 	CreatedAt         time.Time   `json:"created_at"`
+	ShadowWouldSkip   bool        `json:"shadow_would_skip"`
 }
 
 type TestSpec struct {
-	ID                        uuid.UUID  `json:"id"`
-	OrgID                     uuid.UUID  `json:"org_id"`
-	RepoID                    uuid.UUID  `json:"repo_id"`
-	TestKey                   string     `json:"test_key"`
-	Suite                     string     `json:"suite"`
-	FilePath                  string     `json:"file_path"`
-	CanonicalName             string     `json:"canonical_name"`
-	VariantKey                string     `json:"variant_key"`
-	OwnerTeam                 string     `json:"owner_team"`
-	CurrentState              string     `json:"current_state"`
-	LastSeenAt                time.Time  `json:"last_seen_at"`
-	CreatedAt                 time.Time  `json:"created_at"`
-	UpdatedAt                 time.Time  `json:"updated_at"`
-	DescribeHierarchy         []string   `json:"describe_hierarchy"`
-	TestTitle                 string     `json:"test_title"`
-	OwnerSource               string     `json:"owner_source"`
-	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
+	ID                        uuid.UUID   `json:"id"`
+	OrgID                     uuid.UUID   `json:"org_id"`
+	RepoID                    uuid.UUID   `json:"repo_id"`
+	TestKey                   string      `json:"test_key"`
+	Suite                     string      `json:"suite"`
+	FilePath                  string      `json:"file_path"`
+	CanonicalName             string      `json:"canonical_name"`
+	VariantKey                string      `json:"variant_key"`
+	OwnerTeam                 string      `json:"owner_team"`
+	CurrentState              string      `json:"current_state"`
+	LastSeenAt                time.Time   `json:"last_seen_at"`
+	CreatedAt                 time.Time   `json:"created_at"`
+	UpdatedAt                 time.Time   `json:"updated_at"`
+	DescribeHierarchy         []string    `json:"describe_hierarchy"`
+	TestTitle                 string      `json:"test_title"`
+	OwnerSource               string      `json:"owner_source"`
+	LastSeenOnDefaultBranchAt *time.Time  `json:"last_seen_on_default_branch_at"`
+	HumanLocked               bool        `json:"human_locked"`
+	HumanLockReason           string      `json:"human_lock_reason"`
+	HumanLockedBy             pgtype.Text `json:"human_locked_by"`
+	HumanLockedAt             *time.Time  `json:"human_locked_at"`
+	ReproposeCooldownUntil    *time.Time  `json:"repropose_cooldown_until"`
+	LastHumanOverrideReason   string      `json:"last_human_override_reason"`
+	LastHumanOverrideBy       pgtype.Text `json:"last_human_override_by"`
+	LastHumanOverrideAt       *time.Time  `json:"last_human_override_at"`
 }
 
 type TestSpecRename struct {

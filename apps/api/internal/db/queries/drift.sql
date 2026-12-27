@@ -115,29 +115,30 @@ INSERT INTO drift_incidents (
     resolution_notes,
     fix_pr_url,
     resolved_by_actor,
-    resolved_at
+    resolved_at,
+    llm_usage_event_id
 )
 VALUES (
     $1, $2, $3, $4, $5,
     $6, $7, $8, $9, $10,
     $11, $12, $13, $14, $15,
     $16, $17, $18, $19, $20,
-    $21, $22, $23, $24
+    $21, $22, $23, $24, $25
 )
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at;
+RETURNING *;
 
 -- name: GetDriftIncidentByTriggerResultID :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+SELECT *
 FROM drift_incidents
 WHERE org_id = $1 AND trigger_result_id = $2;
 
 -- name: GetDriftIncidentByID :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+SELECT *
 FROM drift_incidents
 WHERE org_id = $1 AND id = $2;
 
 -- name: GetDriftIncidentByIDForUpdate :one
-SELECT id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at
+SELECT *
 FROM drift_incidents
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
@@ -279,7 +280,7 @@ SET diagnosis_status = 'DIAGNOSING',
 WHERE org_id = $1
   AND id = $2
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at;
+RETURNING *;
 
 -- name: AnnotateDriftIncidentDiagnosis :one
 UPDATE drift_incidents
@@ -290,7 +291,7 @@ SET diagnosis_status = 'DIAGNOSING',
 WHERE org_id = $1
   AND id = $2
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at;
+RETURNING *;
 
 -- name: ResolveDriftIncident :one
 UPDATE drift_incidents
@@ -304,7 +305,7 @@ SET diagnosis_status = 'RESOLVED',
 WHERE org_id = $1
   AND id = $2
   AND diagnosis_status IN ('OPEN', 'DIAGNOSING')
-RETURNING id, org_id, repo_id, quarantine_record_id, test_spec_id, trigger_result_id, observed_hash, observed_error_type, observed_normalized_message, observed_stack_anchor, observed_failed_locator, closest_signature_id, vector_similarity, embedding_model, judge_model, llm_verdict, confidence, explanation, diagnosis_status, assigned_actor, resolution_action, resolution_notes, fix_pr_url, resolved_by_actor, resolved_at, created_at, updated_at;
+RETURNING *;
 
 -- name: ResolveSiblingDriftIncidentsByHash :exec
 UPDATE drift_incidents

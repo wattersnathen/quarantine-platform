@@ -110,13 +110,29 @@ func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) 
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ov.ConfigRevision)), "quarantine.yaml@") {
 		return OrganizationPolicyResult{}, fmt.Errorf("%w: config_revision cannot spoof quarantine.yaml@ provenance on organization policy updates", ErrValidation)
 	}
-	encoded, err := json.Marshal(ov)
-	if err != nil {
-		return OrganizationPolicyResult{}, err
-	}
 
 	var result OrganizationPolicyResult
 	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		locked, err := q.LockOrganizationForUpdate(ctx, tc.OrgID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		// Preserve stored org-wide Pause Autonomy kill-switch when a policy PUT omits autonomy_paused.
+		if ov.AutonomyPaused == nil && len(locked.PlanLimits) > 0 {
+			var stored struct {
+				AutonomyPaused *bool `json:"autonomy_paused"`
+			}
+			if err := json.Unmarshal(locked.PlanLimits, &stored); err == nil && stored.AutonomyPaused != nil {
+				ov.AutonomyPaused = stored.AutonomyPaused
+			}
+		}
+		encoded, err := json.Marshal(ov)
+		if err != nil {
+			return err
+		}
 		org, err := q.UpdateOrganizationPolicy(ctx, sqlcdb.UpdateOrganizationPolicyParams{
 			ID:         tc.OrgID,
 			PlanLimits: encoded,
@@ -177,18 +193,46 @@ func (s *Service) UpdateRepositoryPolicy(ctx context.Context, repoID uuid.UUID, 
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ov.ConfigRevision)), "quarantine.yaml@") {
 		return EffectivePolicyWithBudget{}, fmt.Errorf("%w: config_revision cannot spoof quarantine.yaml@ provenance on API policy updates", ErrValidation)
 	}
-	encoded, err := json.Marshal(ov)
-	if err != nil {
-		return EffectivePolicyWithBudget{}, err
-	}
 
 	var out EffectivePolicyWithBudget
 	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
 		org, err := q.GetOrganizationByID(ctx, tc.OrgID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
+			return err
+		}
+		existingRepo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		// Preserve stored repo-level Pause Autonomy kill-switch when a policy PUT omits autonomy_paused.
+		if ov.AutonomyPaused == nil && len(existingRepo.PolicyConfig) > 0 {
+			var stored struct {
+				AutonomyPaused *bool `json:"autonomy_paused"`
+			}
+			if err := json.Unmarshal(existingRepo.PolicyConfig, &stored); err == nil && stored.AutonomyPaused != nil {
+				ov.AutonomyPaused = stored.AutonomyPaused
+			}
+		}
+		encoded, err := json.Marshal(ov)
+		if err != nil {
 			return err
 		}
 		repoRow, err := q.UpdateRepositoryPolicy(ctx, sqlcdb.UpdateRepositoryPolicyParams{

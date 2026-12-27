@@ -115,6 +115,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		ManifestVersion   string                   `json:"manifest_version"`
 		RerunJobID        *uuid.UUID               `json:"rerun_job_id"`
 		RerunExecutionKey string                   `json:"rerun_execution_key"`
+		NativeExitCode    *int                     `json:"native_exit_code"`
 		Suite             string                   `json:"suite"`
 		ReportFormat      string                   `json:"report_format"`
 		RawReport         string                   `json:"raw_report"`
@@ -163,6 +164,7 @@ func (h *handler) handleIngestRuns(w http.ResponseWriter, r *http.Request) {
 		ManifestVersion:   req.ManifestVersion,
 		RerunJobID:        req.RerunJobID,
 		RerunExecutionKey: req.RerunExecutionKey,
+		NativeExitCode:    req.NativeExitCode,
 		Observations:      observations,
 		RunErrors:         runErrors,
 	})
@@ -528,6 +530,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "external_tenant_already_bound", err.Error())
 	case errors.Is(err, quarantine.ErrWasteAlertAlreadyResolved):
 		writeError(w, http.StatusConflict, "waste_alert_already_resolved", err.Error())
+	case errors.Is(err, quarantine.ErrNotReversibleAutonomy):
+		writeError(w, http.StatusConflict, "not_reversible_autonomy", err.Error())
+	case errors.Is(err, quarantine.ErrReproposeCooldownActive):
+		writeError(w, http.StatusConflict, "repropose_cooldown_active", err.Error())
 	case errors.Is(err, quarantine.ErrMCPRateLimited):
 		writeError(w, http.StatusTooManyRequests, "mcp_rate_limited", err.Error())
 	case errors.Is(err, quarantine.ErrJobQueueUnavailable):

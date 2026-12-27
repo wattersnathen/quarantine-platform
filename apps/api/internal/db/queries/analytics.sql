@@ -146,6 +146,7 @@ WHERE qr.org_id = $1
   AND qr.status = 'HEALTHY'
   AND qr.quarantined_at IS NOT NULL
   AND qr.resolved_at IS NOT NULL
+  AND qr.reverted_at IS NULL
   AND qr.resolved_at >= $2
   AND qr.resolved_at < $3
   AND (sqlc.narg('repo_id')::uuid IS NULL OR ts.repo_id = sqlc.narg('repo_id')::uuid);

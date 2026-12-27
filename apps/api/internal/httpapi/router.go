@@ -110,6 +110,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 
 		r.With(tenant.RequireScope("org:read")).Get("/orgs/current", h.handleGetCurrentOrg)
 		r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove)).Put("/orgs/current/policy", h.handleUpdateOrgPolicy)
+		r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Post("/orgs/current/autonomy/pause", h.handlePauseOrgAutonomy)
 
 		r.Route("/api-keys", func(r chi.Router) {
 			r.Use(tenant.RequireScope("keys:manage"))
@@ -126,6 +127,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/effective-policy", h.handleGetEffectivePolicy)
 			r.With(tenant.RequireScope("repos:write")).Put("/{id}/policy", h.handleUpdateRepoPolicy)
 			r.With(tenant.RequireScope("repos:write")).Post("/{id}/policy/sync-yaml", h.handleSyncRepoPolicyYAML)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Post("/{id}/autonomy/pause", h.handlePauseRepoAutonomy)
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/renames", h.handleListRepoRenames)
 			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeSpecsMigrate)).Post("/{id}/renames", h.handleMigrateRepoRenames)
 		})
@@ -155,6 +157,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/approvals/{approval_id}", h.handleDecideApprovalRequest)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/dispatch-agent", h.handleDispatchAgent)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/agent-deliveries", h.handleListAgentDeliveriesByQuarantine)
+			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantinePropose, quarantine.ScopeQuarantineApprove)).Post("/{id}/revert", h.handleRevertQuarantine)
 		})
 
 		r.Route("/agent-webhooks", func(r chi.Router) {
@@ -191,10 +194,12 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 		r.Route("/specs", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListSpecs)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetSpec)
+			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Put("/{id}/human-lock", h.handleUpdateSpecHumanLock)
 		})
 
 		r.Route("/analytics", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/overview", h.handleGetAnalyticsOverview)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/shadow-roi", h.handleGetShadowROI)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/ai-telemetry", h.handleGetAITelemetry)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/ai-waste-alerts", h.handleListAIWasteAlerts)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Post("/ai-waste-alerts/{id}/acknowledge", h.handleAcknowledgeAIWasteAlert)

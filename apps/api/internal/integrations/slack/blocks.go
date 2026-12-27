@@ -20,6 +20,7 @@ const (
 	ActionDriftAppendSignature = "drift_append_signature"
 	ActionUnquarantineApprove  = "unquarantine_approve"
 	ActionUnquarantineReject   = "unquarantine_reject"
+	ActionAutonomyRevertUndo   = "autonomy_revert_undo"
 )
 
 // ActionValue is the structured button payload embedded in Slack Block Kit interactive buttons.
@@ -82,6 +83,42 @@ func BuildProposalCard(c CardContext) (string, []map[string]any) {
 			buttonBlock("Approve Skip", ActionApproveSkip, val, ""),
 			buttonBlock("Reject", ActionRejectProposal, val, "danger"),
 		),
+	}
+	return fallback, blocks
+}
+
+// BuildAutoQuarantinedCard constructs the interactive Slack Block Kit notification for
+// quarantine.autonomy.activated (Tier 2 auto_soft_fail) with a 1-click Revert / Undo button.
+func BuildAutoQuarantinedCard(c CardContext) (string, []map[string]any) {
+	val := marshalActionValue(c.QuarantineRecordID, nil, nil)
+	specLabel := formatSpecLabel(c)
+	mode := strings.TrimSpace(c.EnforcementMode)
+	if mode == "" {
+		mode = "soft_fail"
+	}
+	fallback := fmt.Sprintf("Auto-Quarantined (%s): %s (%s)", escapeMrkdwn(mode), escapeMrkdwn(c.CanonicalName), escapeMrkdwn(c.RepoFullName))
+
+	actionElems := []map[string]any{
+		buttonBlock("Revert / Undo Auto-Quarantine", ActionAutonomyRevertUndo, val, "danger"),
+	}
+	if specURL := safeHTTPSPath(c.AppBaseURL, "/"); specURL != "" {
+		actionElems = append(actionElems, map[string]any{
+			"type": "button",
+			"text": map[string]any{"type": "plain_text", "text": "Inspect"},
+			"url":  specURL,
+		})
+	}
+
+	blocks := []map[string]any{
+		headerBlock("Spec Auto-Quarantined (Soft-Fail)"),
+		sectionBlock(fmt.Sprintf("*Spec:* %s\n*Repo:* `%s` | *Suite:* `%s` | *Mode:* `%s`\n*Reason:* %s\nClick *Revert / Undo Auto-Quarantine* to restore this spec to `HEALTHY` and start a cooldown.",
+			escapeMrkdwn(specLabel),
+			escapeMrkdwn(c.RepoFullName),
+			escapeMrkdwn(c.Suite),
+			escapeMrkdwn(mode),
+			escapeMrkdwn(truncateText(c.ReasonSummary, 300)),
+		)),
+		actionsBlock(actionElems...),
 	}
 	return fallback, blocks
 }

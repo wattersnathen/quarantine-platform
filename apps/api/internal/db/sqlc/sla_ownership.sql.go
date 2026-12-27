@@ -44,7 +44,33 @@ type AdvanceSLANotifiedTierParams struct {
 	SlaDeliveryStatus string     `json:"sla_delivery_status"`
 }
 
-func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANotifiedTierParams) (QuarantineRecord, error) {
+type AdvanceSLANotifiedTierRow struct {
+	ID                uuid.UUID   `json:"id"`
+	OrgID             uuid.UUID   `json:"org_id"`
+	TestSpecID        uuid.UUID   `json:"test_spec_id"`
+	Status            string      `json:"status"`
+	EnforcementMode   string      `json:"enforcement_mode"`
+	ReasonSummary     string      `json:"reason_summary"`
+	OwnerHandle       string      `json:"owner_handle"`
+	CreatedByActor    string      `json:"created_by_actor"`
+	ApprovedByUser    pgtype.Text `json:"approved_by_user"`
+	MaskedCiHits      int32       `json:"masked_ci_hits"`
+	SlaDueAt          *time.Time  `json:"sla_due_at"`
+	QuarantinedAt     *time.Time  `json:"quarantined_at"`
+	ResolvedAt        *time.Time  `json:"resolved_at"`
+	CreatedAt         time.Time   `json:"created_at"`
+	UpdatedAt         time.Time   `json:"updated_at"`
+	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
+	ConsecutivePasses int32       `json:"consecutive_passes"`
+	RecoveryCycle     int32       `json:"recovery_cycle"`
+	OwnerSource       string      `json:"owner_source"`
+	SlaNotifiedTier   int16       `json:"sla_notified_tier"`
+	SlaLastNotifiedAt *time.Time  `json:"sla_last_notified_at"`
+	SlaDeliveryStatus string      `json:"sla_delivery_status"`
+	FixPrUrl          string      `json:"fix_pr_url"`
+}
+
+func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANotifiedTierParams) (AdvanceSLANotifiedTierRow, error) {
 	row := q.db.QueryRow(ctx, advanceSLANotifiedTier,
 		arg.OrgID,
 		arg.ID,
@@ -52,7 +78,7 @@ func (q *Queries) AdvanceSLANotifiedTier(ctx context.Context, arg AdvanceSLANoti
 		arg.SlaLastNotifiedAt,
 		arg.SlaDeliveryStatus,
 	)
-	var i QuarantineRecord
+	var i AdvanceSLANotifiedTierRow
 	err := row.Scan(
 		&i.ID,
 		&i.OrgID,
@@ -412,7 +438,33 @@ type UpdateQuarantineOwnershipParams struct {
 	Column5     bool      `json:"column_5"`
 }
 
-func (q *Queries) UpdateQuarantineOwnership(ctx context.Context, arg UpdateQuarantineOwnershipParams) (QuarantineRecord, error) {
+type UpdateQuarantineOwnershipRow struct {
+	ID                uuid.UUID   `json:"id"`
+	OrgID             uuid.UUID   `json:"org_id"`
+	TestSpecID        uuid.UUID   `json:"test_spec_id"`
+	Status            string      `json:"status"`
+	EnforcementMode   string      `json:"enforcement_mode"`
+	ReasonSummary     string      `json:"reason_summary"`
+	OwnerHandle       string      `json:"owner_handle"`
+	CreatedByActor    string      `json:"created_by_actor"`
+	ApprovedByUser    pgtype.Text `json:"approved_by_user"`
+	MaskedCiHits      int32       `json:"masked_ci_hits"`
+	SlaDueAt          *time.Time  `json:"sla_due_at"`
+	QuarantinedAt     *time.Time  `json:"quarantined_at"`
+	ResolvedAt        *time.Time  `json:"resolved_at"`
+	CreatedAt         time.Time   `json:"created_at"`
+	UpdatedAt         time.Time   `json:"updated_at"`
+	LastConfirmedAt   *time.Time  `json:"last_confirmed_at"`
+	ConsecutivePasses int32       `json:"consecutive_passes"`
+	RecoveryCycle     int32       `json:"recovery_cycle"`
+	OwnerSource       string      `json:"owner_source"`
+	SlaNotifiedTier   int16       `json:"sla_notified_tier"`
+	SlaLastNotifiedAt *time.Time  `json:"sla_last_notified_at"`
+	SlaDeliveryStatus string      `json:"sla_delivery_status"`
+	FixPrUrl          string      `json:"fix_pr_url"`
+}
+
+func (q *Queries) UpdateQuarantineOwnership(ctx context.Context, arg UpdateQuarantineOwnershipParams) (UpdateQuarantineOwnershipRow, error) {
 	row := q.db.QueryRow(ctx, updateQuarantineOwnership,
 		arg.OrgID,
 		arg.ID,
@@ -420,7 +472,7 @@ func (q *Queries) UpdateQuarantineOwnership(ctx context.Context, arg UpdateQuara
 		arg.OwnerSource,
 		arg.Column5,
 	)
-	var i QuarantineRecord
+	var i UpdateQuarantineOwnershipRow
 	err := row.Scan(
 		&i.ID,
 		&i.OrgID,
@@ -468,7 +520,27 @@ type UpdateTestSpecOwnershipParams struct {
 	Column5     bool      `json:"column_5"`
 }
 
-func (q *Queries) UpdateTestSpecOwnership(ctx context.Context, arg UpdateTestSpecOwnershipParams) (TestSpec, error) {
+type UpdateTestSpecOwnershipRow struct {
+	ID                        uuid.UUID  `json:"id"`
+	OrgID                     uuid.UUID  `json:"org_id"`
+	RepoID                    uuid.UUID  `json:"repo_id"`
+	TestKey                   string     `json:"test_key"`
+	Suite                     string     `json:"suite"`
+	FilePath                  string     `json:"file_path"`
+	CanonicalName             string     `json:"canonical_name"`
+	VariantKey                string     `json:"variant_key"`
+	OwnerTeam                 string     `json:"owner_team"`
+	CurrentState              string     `json:"current_state"`
+	LastSeenAt                time.Time  `json:"last_seen_at"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
+	DescribeHierarchy         []string   `json:"describe_hierarchy"`
+	TestTitle                 string     `json:"test_title"`
+	OwnerSource               string     `json:"owner_source"`
+	LastSeenOnDefaultBranchAt *time.Time `json:"last_seen_on_default_branch_at"`
+}
+
+func (q *Queries) UpdateTestSpecOwnership(ctx context.Context, arg UpdateTestSpecOwnershipParams) (UpdateTestSpecOwnershipRow, error) {
 	row := q.db.QueryRow(ctx, updateTestSpecOwnership,
 		arg.OrgID,
 		arg.ID,
@@ -476,7 +548,7 @@ func (q *Queries) UpdateTestSpecOwnership(ctx context.Context, arg UpdateTestSpe
 		arg.OwnerSource,
 		arg.Column5,
 	)
-	var i TestSpec
+	var i UpdateTestSpecOwnershipRow
 	err := row.Scan(
 		&i.ID,
 		&i.OrgID,

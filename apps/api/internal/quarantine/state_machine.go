@@ -28,6 +28,10 @@ const (
 	ScopeQuarantineApprove = tenant.ScopeQuarantineApprove
 	ScopeRunsIngest        = "runs:ingest"
 	ScopeSpecsMigrate      = "specs:migrate"
+
+	AutonomyOriginHuman         = "human"
+	AutonomyOriginAgentProposal = "agent_proposal"
+	AutonomyOriginPolicyEngine  = "policy_engine"
 )
 
 var (
@@ -57,6 +61,8 @@ var (
 	ErrInvalidApprovalRequestType    = errors.New("invalid approval request_type (must be QUARANTINE_PROPOSAL or UNQUARANTINE_PROPOSAL)")
 	ErrWasteAlertAlreadyResolved     = errors.New("waste alert is already acknowledged or resolved")
 	ErrMCPRateLimited                = errors.New("MCP per-record rate limit exceeded without state progress")
+	ErrNotReversibleAutonomy         = errors.New("only active policy-engine auto-quarantines can be reverted via 1-click undo")
+	ErrReproposeCooldownActive       = errors.New("spec is in human-override repropose cooldown")
 	ErrNotFound                      = errors.New("resource not found")
 )
 
@@ -181,6 +187,24 @@ func ValidateTransition(from, to State, tc tenant.Context) error {
 		return ValidateApprovalAuthority(tc, fmt.Sprintf("transition %s -> %s", from, to))
 	}
 
+	return nil
+}
+
+// ValidateRevertTransition enforces the centralized state-machine guard for 1-click Undo
+// of an automated policy-engine quarantine (Invariants #8, #14, #15):
+//   - Only human user principals with quarantine:approve scope may revert (never agents/CI).
+//   - Only active quarantines activated by autonomy_origin = 'policy_engine' are eligible;
+//     human-approved quarantines must continue to pass Burn-In before returning to HEALTHY.
+func ValidateRevertTransition(from State, autonomyOrigin string, tc tenant.Context) error {
+	if err := ValidateApprovalAuthority(tc, "revert automated quarantine"); err != nil {
+		return err
+	}
+	if autonomyOrigin != AutonomyOriginPolicyEngine {
+		return fmt.Errorf("%w (autonomy_origin=%q)", ErrNotReversibleAutonomy, autonomyOrigin)
+	}
+	if !IsActiveQuarantineState(from) {
+		return fmt.Errorf("%w: cannot revert quarantine in state %s", ErrInvalidTransition, from)
+	}
 	return nil
 }
 

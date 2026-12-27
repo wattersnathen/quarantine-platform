@@ -22,7 +22,7 @@ SET suite = EXCLUDED.suite,
     variant_key = EXCLUDED.variant_key,
     last_seen_at = now(),
     updated_at = now()
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at;
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at;
 
 -- name: TouchTestSpecDefaultBranchSeen :exec
 UPDATE test_specs
@@ -31,13 +31,13 @@ SET last_seen_on_default_branch_at = now(),
 WHERE org_id = $1 AND id = $2;
 
 -- name: GetTestSpecByIDForUpdate :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
 
 -- name: GetTestSpecByKey :one
-SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at
+SELECT id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at
 FROM test_specs
 WHERE org_id = $1 AND test_key = $2;
 
@@ -46,7 +46,7 @@ UPDATE test_specs
 SET current_state = $3,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at;
+RETURNING id, org_id, repo_id, test_key, suite, file_path, canonical_name, variant_key, owner_team, current_state, last_seen_at, created_at, updated_at, describe_hierarchy, test_title, owner_source, last_seen_on_default_branch_at, human_locked, human_lock_reason, human_locked_by, human_locked_at, repropose_cooldown_until, last_human_override_reason, last_human_override_by, last_human_override_at;
 
 -- name: CreateQuarantineRecord :one
 INSERT INTO quarantine_records (
@@ -61,13 +61,15 @@ INSERT INTO quarantine_records (
     sla_due_at,
     quarantined_at,
     resolved_at,
-    owner_source
+    owner_source,
+    autonomy_origin,
+    llm_usage_event_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING *;
 
 -- name: GetActiveQuarantineBySpecID :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+SELECT *
 FROM quarantine_records
 WHERE org_id = $1 AND test_spec_id = $2 AND resolved_at IS NULL;
 
@@ -93,7 +95,7 @@ JOIN test_specs ts
 WHERE qr.org_id = $1 AND qr.id = $2;
 
 -- name: GetQuarantineRecordByIDForUpdate :one
-SELECT id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url
+SELECT *
 FROM quarantine_records
 WHERE org_id = $1 AND id = $2
 FOR UPDATE;
@@ -120,6 +122,10 @@ SELECT
     qr.consecutive_passes,
     qr.recovery_cycle,
     qr.fix_pr_url,
+    qr.autonomy_origin,
+    qr.reverted_by_user,
+    qr.reverted_at,
+    qr.revert_reason,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -157,6 +163,10 @@ SELECT
     qr.consecutive_passes,
     qr.recovery_cycle,
     qr.fix_pr_url,
+    qr.autonomy_origin,
+    qr.reverted_by_user,
+    qr.reverted_at,
+    qr.revert_reason,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
@@ -193,7 +203,7 @@ SET status = $3,
     fix_pr_url = $13,
     updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, test_spec_id, status, enforcement_mode, reason_summary, owner_handle, created_by_actor, approved_by_user, masked_ci_hits, sla_due_at, quarantined_at, resolved_at, created_at, updated_at, last_confirmed_at, consecutive_passes, recovery_cycle, owner_source, sla_notified_tier, sla_last_notified_at, sla_delivery_status, fix_pr_url;
+RETURNING *;
 
 -- name: IncrementQuarantineMaskedCIHits :exec
 UPDATE quarantine_records
@@ -308,13 +318,15 @@ INSERT INTO test_runs (
     ci_verdict,
     resolved_policy,
     rerun_job_id,
-    rerun_execution_key
+    rerun_execution_key,
+    shadow_mode,
+    shadow_verdict
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key, shadow_mode, shadow_verdict;
 
 -- name: GetTestRunByID :one
-SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key
+SELECT id, org_id, repo_id, run_type, github_run_id, branch, commit_sha, pr_number, manifest_version, ci_verdict, resolved_policy, created_at, rerun_job_id, rerun_execution_key, shadow_mode, shadow_verdict
 FROM test_runs
 WHERE org_id = $1 AND id = $2;
 
@@ -333,13 +345,14 @@ INSERT INTO test_run_results (
     artifact_urls,
     diagnostic_context,
     duration_ms,
-    retry_count
+    retry_count,
+    shadow_would_skip
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-RETURNING id, org_id, test_run_id, test_spec_id, raw_outcome, effective_outcome, structural_hash, error_type, error_message, stack_trace, failed_locator, artifact_urls, diagnostic_context, duration_ms, retry_count, created_at;
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+RETURNING *;
 
 -- name: ListTestRunResultsByRun :many
-SELECT id, org_id, test_run_id, test_spec_id, raw_outcome, effective_outcome, structural_hash, error_type, error_message, stack_trace, failed_locator, artifact_urls, diagnostic_context, duration_ms, retry_count, created_at
+SELECT *
 FROM test_run_results
 WHERE org_id = $1 AND test_run_id = $2
 ORDER BY created_at ASC;
@@ -396,6 +409,14 @@ SELECT
     ts.current_state,
     ts.last_seen_at,
     ts.last_seen_on_default_branch_at,
+    ts.human_locked,
+    ts.human_lock_reason,
+    ts.human_locked_by,
+    ts.human_locked_at,
+    ts.repropose_cooldown_until,
+    ts.last_human_override_reason,
+    ts.last_human_override_by,
+    ts.last_human_override_at,
     ts.created_at,
     ts.updated_at,
     qr.id AS active_quarantine_id,
@@ -453,6 +474,14 @@ SELECT
     ts.current_state,
     ts.last_seen_at,
     ts.last_seen_on_default_branch_at,
+    ts.human_locked,
+    ts.human_lock_reason,
+    ts.human_locked_by,
+    ts.human_locked_at,
+    ts.repropose_cooldown_until,
+    ts.last_human_override_reason,
+    ts.last_human_override_by,
+    ts.last_human_override_at,
     ts.created_at,
     ts.updated_at
 FROM test_specs ts
@@ -482,6 +511,10 @@ SELECT
     qr.consecutive_passes,
     qr.recovery_cycle,
     qr.fix_pr_url,
+    qr.autonomy_origin,
+    qr.reverted_by_user,
+    qr.reverted_at,
+    qr.revert_reason,
     qr.created_at,
     qr.updated_at,
     ts.repo_id,
