@@ -62,12 +62,24 @@ inputs:
     description: "Name of the published GitHub Check Run"
     required: false
     default: "Quarantine Guard"
+  github-head-sha:
+    description: "Commit SHA to attach the GitHub Check Run to (defaults to PR head SHA on pull_request events)"
+    required: false
+    default: "${{ github.event.pull_request.head.sha || github.sha }}"
   dashboard-url:
     description: "Optional Quarantine Platform Web UI base URL for deep links in Check Runs"
     required: false
     default: ""
   qctl-bin:
-    description: "Optional path to a pre-installed qctl binary (if empty, uses PATH or builds from source)"
+    description: "Optional path to a pre-installed qctl binary (if empty, uses qctl-download-url, PATH, or builds from source)"
+    required: false
+    default: ""
+  qctl-download-url:
+    description: "Optional pinned HTTPS URL to download the Linux qctl binary (requires qctl-sha256)"
+    required: false
+    default: ""
+  qctl-sha256:
+    description: "Required SHA-256 hex digest when qctl-download-url is provided"
     required: false
     default: ""
 
@@ -96,11 +108,39 @@ runs:
       shell: bash
       env:
         INPUT_QCTL_BIN: ${{ inputs.qctl-bin }}
+        INPUT_QCTL_DOWNLOAD_URL: ${{ inputs.qctl-download-url }}
+        INPUT_QCTL_SHA256: ${{ inputs.qctl-sha256 }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         if [[ -n "$INPUT_QCTL_BIN" ]]; then
           echo "bin=$INPUT_QCTL_BIN" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ -n "$INPUT_QCTL_DOWNLOAD_URL" || -n "$INPUT_QCTL_SHA256" ]]; then
+          if [[ -z "$INPUT_QCTL_DOWNLOAD_URL" || -z "$INPUT_QCTL_SHA256" ]]; then
+            echo "::error::qctl-download-url and qctl-sha256 must both be set when downloading a pinned qctl binary"
+            exit 1
+          fi
+          if [[ "$INPUT_QCTL_DOWNLOAD_URL" != https://* ]]; then
+            echo "::error::qctl-download-url must use https://"
+            exit 1
+          fi
+          if [[ ! "$INPUT_QCTL_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::qctl-sha256 must be a 64-character hex SHA-256 digest"
+            exit 1
+          fi
+          TMP_BIN="$(mktemp "${RUNNER_TEMP:-/tmp}/qctl.XXXXXX")"
+          if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP_BIN" -- "$INPUT_QCTL_DOWNLOAD_URL"; then
+            rm -f "$TMP_BIN"
+            exit 1
+          fi
+          if ! echo "${INPUT_QCTL_SHA256}  ${TMP_BIN}" | sha256sum -c -; then
+            rm -f "$TMP_BIN"
+            exit 1
+          fi
+          chmod +x "$TMP_BIN"
+          echo "bin=$TMP_BIN" >> "$GITHUB_OUTPUT"
           exit 0
         fi
         if command -v qctl >/dev/null 2>&1; then
@@ -114,7 +154,7 @@ runs:
           echo "bin=$OUT_BIN" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        echo "::error::qctl binary not found on PATH and source directory not available; set qctl-bin or install qctl first"
+        echo "::error::qctl binary not found on PATH and source directory not available; set qctl-download-url + qctl-sha256, qctl-bin, or install qctl first"
         exit 1
 
     - name: Execute tests via Quarantine Guard (qctl)
@@ -137,6 +177,7 @@ runs:
         QUARANTINE_GITHUB_CHECKS: ${{ inputs.github-checks }}
         QUARANTINE_GITHUB_TOKEN: ${{ inputs.github-token }}
         QUARANTINE_GITHUB_CHECK_NAME: ${{ inputs.github-check-name }}
+        QUARANTINE_GITHUB_HEAD_SHA: ${{ inputs.github-head-sha }}
         QUARANTINE_DASHBOARD_URL: ${{ inputs.dashboard-url }}
         QUARANTINE_COMMAND: ${{ inputs.command }}
       run: |

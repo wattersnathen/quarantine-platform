@@ -12,6 +12,7 @@ import type {
   PlaywrightConfigLike,
   PlaywrightReporterDescription,
   QuarantineSkipPlan,
+  RunType,
   TestObservation,
 } from './types';
 
@@ -39,6 +40,10 @@ export interface WithQuarantineSkipOptions
     ApplyQuarantineSkipOptions {
   /** Optional pre-fetched manifest (skips network fetch when provided). */
   manifest?: ManifestResponse | null;
+  /** Disable discovery-time skip manifest fetch/injection (default true; env: QUARANTINE_SKIP_MANIFEST). */
+  skipManifest?: boolean;
+  /** Run classification; non-CI runs (quarantine_rerun, burn_in, diagnose) bypass skip exclusion (env: QUARANTINE_RUN_TYPE). */
+  runType?: RunType;
   /** Optional warning sink (defaults to process.stderr). */
   warnStream?: { write(chunk: string): unknown };
 }
@@ -257,6 +262,12 @@ export function withQuarantineSkip<T extends PlaywrightConfigLike>(
 ): T {
   // Never re-fetch inside Playwright worker child processes.
   if (process.env.TEST_WORKER_INDEX !== undefined) {
+    return config;
+  }
+
+  // Deliberate reruns (HEARTBEAT, BURN_IN, DIAGNOSE) and explicit QUARANTINE_SKIP_MANIFEST=false
+  // MUST execute quarantined specs rather than excluding them at discovery time.
+  if (isSkipManifestBypassed(options)) {
     return config;
   }
 
@@ -605,6 +616,21 @@ export function hasNarrowingCliArgs(argv: string[]): boolean {
       continue;
     }
     // Positional test file or title pattern.
+    return true;
+  }
+  return false;
+}
+
+function isSkipManifestBypassed(options: WithQuarantineSkipOptions): boolean {
+  if (options.skipManifest === false) {
+    return true;
+  }
+  const rawSkip = (process.env.QUARANTINE_SKIP_MANIFEST ?? '').trim().toLowerCase();
+  if (rawSkip === 'false' || rawSkip === '0' || rawSkip === 'no') {
+    return true;
+  }
+  const runType = (options.runType ?? process.env.QUARANTINE_RUN_TYPE ?? 'ci').trim().toLowerCase();
+  if (runType === 'quarantine_rerun' || runType === 'burn_in' || runType === 'diagnose') {
     return true;
   }
   return false;

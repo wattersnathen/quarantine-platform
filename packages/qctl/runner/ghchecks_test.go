@@ -341,3 +341,107 @@ func TestPublishCheckRun_MultiBatchCreatesInProgressAndCompletesOnFinalPatch(t *
 		t.Fatalf("unexpected final PATCH: %#v", reqs[1])
 	}
 }
+
+func TestBuildCheckRunPayload_DashboardDeepLinksUseRealWebRoutes(t *testing.T) {
+	specID := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+	driftSpecID := uuid.MustParse("66666666-7777-8888-9999-aaaaaaaaaaaa")
+
+	// 1. Single blocking failure -> /specs/{spec_id} + per-spec inspect link (never /runs/).
+	singleBlocking := &IngestRunResponse{
+		RunID:     uuid.New(),
+		RepoID:    uuid.New(),
+		CIVerdict: VerdictFail,
+		Summary:   IngestRunSummary{Total: 1, UnquarantinedFailures: 1},
+		Results: []IngestResultItem{
+			{
+				TestSpecID:       specID,
+				FilePath:         "tests/flaky.spec.ts",
+				CanonicalName:    "Checkout > flaky submit",
+				EffectiveOutcome: EffectiveUnquarFail,
+			},
+		},
+	}
+	p1 := BuildCheckRunPayload(GitHubChecksConfig{
+		Enabled:      true,
+		Repository:   "acme/web",
+		HeadSHA:      "abc123",
+		DashboardURL: "https://app.quarantine.dev/",
+	}, singleBlocking, nil)
+
+	wantSingleURL := "https://app.quarantine.dev/specs/" + specID.String()
+	if p1.DetailsURL != wantSingleURL {
+		t.Fatalf("single blocking DetailsURL = %q, want %q", p1.DetailsURL, wantSingleURL)
+	}
+	if strings.Contains(p1.Output.Summary, "/runs/") {
+		t.Fatalf("summary must not link to non-existent /runs/ route:\n%s", p1.Output.Summary)
+	}
+	if !strings.Contains(p1.Output.Summary, wantSingleURL) {
+		t.Fatalf("summary missing spec deep link %q:\n%s", wantSingleURL, p1.Output.Summary)
+	}
+
+	// 2. Drift warnings with zero blocking failures -> /drift + per-spec inspect link in details.
+	driftOnly := &IngestRunResponse{
+		RunID:     uuid.New(),
+		RepoID:    uuid.New(),
+		CIVerdict: VerdictPass,
+		Summary:   IngestRunSummary{Total: 1, QuarantinedDrift: 1},
+		Results: []IngestResultItem{
+			{
+				TestSpecID:       driftSpecID,
+				FilePath:         "tests/flaky.spec.ts",
+				CanonicalName:    "Checkout > drifted",
+				EffectiveOutcome: EffectiveQuarDrift,
+			},
+		},
+	}
+	p2 := BuildCheckRunPayload(GitHubChecksConfig{
+		Enabled:      true,
+		Repository:   "acme/web",
+		HeadSHA:      "abc123",
+		DashboardURL: "https://app.quarantine.dev",
+	}, driftOnly, nil)
+	if p2.DetailsURL != "https://app.quarantine.dev/drift" {
+		t.Fatalf("drift-only DetailsURL = %q, want https://app.quarantine.dev/drift", p2.DetailsURL)
+	}
+	if !strings.Contains(p2.Output.Text, "https://app.quarantine.dev/specs/"+driftSpecID.String()) {
+		t.Fatalf("drift details missing per-spec link:\n%s", p2.Output.Text)
+	}
+
+	// 3. Clean pass -> /specs; unsafe/non-HTTPS remote dashboard URL is omitted.
+	cleanPass := &IngestRunResponse{
+		RunID:     uuid.New(),
+		RepoID:    uuid.New(),
+		CIVerdict: VerdictPass,
+		Summary:   IngestRunSummary{Total: 1, Passed: 1},
+		Results:   []IngestResultItem{{FilePath: "tests/ok.spec.ts", CanonicalName: "ok", EffectiveOutcome: EffectivePassed}},
+	}
+	p3 := BuildCheckRunPayload(GitHubChecksConfig{
+		Enabled:      true,
+		Repository:   "acme/web",
+		HeadSHA:      "abc123",
+		DashboardURL: "http://localhost:3000",
+	}, cleanPass, nil)
+	if p3.DetailsURL != "http://localhost:3000/specs" {
+		t.Fatalf("clean pass DetailsURL = %q, want http://localhost:3000/specs", p3.DetailsURL)
+	}
+
+	for _, badURL := range []string{
+		"javascript:alert(1)",
+		"http://app.quarantine.dev",
+		"https://:443",
+		"https://app.quarantine.dev?",
+		"https://app.quarantine.dev#",
+		"https://app.quarantine.dev/<script>",
+		"https://app.quarantine.dev/path[1]",
+	} {
+		pUnsafe := BuildCheckRunPayload(GitHubChecksConfig{
+			Enabled:      true,
+			Repository:   "acme/web",
+			HeadSHA:      "abc123",
+			DashboardURL: badURL,
+		}, cleanPass, nil)
+		if pUnsafe.DetailsURL != "" {
+			t.Fatalf("unsafe dashboard URL %q must be rejected, got %q", badURL, pUnsafe.DetailsURL)
+		}
+	}
+}
