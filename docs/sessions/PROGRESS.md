@@ -37,8 +37,8 @@
 - [x] **`5A` — Live Pilot Verification**: Proved end-to-end MVP (Steps 1–5) live against sandbox GitHub repo (`wattersnathen/quarantine-pilot-sandbox`) running Playwright in GitHub Actions connected to local Docker Compose Postgres (`app_user` `FORCE RLS`) + Chainguard MinIO + Go API + Next.js Web UI over HTTPS `cloudflared` tunnels, isolating 3 live bugs onto dedicated PRs (#18, #19, #20).
 
 ### Post-MVP Captured Roadmap Blueprints (Future Planning — Not Yet Scheduled)
-- **`docs/roadmap/frontend-ux-redesign.md`**: Formal UI/UX refactor blueprint (anti-"LLM-slop" design system, whitespace & scannability, zero-tribal-knowledge workflows, low-friction Org/Repo Rules Onboarding Wizard, inline artifact viewers, embedded `/mcp`-powered assistant).
-- **`docs/roadmap/configurable-autonomy-and-mcp.md`**: Configurable evidence-based autonomous quarantine/unquarantine templates (Platform default → Org defaults → Repo/Spec overrides + human locks/kill-switch), `/mcp` governance, and LLM/MCP token-spend observability & wasteful-spend alerting.
+- **`docs/roadmap/configurable-autonomy-and-mcp.md`**: Phase 6 blueprint (`6A` AI/MCP Telemetry options [Postgres RLS ledger, OTel `gen_ai.*`/`mcp.*`, Prometheus, org gateway] + Waste Detectors + 3-Layer Evals Harness + `/mcp` v2 setup/policy tools; `6B` Configurable Evidence-Based Autonomy Templates + Shadow Mode + human locks/kill-switch; `6C` Embedded `/mcp`-powered Assistant) plus Mode B GitHub App live validation radar item.
+- **`docs/roadmap/frontend-ux-redesign.md`**: Phase 7 formal UI/UX refactor blueprint (anti-"LLM-slop" design system, whitespace & scannability, zero-tribal-knowledge workflows, low-friction Org/Repo Rules Onboarding Wizard + Shadow Mode, inline artifact viewers, Flake Radar, and Check Run polish).
 
 ---
 
