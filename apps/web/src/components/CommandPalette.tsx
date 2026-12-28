@@ -102,6 +102,7 @@ export function CommandPalette({
     });
 
     const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         closePalette(false);
@@ -125,7 +126,11 @@ export function CommandPalette({
     };
   }, [open, closePalette]);
 
-  const { data: reposData } = useQuery({
+  const {
+    data: reposData,
+    isSuccess: reposReady,
+    isFetching: reposFetching,
+  } = useQuery({
     queryKey: ['repos', orgId],
     queryFn: ({ signal }) => platformAPI.listRepos(signal),
     enabled: open && Boolean(orgId),
@@ -269,7 +274,7 @@ export function CommandPalette({
         label: repo.github_full_name,
         subtitle: 'View repository setup & effective policy',
         icon: GitBranch,
-        onSelect: () => navigateTo('/settings'),
+        onSelect: () => navigateTo(`/settings?repo_id=${encodeURIComponent(repo.id)}`),
       }));
 
     const specItems: PaletteItem[] = (specsData?.items ?? [])
@@ -278,6 +283,7 @@ export function CommandPalette({
           !q ||
           s.canonical_name.toLowerCase().includes(q) ||
           s.file_path.toLowerCase().includes(q) ||
+          s.suite.toLowerCase().includes(q) ||
           s.repo_github_full_name.toLowerCase().includes(q),
       )
       .slice(0, 8)
@@ -352,6 +358,7 @@ export function CommandPalette({
   });
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       closePalette(false);
@@ -392,6 +399,7 @@ export function CommandPalette({
         aria-modal="true"
         aria-label="Command palette"
         data-testid="command-palette"
+        data-repos-ready={reposReady && !reposFetching ? 'true' : 'false'}
         className="w-full max-w-xl overflow-hidden rounded-xl border border-hairline bg-elevated shadow-[var(--shadow-overlay)]"
       >
         {/* Search Input */}

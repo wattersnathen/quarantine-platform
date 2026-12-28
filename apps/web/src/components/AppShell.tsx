@@ -43,19 +43,27 @@ function ClerkOrgCacheGuard() {
   const { organization } = useOrganization();
   const queryClient = useQueryClient();
   const lastOrgIdRef = useRef<string | undefined>(undefined);
+  const hadOrgRef = useRef(false);
 
   useEffect(() => {
     const nextId = organization?.id;
-    // Clear cached tenant queries whenever leaving or switching organizations
-    // (including Org A -> undefined -> Org B transitions during sign-out or task redirects).
+    // Clear cached tenant queries on every organization transition:
+    // - Direct Org A -> Org B or return from undefined -> Org B: cancel, reset, and refetch active
+    //   mounted queries (including ['current-org']) so AppShell immediately resolves the new org.
+    // - Leaving an org (Org A -> undefined): cancel and remove cached data without firing unauth refetches.
     if (lastOrgIdRef.current && lastOrgIdRef.current !== nextId) {
-      void queryClient.cancelQueries().then(() => queryClient.removeQueries());
+      if (nextId) {
+        void queryClient.cancelQueries().then(() => queryClient.resetQueries());
+      } else {
+        void queryClient.cancelQueries().then(() => queryClient.removeQueries());
+      }
+    } else if (!lastOrgIdRef.current && nextId && hadOrgRef.current) {
+      void queryClient.cancelQueries().then(() => queryClient.resetQueries());
     }
     if (nextId) {
-      lastOrgIdRef.current = nextId;
-    } else if (lastOrgIdRef.current) {
-      lastOrgIdRef.current = undefined;
+      hadOrgRef.current = true;
     }
+    lastOrgIdRef.current = nextId;
   }, [organization?.id, queryClient]);
 
   return null;
@@ -160,6 +168,8 @@ export function AppShell({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const sidebarCollapsedRef = useRef(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const mobileDialogRef = useRef<HTMLDialogElement | null>(null);
+  const mobileTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const isAuthPage =
     pathname.startsWith('/sign-in') ||
@@ -189,21 +199,35 @@ export function AppShell({
     setSidebarCollapsed(next);
   }, []);
 
-  // Close mobile nav drawer whenever route changes or Escape is pressed.
+  // Close mobile nav drawer whenever route changes.
   useEffect(() => {
     setMobileNavOpen(false);
   }, [pathname]);
 
+  // Manage native <dialog> top-layer modal focus trap, Escape dismiss, body scroll lock,
+  // and trigger focus restoration when the mobile navigation drawer opens or closes.
   useEffect(() => {
-    if (!mobileNavOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setMobileNavOpen(false);
+    const dialog = mobileDialogRef.current;
+    if (!dialog) return;
+    if (mobileNavOpen) {
+      const prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      if (!dialog.open) {
+        dialog.showModal();
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+      return () => {
+        document.body.style.overflow = prevOverflow;
+        if (dialog.open) {
+          dialog.close();
+        }
+        if (mobileTriggerRef.current?.isConnected) {
+          mobileTriggerRef.current.focus();
+        }
+      };
+    }
+    if (dialog.open) {
+      dialog.close();
+    }
   }, [mobileNavOpen]);
 
   const {
@@ -494,25 +518,20 @@ export function AppShell({
         {renderNavContent(sidebarCollapsed)}
       </aside>
 
-      {/* Mobile Slide-Over Sidebar */}
-      {mobileNavOpen && (
-        <div
-          className="fixed inset-0 z-40 flex lg:hidden"
-          style={{ backgroundColor: 'var(--bg-scrim)' }}
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setMobileNavOpen(false);
-          }}
-        >
-          <aside
-            role="dialog"
-            aria-modal="true"
-            aria-label="Navigation menu"
-            className="h-full w-64 border-r border-hairline bg-sidebar shadow-[var(--shadow-overlay)]"
-          >
-            {renderNavContent(false)}
-          </aside>
-        </div>
-      )}
+      {/* Mobile Slide-Over Sidebar (native modal <dialog> for focus trap, Escape & inert background) */}
+      <dialog
+        ref={mobileDialogRef}
+        aria-label="Navigation menu"
+        onClose={() => setMobileNavOpen(false)}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            setMobileNavOpen(false);
+          }
+        }}
+        className="fixed inset-y-0 left-0 m-0 h-full max-h-none w-64 max-w-none border-r border-hairline bg-sidebar p-0 text-ink shadow-[var(--shadow-overlay)] backdrop:bg-[var(--bg-scrim)] lg:hidden"
+      >
+        {mobileNavOpen && renderNavContent(false)}
+      </dialog>
 
       {/* Workspace Column (Top Utility Bar + Main Canvas) */}
       <div className="flex min-w-0 flex-1 flex-col">
@@ -520,6 +539,7 @@ export function AppShell({
           {/* Left: Mobile Menu / Desktop Sidebar Toggle + Breadcrumb */}
           <div className="flex min-w-0 items-center gap-2.5">
             <button
+              ref={mobileTriggerRef}
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
@@ -555,6 +575,7 @@ export function AppShell({
               <button
                 type="button"
                 data-testid="cmd-palette-trigger"
+                aria-label="Open command palette"
                 onClick={() => setPaletteOpen(true)}
                 className="inline-flex h-8 items-center gap-2 rounded-md border border-hairline bg-surface-subtle/70 px-2.5 text-xs text-ink-muted transition-colors hover:border-strong hover:bg-surface hover:text-ink"
               >
@@ -615,6 +636,7 @@ export function AppShell({
               <button
                 type="button"
                 data-testid="open-assistant-btn"
+                aria-label={assistantOpen ? 'Close MCP Assistant' : 'Open MCP Assistant'}
                 onClick={() => setAssistantOpen((v) => !v)}
                 className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium shadow-[var(--shadow-card)] transition-colors ${
                   assistantOpen

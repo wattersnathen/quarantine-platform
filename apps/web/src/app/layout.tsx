@@ -1,8 +1,10 @@
 import { ClerkProvider } from '@clerk/nextjs';
 import type { Metadata } from 'next';
+import { cookies } from 'next/headers';
 
 import { AppShell } from '@/components/AppShell';
 import { Providers } from '@/components/Providers';
+import type { ThemeMode } from '@/components/ThemeProvider';
 import { isClerkConfigured, isLocalE2EAuthEnabled } from '@/lib/auth-mode';
 
 import './globals.css';
@@ -15,7 +17,7 @@ export const metadata: Metadata = {
     'Platform-owned test quarantine lifecycle, Stage 1 failure fingerprinting, and zero-friction CI governance.',
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const clerkEnabled = isClerkConfigured();
   const localE2E = isLocalE2EAuthEnabled();
   const authMode: 'clerk' | 'local-e2e' | 'unconfigured' = clerkEnabled
@@ -24,14 +26,23 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       ? 'local-e2e'
       : 'unconfigured';
 
+  const cookieStore = await cookies();
+  const initialTheme: ThemeMode =
+    cookieStore.get('qg-theme')?.value === 'dark' ? 'dark' : 'light';
+
   const content = (
-    <Providers>
+    <Providers initialTheme={initialTheme}>
       <AppShell authMode={authMode}>{children}</AppShell>
     </Providers>
   );
 
   return (
-    <html lang="en" data-theme="light" suppressHydrationWarning>
+    <html
+      lang="en"
+      data-theme={initialTheme}
+      className={initialTheme === 'dark' ? 'dark' : undefined}
+      suppressHydrationWarning
+    >
       <body className="min-h-screen bg-canvas text-ink antialiased">
         {clerkEnabled ? (
           <ClerkProvider

@@ -37,7 +37,7 @@ function applyThemeToDocument(mode: ThemeMode) {
   root.style.colorScheme = mode;
 }
 
-function readStoredTheme(): ThemeMode {
+function readStoredTheme(): ThemeMode | null {
   try {
     const stored = window.localStorage.getItem(STORAGE_KEY);
     if (stored === 'dark' || stored === 'light') {
@@ -46,7 +46,7 @@ function readStoredTheme(): ThemeMode {
   } catch {
     // Ignore storage access errors (private browsing / restricted storage).
   }
-  return 'light';
+  return null;
 }
 
 function persistTheme(mode: ThemeMode) {
@@ -55,28 +55,44 @@ function persistTheme(mode: ThemeMode) {
   } catch {
     // Ignore storage quota / security errors.
   }
+  try {
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${STORAGE_KEY}=${mode}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+  } catch {
+    // Ignore cookie access errors.
+  }
 }
 
-export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<ThemeMode>('light');
-  const themeRef = useRef<ThemeMode>('light');
+export function ThemeProvider({
+  initialTheme = 'light',
+  children,
+}: {
+  initialTheme?: ThemeMode;
+  children: React.ReactNode;
+}) {
+  const [theme, setThemeState] = useState<ThemeMode>(initialTheme);
+  const themeRef = useRef<ThemeMode>(initialTheme);
   const hydratedRef = useRef(false);
 
-  // Hydrate persisted preference on client mount and keep DOM attributes in sync.
+  // Sync SSR cookie preference with localStorage on mount and keep DOM attributes aligned.
   useIsomorphicLayoutEffect(() => {
     if (!hydratedRef.current) {
       hydratedRef.current = true;
-      const initial = readStoredTheme();
-      themeRef.current = initial;
-      if (initial !== theme) {
-        setThemeState(initial);
+      const stored = readStoredTheme();
+      const resolved = stored ?? initialTheme;
+      themeRef.current = resolved;
+      if (resolved !== theme) {
+        setThemeState(resolved);
       }
-      applyThemeToDocument(initial);
+      if (stored && stored !== initialTheme) {
+        persistTheme(stored);
+      }
+      applyThemeToDocument(resolved);
       return;
     }
     themeRef.current = theme;
     applyThemeToDocument(theme);
-  }, [theme]);
+  }, [theme, initialTheme]);
 
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {

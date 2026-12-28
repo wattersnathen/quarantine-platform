@@ -406,11 +406,12 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     };
     expect(effAfterApply.effective.burn_in_runs).toBe(5);
 
-    // 8f. Phase 7A Global Cmd+K Command Palette E2E (org-scoped spec jump):
-    // Open via Ctrl+K, search for Acme's checkout spec, verify StateBadge + spec entry, and jump directly.
+    // 8f. Phase 7A Global Cmd+K Command Palette E2E (org-scoped suite/spec jump & repo selection):
+    // Open via Ctrl+K, search by suite ('web-e2e') to verify suite parity with API search,
+    // verify StateBadge + spec entry, and jump directly to /specs/{id}.
     await page.keyboard.press('Control+k');
     await expect(page.getByTestId('command-palette')).toBeVisible();
-    await page.getByTestId('cmd-palette-input').fill('completes payment');
+    await page.getByTestId('cmd-palette-input').fill('web-e2e');
     const checkoutOption = page
       .getByTestId('command-palette')
       .getByRole('option', { name: /Checkout > completes payment/ });
@@ -418,6 +419,16 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await checkoutOption.click();
     await expect(page.getByTestId('command-palette')).toBeHidden();
     await expect(page.getByTestId('spec-title')).toHaveText('Checkout > completes payment');
+
+    // Also verify selecting a repository from Cmd+K carries repo_id into Rules & Setup
+    await page.getByTestId('cmd-palette-trigger').click();
+    await expect(page.getByTestId('command-palette')).toBeVisible();
+    await page.getByTestId('cmd-palette-input').fill(repoName);
+    const repoOption = page.getByTestId(`cmd-option-repo-${createdRepo!.id}`);
+    await expect(repoOption).toBeVisible({ timeout: 10000 });
+    await repoOption.click();
+    await expect(page).toHaveURL(new RegExp(`/settings\\?repo_id=${createdRepo!.id}`));
+    await expect(page.locator('#policy-repo-select')).toHaveValue(createdRepo!.id);
 
     // Return to Analytics (keeping Assistant Drawer open across org switch to prove tenant reset!)
     await page.getByTestId('nav-item-analytics').click();
@@ -440,10 +451,14 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('repo-budgets-table')).toBeVisible();
     await expect(page.getByTestId('repo-budgets-table')).not.toContainText(repoName);
 
-    // Verify Cmd+K Command Palette isolates tenants cleanly (zero Acme repos or specs under Globex Corp)
+    // Verify Cmd+K Command Palette isolates tenants cleanly (zero Acme repos or specs under Globex Corp).
+    // Wait for Globex's repository query to finish while the query is empty before asserting absence.
     await page.getByTestId('cmd-palette-trigger').click();
     await expect(page.getByTestId('command-palette')).toBeVisible();
     await expect(page.getByTestId('command-palette')).toContainText('Globex Corp');
+    await expect(page.getByTestId('command-palette')).toHaveAttribute('data-repos-ready', 'true', {
+      timeout: 10000,
+    });
     await expect(page.getByTestId('command-palette')).not.toContainText(repoName);
     await page.getByTestId('cmd-palette-input').fill('completes payment');
     await expect(page.getByTestId('command-palette')).toContainText(
