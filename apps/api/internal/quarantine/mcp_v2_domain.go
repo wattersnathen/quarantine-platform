@@ -73,6 +73,7 @@ type DraftPolicyChangeInput struct {
 	Scope             string          // "org" | "repo"
 	RepoRef           string          // UUID or owner/repo (required when Scope == "repo")
 	ProposedOverrides json.RawMessage // sparse JSON overrides object
+	MergeExisting     bool            // when true, overlays ProposedOverrides on top of currently stored org/repo overrides
 }
 
 // PolicyFieldDiffDTO highlights a single effective field change between current and drafted policy.
@@ -86,9 +87,12 @@ type PolicyFieldDiffDTO struct {
 type DraftPolicyChangeDTO struct {
 	DryRunOnly                bool                          `json:"dry_run_only"`
 	RequiresHumanConfirmation bool                          `json:"requires_human_confirmation"`
+	OrgID                     uuid.UUID                     `json:"org_id"`
+	BasePolicyRevision        string                        `json:"base_policy_revision"`
 	Scope                     string                        `json:"scope"`
 	RepoID                    *uuid.UUID                    `json:"repo_id,omitempty"`
 	RepoGithubFullName        string                        `json:"repo_github_full_name,omitempty"`
+	ProposedOverrides         map[string]any                `json:"proposed_overrides,omitempty"`
 	Current                   policy.ResolvedPolicySnapshot `json:"current"`
 	Preview                   policy.ResolvedPolicySnapshot `json:"preview"`
 	Changes                   []PolicyFieldDiffDTO          `json:"changes"`
@@ -742,17 +746,44 @@ func (s *Service) DraftPolicyChange(ctx context.Context, in DraftPolicyChangeInp
 		}
 
 		if scope == "org" {
+			effectiveProposedJSON := proposedJSON
+			if in.MergeExisting && len(org.PlanLimits) > 0 {
+				mergedJSON, mErr := mergePolicyOverrideJSON(org.PlanLimits, proposedJSON, true)
+				if mErr != nil {
+					return fmt.Errorf("%w: %v", ErrValidation, mErr)
+				}
+				effectiveProposedJSON = mergedJSON
+			}
+			// Mirror PUT semantics in preview: when autonomy_paused is omitted from proposed overrides,
+			// preserve live stored autonomy_paused for preview/diff without copying it into ProposedOverrides
+			// (preventing stale drafts from accidentally unpausing an active emergency kill-switch).
+			previewJSON := injectStoredAutonomyPausedForPreview(effectiveProposedJSON, org.PlanLimits)
 			current := policy.Resolve(org.PlanLimits, "org:"+org.Slug, nil, "", nil)
-			preview := policy.Resolve(proposedJSON, "draft:org:"+org.Slug, nil, "", nil)
+			preview := policy.Resolve(previewJSON, "draft:org:"+org.Slug, nil, "", nil)
+			var proposedMap map[string]any
+			_ = json.Unmarshal(effectiveProposedJSON, &proposedMap)
+			if proposedMap == nil {
+				proposedMap = map[string]any{}
+			}
+			// If the draft did not change autonomy_paused, omit it from ProposedOverrides so
+			// confirmation cannot supersede an emergency pause set after preview.
+			if current.Effective.AutonomyPaused == preview.Effective.AutonomyPaused {
+				delete(proposedMap, "autonomy_paused")
+			}
+			changes := diffEffectivePolicy(current.Effective, preview.Effective)
+			changes = append(changes, diffOverridesExtras(org.PlanLimits, effectiveProposedJSON, true)...)
 			out = DraftPolicyChangeDTO{
 				DryRunOnly:                true,
 				RequiresHumanConfirmation: true,
+				OrgID:                     tc.OrgID,
+				BasePolicyRevision:        ComputePolicyRevision(tc.OrgID, "org", nil, org.PlanLimits),
 				Scope:                     "org",
+				ProposedOverrides:         proposedMap,
 				Current:                   current,
 				Preview:                   preview,
-				Changes:                   diffEffectivePolicy(current.Effective, preview.Effective),
+				Changes:                   changes,
 				Clamped:                   preview.Clamped,
-				ApplyInstructions:         "Human approver (actor_type=user with quarantine:approve) must submit proposed_overrides to PUT /api/v1/orgs/current/policy to apply.",
+				ApplyInstructions:         "Human approver (actor_type=user with quarantine:approve) must submit proposed_overrides to PUT /api/v1/orgs/current/policy with If-Match and X-Expected-Org-ID to apply.",
 				GeneratedAt:               time.Now().UTC(),
 			}
 			return nil
@@ -766,25 +797,169 @@ func (s *Service) DraftPolicyChange(ctx context.Context, in DraftPolicyChangeInp
 			return ErrRepoScopeMismatch
 		}
 
+		effectiveProposedJSON := proposedJSON
+		if in.MergeExisting && len(repo.PolicyConfig) > 0 {
+			mergedJSON, mErr := mergePolicyOverrideJSON(repo.PolicyConfig, proposedJSON, false)
+			if mErr != nil {
+				return fmt.Errorf("%w: %v", ErrValidation, mErr)
+			}
+			effectiveProposedJSON = mergedJSON
+		}
+		previewJSON := injectStoredAutonomyPausedForPreview(effectiveProposedJSON, repo.PolicyConfig)
 		current := resolveSnapshotFromRows(org, repo, nil)
-		preview := policy.Resolve(org.PlanLimits, "org:"+org.Slug, proposedJSON, "draft:repo:"+repo.GithubFullName, nil)
+		preview := policy.Resolve(org.PlanLimits, "org:"+org.Slug, previewJSON, "draft:repo:"+repo.GithubFullName, nil)
+		var proposedMap map[string]any
+		_ = json.Unmarshal(effectiveProposedJSON, &proposedMap)
+		if proposedMap == nil {
+			proposedMap = map[string]any{}
+		}
+		if current.Effective.AutonomyPaused == preview.Effective.AutonomyPaused {
+			delete(proposedMap, "autonomy_paused")
+		}
+		changes := diffEffectivePolicy(current.Effective, preview.Effective)
+		changes = append(changes, diffOverridesExtras(repo.PolicyConfig, effectiveProposedJSON, false)...)
 		rid := repo.ID
 		out = DraftPolicyChangeDTO{
 			DryRunOnly:                true,
 			RequiresHumanConfirmation: true,
+			OrgID:                     tc.OrgID,
+			BasePolicyRevision:        ComputePolicyRevision(tc.OrgID, "repo", &rid, repo.PolicyConfig),
 			Scope:                     "repo",
 			RepoID:                    &rid,
 			RepoGithubFullName:        repo.GithubFullName,
+			ProposedOverrides:         proposedMap,
 			Current:                   current,
 			Preview:                   preview,
-			Changes:                   diffEffectivePolicy(current.Effective, preview.Effective),
+			Changes:                   changes,
 			Clamped:                   preview.Clamped,
-			ApplyInstructions:         fmt.Sprintf("Human approver (actor_type=user with repos:write + quarantine:approve) must submit proposed_overrides to PUT /api/v1/repos/%s/policy to apply.", repo.ID),
+			ApplyInstructions:         fmt.Sprintf("Human approver (actor_type=user with repos:write + quarantine:approve) must submit proposed_overrides to PUT /api/v1/repos/%s/policy with If-Match and X-Expected-Org-ID to apply.", repo.ID),
 			GeneratedAt:               time.Now().UTC(),
 		}
 		return nil
 	})
 	return out, err
+}
+
+// diffOverridesExtras compares non-EffectivePolicy override fields (spec_overrides and org hard_* ceilings)
+// so human confirmation previews always disclose every persisted change before offering Apply.
+func diffOverridesExtras(currentRaw, proposedRaw json.RawMessage, includeOrgHardLimits bool) []PolicyFieldDiffDTO {
+	var curOv, nextOv policy.Overrides
+	if len(currentRaw) > 0 {
+		_ = json.Unmarshal(currentRaw, &curOv)
+	}
+	if len(proposedRaw) > 0 {
+		_ = json.Unmarshal(proposedRaw, &nextOv)
+	}
+	diffs := make([]PolicyFieldDiffDTO, 0)
+	curSpecs := curOv.SpecOverrides
+	if curSpecs == nil {
+		curSpecs = []policy.SpecOverrideRule{}
+	}
+	nextSpecs := nextOv.SpecOverrides
+	if nextSpecs == nil {
+		nextSpecs = []policy.SpecOverrideRule{}
+	}
+	if !reflect.DeepEqual(curSpecs, nextSpecs) {
+		diffs = append(diffs, PolicyFieldDiffDTO{
+			Field:    "spec_overrides",
+			Current:  curSpecs,
+			Proposed: nextSpecs,
+		})
+	}
+	if includeOrgHardLimits {
+		checkPtr := func(field string, a, b any) {
+			if !reflect.DeepEqual(a, b) {
+				diffs = append(diffs, PolicyFieldDiffDTO{
+					Field:    field,
+					Current:  a,
+					Proposed: b,
+				})
+			}
+		}
+		checkPtr("hard_max_sla_days", curOv.HardMaxSLADays, nextOv.HardMaxSLADays)
+		checkPtr("hard_max_quarantined_specs", curOv.HardMaxQuarantinedSpecsCap, nextOv.HardMaxQuarantinedSpecsCap)
+		checkPtr("hard_max_stale_retire_days", curOv.HardMaxStaleRetireDays, nextOv.HardMaxStaleRetireDays)
+		checkPtr("hard_max_daily_agent_tokens", curOv.HardMaxDailyAgentTokens, nextOv.HardMaxDailyAgentTokens)
+		checkPtr("hard_disallow_auto_quarantine", curOv.HardDisallowAutoQuarantine, nextOv.HardDisallowAutoQuarantine)
+		checkPtr("hard_min_burn_in_runs", curOv.HardMinBurnInRuns, nextOv.HardMinBurnInRuns)
+	}
+	return diffs
+}
+
+func mergePolicyOverrideJSON(existingRaw, patchRaw json.RawMessage, allowOrgHardLimits bool) ([]byte, error) {
+	// Parse existing stored overrides permissively into policy.Overrides (ignoring legacy unknown keys)
+	// before overlaying the strictly validated patch, and NEVER copy stored autonomy_paused unless
+	// the patch explicitly requests changing autonomy_paused (so stale drafts cannot clobber kill-switches).
+	merged := make(map[string]any)
+	if len(existingRaw) > 0 {
+		var existingOv policy.Overrides
+		if err := json.Unmarshal(existingRaw, &existingOv); err == nil {
+			existingOv.AutonomyPaused = nil
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(existingOv.ConfigRevision)), "quarantine.yaml@") {
+				existingOv.ConfigRevision = ""
+			}
+			if !allowOrgHardLimits {
+				existingOv.HardMaxSLADays = nil
+				existingOv.HardMaxQuarantinedSpecsCap = nil
+				existingOv.HardMaxStaleRetireDays = nil
+				existingOv.HardMaxDailyAgentTokens = nil
+				existingOv.HardDisallowAutoQuarantine = nil
+				existingOv.HardMinBurnInRuns = nil
+				existingOv.HardMaxAutoQuarantineRatio = nil
+			}
+			if cleanExisting, mErr := json.Marshal(existingOv); mErr == nil {
+				_ = json.Unmarshal(cleanExisting, &merged)
+			}
+		}
+	}
+	patch := make(map[string]any)
+	if len(patchRaw) > 0 {
+		if err := json.Unmarshal(patchRaw, &patch); err != nil {
+			return nil, fmt.Errorf("invalid proposed_overrides JSON object: %w", err)
+		}
+	}
+	for k, v := range patch {
+		merged[k] = v
+	}
+	rawMerged, err := json.Marshal(merged)
+	if err != nil {
+		return nil, err
+	}
+	validated, err := policy.DecodeStrictJSON(rawMerged, allowOrgHardLimits)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(validated.ConfigRevision)), "quarantine.yaml@") {
+		return nil, errors.New("config_revision cannot spoof quarantine.yaml@ provenance")
+	}
+	return json.Marshal(validated)
+}
+
+func injectStoredAutonomyPausedForPreview(proposedJSON, storedRaw json.RawMessage) json.RawMessage {
+	if len(storedRaw) == 0 {
+		return proposedJSON
+	}
+	var stored struct {
+		AutonomyPaused *bool `json:"autonomy_paused"`
+	}
+	if err := json.Unmarshal(storedRaw, &stored); err != nil || stored.AutonomyPaused == nil {
+		return proposedJSON
+	}
+	m := make(map[string]any)
+	if len(proposedJSON) > 0 {
+		if err := json.Unmarshal(proposedJSON, &m); err != nil {
+			return proposedJSON
+		}
+	}
+	if _, explicit := m["autonomy_paused"]; explicit {
+		return proposedJSON
+	}
+	m["autonomy_paused"] = *stored.AutonomyPaused
+	out, err := json.Marshal(m)
+	if err != nil {
+		return proposedJSON
+	}
+	return out
 }
 
 func (s *Service) resolveRepositoryByRef(ctx context.Context, repoRef string) (sqlcdb.Repository, error) {

@@ -2,6 +2,8 @@ package quarantine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,12 +91,82 @@ func (s *Service) GetEffectivePolicyWithBudget(ctx context.Context, repoID uuid.
 	return out, err
 }
 
+// PolicyUpdatePreconditions specifies optional optimistic concurrency and tenant-binding checks
+// enforced under row lock during PUT /api/v1/orgs/current/policy and PUT /api/v1/repos/{id}/policy.
+type PolicyUpdatePreconditions struct {
+	ExpectedRevision string
+	ExpectedOrgID    *uuid.UUID
+}
+
+var (
+	// ErrPolicyRevisionConflict is returned when If-Match does not match the live policy revision.
+	ErrPolicyRevisionConflict = errors.New("policy changed since this draft was previewed; regenerate the draft to review the latest diff before applying")
+	// ErrOrgContextMismatch is returned when X-Expected-Org-ID does not match the authenticated tenant org.
+	ErrOrgContextMismatch = errors.New("active organization changed since this draft was reviewed; switch back or regenerate the draft")
+)
+
+// RepositoryExistsInTenant verifies under WithTenantTx RLS and tc.AllowsRepo that repoID
+// belongs to the authenticated tenant and credential scope (returning false on not-found/scope mismatch).
+func (s *Service) RepositoryExistsInTenant(ctx context.Context, repoID uuid.UUID) (bool, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return false, tenant.ErrMissingTenantContext
+	}
+	if repoID == uuid.Nil || !tc.AllowsRepo(repoID) {
+		return false, nil
+	}
+	var exists bool
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		_, qErr := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		})
+		if qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return nil
+			}
+			return qErr
+		}
+		exists = true
+		return nil
+	})
+	return exists, err
+}
+
+// ComputePolicyRevision computes a deterministic revision tag for a stored org or repo policy document.
+func ComputePolicyRevision(orgID uuid.UUID, scope string, repoID *uuid.UUID, storedRaw json.RawMessage) string {
+	canonical := "{}"
+	if len(storedRaw) > 0 {
+		var parsed any
+		if err := json.Unmarshal(storedRaw, &parsed); err == nil && parsed != nil {
+			if b, mErr := json.Marshal(parsed); mErr == nil {
+				canonical = string(b)
+			}
+		}
+	}
+	repoPart := ""
+	if repoID != nil {
+		repoPart = repoID.String()
+	}
+	sum := sha256.Sum256([]byte(orgID.String() + "|" + scope + "|" + repoPart + "|" + canonical))
+	return "polv1:" + hex.EncodeToString(sum[:12])
+}
+
 // UpdateOrganizationPolicy validates and persists org-level policy overrides & org hard ceilings.
 // Requires human approval authority (actor_type = 'user' + quarantine:approve) per Invariants #7 & #15.
 func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) (OrganizationPolicyResult, error) {
+	return s.UpdateOrganizationPolicyWithPreconditions(ctx, rawJSON, PolicyUpdatePreconditions{})
+}
+
+// UpdateOrganizationPolicyWithPreconditions validates and persists org-level policy overrides while
+// enforcing optional ExpectedOrgID and If-Match ExpectedRevision preconditions under row lock.
+func (s *Service) UpdateOrganizationPolicyWithPreconditions(ctx context.Context, rawJSON []byte, pre PolicyUpdatePreconditions) (OrganizationPolicyResult, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return OrganizationPolicyResult{}, tenant.ErrMissingTenantContext
+	}
+	if pre.ExpectedOrgID != nil && *pre.ExpectedOrgID != tc.OrgID {
+		return OrganizationPolicyResult{}, ErrOrgContextMismatch
 	}
 	if err := ValidateApprovalAuthority(tc, "update organization policy"); err != nil {
 		return OrganizationPolicyResult{}, err
@@ -119,6 +191,12 @@ func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) 
 				return ErrNotFound
 			}
 			return err
+		}
+		if expRev := strings.TrimSpace(pre.ExpectedRevision); expRev != "" {
+			liveRev := ComputePolicyRevision(tc.OrgID, "org", nil, locked.PlanLimits)
+			if liveRev != expRev {
+				return ErrPolicyRevisionConflict
+			}
 		}
 		// Preserve stored org-wide Pause Autonomy kill-switch when a policy PUT omits autonomy_paused.
 		if ov.AutonomyPaused == nil && len(locked.PlanLimits) > 0 {
@@ -175,9 +253,18 @@ func (s *Service) UpdateOrganizationPolicy(ctx context.Context, rawJSON []byte) 
 // UpdateRepositoryPolicy validates and persists API/UI-managed repository policy overrides.
 // Requires human approval authority (actor_type = 'user' + quarantine:approve).
 func (s *Service) UpdateRepositoryPolicy(ctx context.Context, repoID uuid.UUID, rawJSON []byte) (EffectivePolicyWithBudget, error) {
+	return s.UpdateRepositoryPolicyWithPreconditions(ctx, repoID, rawJSON, PolicyUpdatePreconditions{})
+}
+
+// UpdateRepositoryPolicyWithPreconditions validates and persists API/UI-managed repository policy
+// overrides while enforcing optional ExpectedOrgID and If-Match ExpectedRevision under row lock.
+func (s *Service) UpdateRepositoryPolicyWithPreconditions(ctx context.Context, repoID uuid.UUID, rawJSON []byte, pre PolicyUpdatePreconditions) (EffectivePolicyWithBudget, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return EffectivePolicyWithBudget{}, tenant.ErrMissingTenantContext
+	}
+	if pre.ExpectedOrgID != nil && *pre.ExpectedOrgID != tc.OrgID {
+		return EffectivePolicyWithBudget{}, ErrOrgContextMismatch
 	}
 	if !tc.AllowsRepo(repoID) {
 		return EffectivePolicyWithBudget{}, ErrRepoScopeMismatch
@@ -221,6 +308,13 @@ func (s *Service) UpdateRepositoryPolicy(ctx context.Context, repoID uuid.UUID, 
 				return ErrNotFound
 			}
 			return err
+		}
+		if expRev := strings.TrimSpace(pre.ExpectedRevision); expRev != "" {
+			rid := repoID
+			liveRev := ComputePolicyRevision(tc.OrgID, "repo", &rid, existingRepo.PolicyConfig)
+			if liveRev != expRev {
+				return ErrPolicyRevisionConflict
+			}
 		}
 		// Preserve stored repo-level Pause Autonomy kill-switch when a policy PUT omits autonomy_paused.
 		if ov.AutonomyPaused == nil && len(existingRepo.PolicyConfig) > 0 {

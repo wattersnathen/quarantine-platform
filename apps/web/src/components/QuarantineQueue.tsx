@@ -107,6 +107,7 @@ export function QuarantineQueue() {
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
       await queryClient.invalidateQueries({ queryKey: ['approvals'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
+      await queryClient.invalidateQueries({ queryKey: ['spec-detail'] });
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : 'Failed to update quarantine');
@@ -220,6 +221,7 @@ export function QuarantineQueue() {
       await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
       await queryClient.invalidateQueries({ queryKey: ['approvals'] });
       await queryClient.invalidateQueries({ queryKey: ['specs'] });
+      await queryClient.invalidateQueries({ queryKey: ['spec-detail'] });
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : 'Failed to create quarantine');

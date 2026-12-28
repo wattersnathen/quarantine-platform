@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.14.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 6B — Configurable Evidence-Based Autonomy Engine, Shadow Mode & Layer 3 Human-Agreement Feedback).
+  version: 0.15.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 6C — Embedded /mcp-Powered Assistant Drawer & Phase 6 Checkpoint).
 servers:
   - url: http://localhost:8080
 security:
@@ -42,6 +42,20 @@ paths:
   /api/v1/orgs/current/policy:
     put:
       summary: Update organization-level policy overrides and org hard ceilings (human approver only)
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional base_policy_revision precondition; returns 409 Conflict if live org policy changed since preview.
+          schema:
+            type: string
+        - name: X-Expected-Org-ID
+          in: header
+          required: false
+          description: Optional expected organization UUID; returns 409 Conflict if active session switched organizations.
+          schema:
+            type: string
+            format: uuid
       requestBody:
         required: true
         content:
@@ -61,6 +75,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Stale policy revision precondition (policy_revision_conflict) or organization mismatch (org_context_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/api-keys:
     get:
@@ -292,6 +312,19 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional base_policy_revision precondition; returns 409 Conflict if live repository policy changed since preview.
+          schema:
+            type: string
+        - name: X-Expected-Org-ID
+          in: header
+          required: false
+          description: Optional expected organization UUID; returns 409 Conflict if active session switched organizations.
+          schema:
+            type: string
+            format: uuid
       requestBody:
         required: true
         content:
@@ -313,6 +346,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: Stale policy revision precondition (policy_revision_conflict) or organization mismatch (org_context_mismatch)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/repos/{id}/policy/sync-yaml:
     post:
@@ -1799,6 +1838,45 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/v1/assistant/query:
+    post:
+      summary: Query the embedded contextual /mcp-powered assistant (human user RBAC only, strictly read-only/diagnostic MCP execution)
+      description: |
+        Executes a bounded, metered contextual assistant turn backed exclusively by read-only and
+        diagnostic `/mcp` v2 resources & tools (`diagnose_repo_setup`, `get_analytics_overview`,
+        `list_pending_approvals`, `draft_policy_change`, `quarantine://repos/{repo}/policy`,
+        `quarantine://repos/{repo}/active`, `quarantine://records/{id}/bundle?detail=summary`) under
+        the authenticated human user's exact `TenantContext` and RLS boundaries (Invariant #18).
+        Mutating `/mcp` tools and approval actions are hard-blocked; policy edits return a dry-run
+        `proposed_policy_draft` requiring explicit 1-click human confirmation via `PUT /api/v1/orgs/current/policy`
+        or `PUT /api/v1/repos/{id}/policy`. Degrades gracefully to deterministic `/mcp` routing when
+        `GEMINI_API_KEY` is unconfigured or AI budget/circuit breakers trip (Invariant #11/#12).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssistantQueryRequest"
+      responses:
+        "200":
+          description: Grounded assistant answer, executed /mcp tool trace, metering summary, and optional dry-run policy draft
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssistantQueryResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "413":
+          description: Request body exceeds assistant payload limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /mcp:
     post:
@@ -4771,6 +4849,192 @@ components:
           items:
             type: object
             additionalProperties: true
+        generated_at:
+          type: string
+          format: date-time
+
+    AssistantContext:
+      type: object
+      properties:
+        pathname:
+          type: string
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        repo_full_name:
+          type: string
+        quarantine_record_id:
+          type: [string, "null"]
+          format: uuid
+        test_spec_id:
+          type: [string, "null"]
+          format: uuid
+        drift_incident_id:
+          type: [string, "null"]
+          format: uuid
+
+    AssistantHistoryTurn:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [user, assistant]
+        content:
+          type: string
+          maxLength: 1500
+
+    AssistantQueryRequest:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        context:
+          $ref: "#/components/schemas/AssistantContext"
+        history:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/AssistantHistoryTurn"
+
+    AssistantToolTraceEntry:
+      type: object
+      required: [method, target, status, latency_ms, estimated_tokens, summary]
+      properties:
+        method:
+          type: string
+          enum: [tools/call, resources/read]
+        target:
+          type: string
+        status:
+          type: string
+          enum: [ok, blocked, error, rate_limited]
+        latency_ms:
+          type: integer
+        estimated_tokens:
+          type: integer
+        summary:
+          type: string
+
+    PolicyFieldDiff:
+      type: object
+      required: [field]
+      properties:
+        field:
+          type: string
+        current: {}
+        proposed: {}
+
+    AssistantPolicyDraft:
+      type: object
+      required:
+        - dry_run_only
+        - requires_human_confirmation
+        - org_id
+        - base_policy_revision
+        - scope
+        - proposed_overrides
+        - changes
+        - clamped
+        - apply_endpoint
+        - apply_method
+        - apply_instructions
+      properties:
+        dry_run_only:
+          type: boolean
+        requires_human_confirmation:
+          type: boolean
+        org_id:
+          type: string
+          format: uuid
+        base_policy_revision:
+          type: string
+        scope:
+          type: string
+          enum: [org, repo]
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        repo_github_full_name:
+          type: string
+        proposed_overrides:
+          type: object
+          additionalProperties: true
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/PolicyFieldDiff"
+        clamped:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClampedField"
+        apply_endpoint:
+          type: string
+        apply_method:
+          type: string
+          enum: [PUT]
+        apply_instructions:
+          type: string
+
+    AssistantMeteringSummary:
+      type: object
+      required:
+        - mcp_calls
+        - mcp_estimated_tokens
+        - llm_input_tokens
+        - llm_output_tokens
+        - llm_thinking_tokens
+        - llm_total_tokens
+        - llm_estimated_cost_usd_micros
+        - budget_circuit_broken
+      properties:
+        mcp_calls:
+          type: integer
+        mcp_estimated_tokens:
+          type: integer
+        llm_input_tokens:
+          type: integer
+        llm_output_tokens:
+          type: integer
+        llm_thinking_tokens:
+          type: integer
+        llm_total_tokens:
+          type: integer
+        llm_estimated_cost_usd_micros:
+          type: integer
+        budget_circuit_broken:
+          type: boolean
+
+    AssistantQueryResponse:
+      type: object
+      required: [answer, mode, tool_trace, metering, generated_at]
+      properties:
+        answer:
+          type: string
+        mode:
+          type: string
+          enum: [llm_mcp, deterministic_fallback]
+        fallback_reason:
+          type: string
+        model:
+          type: string
+        tool_trace:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssistantToolTraceEntry"
+        proposed_policy_draft:
+          anyOf:
+            - $ref: "#/components/schemas/AssistantPolicyDraft"
+            - type: "null"
+        suggested_followups:
+          type: array
+          items:
+            type: string
+        metering:
+          $ref: "#/components/schemas/AssistantMeteringSummary"
         generated_at:
           type: string
           format: date-time

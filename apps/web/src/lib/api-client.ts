@@ -6,6 +6,8 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   ApprovalRequestType,
+  AssistantQueryRequest,
+  AssistantQueryResponse,
   CreateAPIKeyResponse,
   DecideApprovalResponse,
   DriftDiagnosisStatus,
@@ -278,4 +280,45 @@ export const platformAPI = {
     request<{ items: AgentWebhookDelivery[] }>(
       `v1/quarantines/${encodeURIComponent(recordId)}/agent-deliveries`,
     ),
+
+  updateOrgPolicy: (
+    overrides: Record<string, unknown>,
+    opts?: { signal?: AbortSignal; expectedRevision?: string; expectedOrgId?: string },
+  ) => {
+    const headers: Record<string, string> = {};
+    if (opts?.expectedRevision) headers['If-Match'] = opts.expectedRevision;
+    if (opts?.expectedOrgId) headers['X-Expected-Org-ID'] = opts.expectedOrgId;
+    return request<{ organization: Organization; resolved_policy: ResolvedPolicySnapshot }>(
+      'v1/orgs/current/policy',
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(overrides),
+        signal: opts?.signal,
+      },
+    );
+  },
+
+  updateRepoPolicy: (
+    repoId: string,
+    overrides: Record<string, unknown>,
+    opts?: { signal?: AbortSignal; expectedRevision?: string; expectedOrgId?: string },
+  ) => {
+    const headers: Record<string, string> = {};
+    if (opts?.expectedRevision) headers['If-Match'] = opts.expectedRevision;
+    if (opts?.expectedOrgId) headers['X-Expected-Org-ID'] = opts.expectedOrgId;
+    return request<ResolvedPolicySnapshot>(`v1/repos/${encodeURIComponent(repoId)}/policy`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(overrides),
+      signal: opts?.signal,
+    });
+  },
+
+  queryAssistant: (body: AssistantQueryRequest, signal?: AbortSignal) =>
+    request<AssistantQueryResponse>('v1/assistant/query', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    }),
 };

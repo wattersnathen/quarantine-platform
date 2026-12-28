@@ -11,9 +11,32 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
 )
 
+func parsePolicyPreconditions(r *http.Request) (quarantine.PolicyUpdatePreconditions, error) {
+	var pre quarantine.PolicyUpdatePreconditions
+	if rawIfMatch := strings.TrimSpace(r.Header.Get("If-Match")); rawIfMatch != "" {
+		trimmed := strings.TrimPrefix(rawIfMatch, "W/")
+		trimmed = strings.Trim(strings.TrimSpace(trimmed), `"`)
+		pre.ExpectedRevision = trimmed
+	}
+	if rawOrg := strings.TrimSpace(r.Header.Get("X-Expected-Org-ID")); rawOrg != "" {
+		parsed, err := uuid.Parse(rawOrg)
+		if err != nil || parsed == uuid.Nil {
+			return pre, errors.New("invalid X-Expected-Org-ID header: must be a valid UUID")
+		}
+		pre.ExpectedOrgID = &parsed
+	}
+	return pre, nil
+}
+
 func (h *handler) handleUpdateOrgPolicy(w http.ResponseWriter, r *http.Request) {
+	pre, err := parsePolicyPreconditions(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, policy.MaxYAMLBytes+4096)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -21,7 +44,7 @@ func (h *handler) handleUpdateOrgPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	res, err := h.qSvc.UpdateOrganizationPolicy(r.Context(), raw)
+	res, err := h.qSvc.UpdateOrganizationPolicyWithPreconditions(r.Context(), raw, pre)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -39,6 +62,11 @@ func (h *handler) handleUpdateRepoPolicy(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid repository id")
 		return
 	}
+	pre, err := parsePolicyPreconditions(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, policy.MaxYAMLBytes+4096)
 	raw, err := io.ReadAll(r.Body)
@@ -47,7 +75,7 @@ func (h *handler) handleUpdateRepoPolicy(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	snap, err := h.qSvc.UpdateRepositoryPolicy(r.Context(), repoID, raw)
+	snap, err := h.qSvc.UpdateRepositoryPolicyWithPreconditions(r.Context(), repoID, raw, pre)
 	if err != nil {
 		writeDomainError(w, err)
 		return

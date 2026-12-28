@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/assistant"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/integrations/github"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/mcpserver"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/quarantine"
@@ -34,6 +35,7 @@ type Config struct {
 	SpanExporter                     telemetry.SpanExporter
 	PrometheusMetricsEnabled         bool
 	MetricsBearerToken               string
+	AssistantPlanner                 assistant.Planner
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -82,6 +84,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	h := &handler{
 		pool:                      pool,
 		qSvc:                      qSvc,
+		assistantSvc:              assistant.NewService(qSvc, cfg.AssistantPlanner),
 		slackGlobalSigningSecret:  strings.TrimSpace(cfg.SlackGlobalSigningSecret),
 		githubGlobalWebhookSecret: strings.TrimSpace(cfg.GitHubGlobalWebhookSecret),
 	}
@@ -203,6 +206,10 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/ai-telemetry", h.handleGetAITelemetry)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/ai-waste-alerts", h.handleListAIWasteAlerts)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Post("/ai-waste-alerts/{id}/acknowledge", h.handleAcknowledgeAIWasteAlert)
+		})
+
+		r.Route("/assistant", func(r chi.Router) {
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Post("/query", h.handleAssistantQuery)
 		})
 	})
 

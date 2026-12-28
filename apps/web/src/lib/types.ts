@@ -494,3 +494,77 @@ export interface AgentWebhookDelivery {
   created_at: string;
   updated_at: string;
 }
+
+export interface AssistantContext {
+  pathname?: string;
+  repo_id?: string | null;
+  repo_full_name?: string;
+  quarantine_record_id?: string | null;
+  test_spec_id?: string | null;
+  drift_incident_id?: string | null;
+}
+
+export interface AssistantHistoryTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AssistantQueryRequest {
+  message: string;
+  context?: AssistantContext;
+  history?: AssistantHistoryTurn[];
+}
+
+export interface AssistantToolTraceEntry {
+  method: 'tools/call' | 'resources/read';
+  target: string;
+  status: 'ok' | 'blocked' | 'error' | 'rate_limited';
+  latency_ms: number;
+  estimated_tokens: number;
+  summary: string;
+}
+
+export interface PolicyFieldDiff {
+  field: string;
+  current: unknown;
+  proposed: unknown;
+}
+
+export interface AssistantPolicyDraft {
+  dry_run_only: boolean;
+  requires_human_confirmation: boolean;
+  org_id: string;
+  base_policy_revision: string;
+  scope: 'org' | 'repo';
+  repo_id?: string | null;
+  repo_github_full_name?: string;
+  proposed_overrides: Record<string, unknown>;
+  changes: PolicyFieldDiff[];
+  clamped: ClampedField[];
+  apply_endpoint: string;
+  apply_method: 'PUT';
+  apply_instructions: string;
+}
+
+export interface AssistantMeteringSummary {
+  mcp_calls: number;
+  mcp_estimated_tokens: number;
+  llm_input_tokens: number;
+  llm_output_tokens: number;
+  llm_thinking_tokens: number;
+  llm_total_tokens: number;
+  llm_estimated_cost_usd_micros: number;
+  budget_circuit_broken: boolean;
+}
+
+export interface AssistantQueryResponse {
+  answer: string;
+  mode: 'llm_mcp' | 'deterministic_fallback';
+  fallback_reason?: string;
+  model?: string;
+  tool_trace: AssistantToolTraceEntry[];
+  proposed_policy_draft?: AssistantPolicyDraft | null;
+  suggested_followups?: string[];
+  metering: AssistantMeteringSummary;
+  generated_at: string;
+}
