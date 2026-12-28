@@ -31,11 +31,25 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
   );
 
   return (
-    <html lang="en" className="dark">
-      <body className="min-h-screen bg-[#090d16] text-slate-100 antialiased">
+    <html lang="en" data-theme="light" suppressHydrationWarning>
+      <body className="min-h-screen bg-canvas text-ink antialiased">
         {clerkEnabled ? (
           <ClerkProvider
             taskUrls={{ 'choose-organization': '/session-tasks/choose-organization' }}
+            appearance={{
+              variables: {
+                colorPrimary: 'var(--accent-brand-solid)',
+                colorPrimaryForeground: 'var(--accent-brand-fg)',
+                colorBackground: 'var(--bg-surface)',
+                colorForeground: 'var(--ink-primary)',
+                colorMuted: 'var(--bg-surface-subtle)',
+                colorMutedForeground: 'var(--ink-muted)',
+                colorInput: 'var(--bg-surface-subtle)',
+                colorInputForeground: 'var(--ink-primary)',
+                colorBorder: 'var(--border-subtle)',
+                colorNeutral: 'var(--ink-primary)',
+              },
+            }}
           >
             {content}
           </ClerkProvider>

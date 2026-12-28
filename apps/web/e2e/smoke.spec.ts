@@ -10,9 +10,29 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     const uniqueSuffix = Date.now().toString(36);
     const repoName = `acme/shop-${uniqueSuffix}`;
 
-    // 1. Navigate to Setup & API Keys under Acme Engineering
+    // 1. Navigate to Rules & Setup under Acme Engineering and verify Phase 7A Design Shell
+    // defaults to Light Mode, persists Dark Mode toggle across reload, and collapses sidebar cleanly.
     await page.goto('/settings');
     await expect(page.getByTestId('org-summary')).toContainText('Acme Engineering');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('html')).not.toHaveClass(/dark/);
+
+    // Toggle Dark Mode -> verify persistence across reload -> toggle back to Light Mode
+    await page.getByTestId('theme-toggle-btn').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('html')).toHaveClass(/dark/);
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('html')).toHaveClass(/dark/);
+    await page.getByTestId('theme-toggle-btn').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+    // Toggle collapsible desktop sidebar
+    await expect(page.getByTestId('app-sidebar')).toHaveAttribute('data-collapsed', 'false');
+    await page.getByTestId('sidebar-collapse-btn').click();
+    await expect(page.getByTestId('app-sidebar')).toHaveAttribute('data-collapsed', 'true');
+    await page.getByTestId('sidebar-collapse-btn').click();
+    await expect(page.getByTestId('app-sidebar')).toHaveAttribute('data-collapsed', 'false');
 
     // 2. Register a new repository and verify Effective Policy Inspector renders platform defaults
     await page.getByTestId('repo-name-input').fill(repoName);
@@ -76,8 +96,8 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     const ingest1Body = (await ingest1.json()) as { ci_verdict: string };
     expect(ingest1Body.ci_verdict).toBe('fail');
 
-    // 5. Browse Specs Explorer -> open Spec Detail for the failing checkout spec
-    await page.getByRole('link', { name: 'Specs Explorer' }).click();
+    // 5. Browse Specs & Flake Radar -> open Spec Detail for the failing checkout spec
+    await page.getByTestId('nav-item-specs').click();
     await expect(page.getByTestId('specs-table')).toContainText('Checkout > completes payment');
     await page.getByRole('link', { name: 'Checkout > completes payment' }).click();
 
@@ -128,8 +148,8 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await page.reload();
     await expect(page.getByTestId('run-timeline-strip')).toContainText('QUARANTINED_KNOWN');
 
-    // 8. Quarantine Queue: verify spec appears with 1 masked hit & toggle soft_fail -> skip
-    await page.getByRole('link', { name: 'Quarantine Queue', exact: true }).click();
+    // 8. Quarantines queue: verify spec appears with 1 masked hit & toggle soft_fail -> skip
+    await page.getByTestId('nav-item-quarantines').click();
     await expect(page.getByTestId('quarantine-table')).toContainText('Checkout > completes payment');
     await expect(page.getByTestId('quarantine-table')).toContainText('1 masked hit');
     await expect(page.getByTestId('quarantine-table')).toContainText('soft_fail');
@@ -186,7 +206,7 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
       .toBeGreaterThanOrEqual(1);
 
     // Navigate to Drift Diagnosis Workbench and inspect the committed incident
-    await page.getByRole('link', { name: 'Drift Workbench' }).click();
+    await page.getByTestId('nav-item-drift').click();
     await expect(page.getByTestId('drift-detail-workbench')).toBeVisible({ timeout: 15000 });
     await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('TimeoutError');
     await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('AssertionError');
@@ -202,15 +222,15 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('drift-detail-workbench')).toContainText('RESOLVED');
     await expect(page.getByTestId('drift-detail-workbench')).toContainText('QUARANTINED');
 
-    // Return to Quarantine Queue before analytics + org-switch check
-    await page.getByRole('link', { name: 'Quarantine Queue', exact: true }).click();
+    // Return to Quarantines before analytics + org-switch check
+    await page.getByTestId('nav-item-quarantines').click();
     await expect(page.getByTestId('quarantine-table')).toContainText('Checkout > completes payment');
 
     // 8c. Executive & Team Health Analytics Dashboard E2E:
     // Verify pre-computed CI noise-saved rollup reflects both unblocked runs (Run #2 masked known
     // flake + Run #3 non-blocking drift under default drift_blocks_ci=false => 2 unblocked CI runs,
     // 1 masked known failure), repo budget row for our newly registered repo, and active team debt row.
-    await page.getByRole('link', { name: 'Analytics', exact: true }).click();
+    await page.getByTestId('nav-item-analytics').click();
     await expect(page.getByTestId('analytics-dashboard')).toBeVisible();
     await expect(page.getByTestId('kpi-ci-unblocked-count')).toHaveText('2');
     await expect(page.getByTestId('kpi-ci-noise-saved-count')).toHaveText('1');
@@ -223,7 +243,7 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     // submit a quarantine proposal via /mcp propose_quarantine, assert agent self-approval is
     // rejected with 403 Forbidden (Invariant #15), then inspect evidence + audit trail and approve
     // as a human user in the Approvals Inbox.
-    await page.getByRole('link', { name: 'Setup & API Keys' }).click();
+    await page.getByTestId('nav-item-settings').click();
     await page.locator('#api-key-actor-select').selectOption('agent');
     await expect(
       page.getByLabel('quarantine:approve (human-only)'),
@@ -305,8 +325,8 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     );
     expect(agentSelfApproveResp.status()).toBe(403);
 
-    // Navigate to Next.js Approvals Inbox as human user -> inspect evidence + audit trail -> approve
-    await page.getByRole('link', { name: /Approvals/ }).click();
+    // Navigate to Next.js Inbox as human user -> inspect evidence + audit trail -> approve
+    await page.getByTestId('nav-item-inbox').click();
     await expect(page.getByTestId('approvals-inbox')).toBeVisible();
     await expect(page.getByTestId('approvals-list')).toContainText('Billing > renders PDF invoice');
     await expect(page.getByTestId('approvals-list')).toContainText('QUARANTINE PROPOSAL');
@@ -334,7 +354,7 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     // Verify contextual repo diagnostics, metered /mcp tool trace, read-only policy draft
     // (confirming zero mutation before human click), 1-click human-confirmed policy apply,
     // and strict conversation reset across multi-tenant org switching.
-    await page.getByRole('link', { name: 'Setup & API Keys' }).click();
+    await page.getByTestId('nav-item-settings').click();
     await expect(page.getByTestId('org-summary')).toContainText('Acme Engineering');
     await page.getByTestId('open-assistant-btn').click();
     await expect(page.getByTestId('assistant-drawer')).toBeVisible();
@@ -386,8 +406,21 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     };
     expect(effAfterApply.effective.burn_in_runs).toBe(5);
 
+    // 8f. Phase 7A Global Cmd+K Command Palette E2E (org-scoped spec jump):
+    // Open via Ctrl+K, search for Acme's checkout spec, verify StateBadge + spec entry, and jump directly.
+    await page.keyboard.press('Control+k');
+    await expect(page.getByTestId('command-palette')).toBeVisible();
+    await page.getByTestId('cmd-palette-input').fill('completes payment');
+    const checkoutOption = page
+      .getByTestId('command-palette')
+      .getByRole('option', { name: /Checkout > completes payment/ });
+    await expect(checkoutOption).toBeVisible({ timeout: 10000 });
+    await checkoutOption.click();
+    await expect(page.getByTestId('command-palette')).toBeHidden();
+    await expect(page.getByTestId('spec-title')).toHaveText('Checkout > completes payment');
+
     // Return to Analytics (keeping Assistant Drawer open across org switch to prove tenant reset!)
-    await page.getByRole('link', { name: 'Analytics', exact: true }).click();
+    await page.getByTestId('nav-item-analytics').click();
     await expect(page.getByTestId('analytics-dashboard')).toBeVisible();
 
     // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records, approvals, analytics, drift incidents, or Assistant Drawer history leak (RLS verified)
@@ -407,18 +440,34 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('repo-budgets-table')).toBeVisible();
     await expect(page.getByTestId('repo-budgets-table')).not.toContainText(repoName);
 
-    await page.getByRole('link', { name: /Approvals/ }).click();
+    // Verify Cmd+K Command Palette isolates tenants cleanly (zero Acme repos or specs under Globex Corp)
+    await page.getByTestId('cmd-palette-trigger').click();
+    await expect(page.getByTestId('command-palette')).toBeVisible();
+    await expect(page.getByTestId('command-palette')).toContainText('Globex Corp');
+    await expect(page.getByTestId('command-palette')).not.toContainText(repoName);
+    await page.getByTestId('cmd-palette-input').fill('completes payment');
+    await expect(page.getByTestId('command-palette')).toContainText(
+      'No commands, repositories, or specs match',
+      { timeout: 10000 },
+    );
+    await expect(page.getByTestId('command-palette')).not.toContainText(
+      'Checkout > completes payment',
+    );
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('command-palette')).toBeHidden();
+
+    await page.getByTestId('nav-item-inbox').click();
     await expect(page.getByText('No approval requests match your filters')).toBeVisible();
     await page.getByTestId('decision-filter-all').click();
     await expect(page.getByText('No approval requests match your filters')).toBeVisible();
 
-    await page.getByRole('link', { name: 'Quarantine Queue', exact: true }).click();
+    await page.getByTestId('nav-item-quarantines').click();
     await expect(page.getByText('No quarantine records match your filters.')).toBeVisible();
 
-    await page.getByRole('link', { name: 'Drift Workbench' }).click();
+    await page.getByTestId('nav-item-drift').click();
     await expect(page.getByText('No drift incidents here')).toBeVisible();
 
-    await page.getByRole('link', { name: 'Setup & API Keys' }).click();
+    await page.getByTestId('nav-item-settings').click();
     await expect(page.getByTestId('org-summary')).toContainText('Globex Corp');
     await expect(page.getByTestId('api-keys-table')).not.toContainText(`Playwright CI ${uniqueSuffix}`);
 

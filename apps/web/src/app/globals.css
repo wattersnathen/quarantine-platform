@@ -1,11 +1,344 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   Quarantine Guard — Formal Design System Tokens (Phase 7A)
+   Neutral monochrome craft (Linear / Stripe Workbench inspired).
+   Light mode is the intentional default; .dark activates refined carbon dark.
+   ========================================================================== */
+
 :root {
-  color-scheme: dark;
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #fafafa;
+  --bg-sidebar: #f4f4f5;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #f4f4f5;
+  --bg-surface-hover: #ececef;
+  --bg-surface-active: #e4e4e7;
+  --bg-elevated: #ffffff;
+  --bg-scrim: rgb(9 9 11 / 0.42);
+
+  /* Hairline Borders */
+  --border-subtle: #e4e4e7;
+  --border-strong: #d4d4d8;
+
+  /* Ink / Typography Hierarchy */
+  --ink-primary: #09090b;
+  --ink-secondary: #3f3f46;
+  --ink-muted: #71717a;
+  --ink-faint: #a1a1aa;
+
+  /* Primary Monochrome CTA & Sparing High-Signal Accent */
+  --accent-primary: #18181b;
+  --accent-primary-hover: #27272a;
+  --accent-primary-fg: #ffffff;
+
+  --accent-brand: #4f46e5;
+  --accent-brand-hover: #4338ca;
+  --accent-brand-solid: #4f46e5;
+  --accent-brand-solid-hover: #4338ca;
+  --accent-brand-fg: #ffffff;
+  --accent-brand-subtle: #eef2ff;
+  --accent-brand-border: #c7d2fe;
+  --accent-brand-ink: #3730a3;
+
+  /* Semantic Status Tokens (Light) */
+  --status-healthy-bg: #ecfdf5;
+  --status-healthy-border: #a7f3d0;
+  --status-healthy-ink: #065f46;
+  --status-healthy-dot: #10b981;
+
+  --status-proposed-bg: #f0f9ff;
+  --status-proposed-border: #bae6fd;
+  --status-proposed-ink: #075985;
+  --status-proposed-dot: #0ea5e9;
+
+  --status-quarantined-bg: #eef2ff;
+  --status-quarantined-border: #c7d2fe;
+  --status-quarantined-ink: #3730a3;
+  --status-quarantined-dot: #6366f1;
+
+  --status-drift-bg: #fffbeb;
+  --status-drift-border: #fde68a;
+  --status-drift-ink: #92400e;
+  --status-drift-dot: #f59e0b;
+
+  --status-diagnosing-bg: #fff7ed;
+  --status-diagnosing-border: #fed7aa;
+  --status-diagnosing-ink: #9a3412;
+  --status-diagnosing-dot: #f97316;
+
+  --status-regression-bg: #fff1f2;
+  --status-regression-border: #fecdd3;
+  --status-regression-ink: #9f1239;
+  --status-regression-dot: #f43f5e;
+
+  --status-recovery-bg: #f0fdfa;
+  --status-recovery-border: #99f6e4;
+  --status-recovery-ink: #115e59;
+  --status-recovery-dot: #14b8a6;
+
+  --status-unquarantine-bg: #ecfeff;
+  --status-unquarantine-border: #a5f3fc;
+  --status-unquarantine-ink: #155e75;
+  --status-unquarantine-dot: #06b6d4;
+
+  --status-retired-bg: #f4f4f5;
+  --status-retired-border: #e4e4e7;
+  --status-retired-ink: #52525b;
+  --status-retired-dot: #a1a1aa;
+
+  --status-skip-bg: #f5f3ff;
+  --status-skip-border: #ddd6fe;
+  --status-skip-ink: #5b21b6;
+  --status-skip-dot: #8b5cf6;
+
+  /* Elevation Shadows */
+  --shadow-card: 0 1px 2px 0 rgb(9 9 11 / 0.04);
+  --shadow-overlay: 0 20px 44px -14px rgb(9 9 11 / 0.18), 0 0 0 1px rgb(9 9 11 / 0.06);
 }
 
-body {
-  background-color: #090d16;
-  color: #e2e8f0;
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+.dark {
+  color-scheme: dark;
+
+  /* Surfaces (Refined Neutral Carbon) */
+  --bg-canvas: #09090b;
+  --bg-sidebar: #0d0d10;
+  --bg-surface: #111114;
+  --bg-surface-subtle: #18181b;
+  --bg-surface-hover: #202024;
+  --bg-surface-active: #27272a;
+  --bg-elevated: #141418;
+  --bg-scrim: rgb(0 0 0 / 0.68);
+
+  /* Hairline Borders */
+  --border-subtle: #242429;
+  --border-strong: #3a3a42;
+
+  /* Ink / Typography Hierarchy */
+  --ink-primary: #fafafa;
+  --ink-secondary: #d4d4d8;
+  --ink-muted: #a1a1aa;
+  --ink-faint: #71717a;
+
+  /* Primary Monochrome CTA & Sparing High-Signal Accent */
+  --accent-primary: #fafafa;
+  --accent-primary-hover: #e4e4e7;
+  --accent-primary-fg: #09090b;
+
+  --accent-brand: #818cf8;
+  --accent-brand-hover: #a5b4fc;
+  --accent-brand-solid: #4f46e5;
+  --accent-brand-solid-hover: #6366f1;
+  --accent-brand-fg: #ffffff;
+  --accent-brand-subtle: rgb(99 102 241 / 0.14);
+  --accent-brand-border: rgb(129 140 248 / 0.32);
+  --accent-brand-ink: #c7d2fe;
+
+  /* Semantic Status Tokens (Dark) */
+  --status-healthy-bg: rgb(16 185 129 / 0.12);
+  --status-healthy-border: rgb(16 185 129 / 0.3);
+  --status-healthy-ink: #6ee7b7;
+  --status-healthy-dot: #34d399;
+
+  --status-proposed-bg: rgb(14 165 233 / 0.12);
+  --status-proposed-border: rgb(56 189 248 / 0.3);
+  --status-proposed-ink: #7dd3fc;
+  --status-proposed-dot: #38bdf8;
+
+  --status-quarantined-bg: rgb(99 102 241 / 0.14);
+  --status-quarantined-border: rgb(129 140 248 / 0.32);
+  --status-quarantined-ink: #c7d2fe;
+  --status-quarantined-dot: #818cf8;
+
+  --status-drift-bg: rgb(245 158 11 / 0.15);
+  --status-drift-border: rgb(251 191 36 / 0.38);
+  --status-drift-ink: #fde68a;
+  --status-drift-dot: #fbbf24;
+
+  --status-diagnosing-bg: rgb(249 115 22 / 0.14);
+  --status-diagnosing-border: rgb(251 146 60 / 0.32);
+  --status-diagnosing-ink: #fdba74;
+  --status-diagnosing-dot: #fb923c;
+
+  --status-regression-bg: rgb(244 63 94 / 0.16);
+  --status-regression-border: rgb(251 113 133 / 0.38);
+  --status-regression-ink: #fecdd3;
+  --status-regression-dot: #fb7185;
+
+  --status-recovery-bg: rgb(20 184 166 / 0.14);
+  --status-recovery-border: rgb(45 212 191 / 0.3);
+  --status-recovery-ink: #99f6e4;
+  --status-recovery-dot: #2dd4bf;
+
+  --status-unquarantine-bg: rgb(6 182 212 / 0.14);
+  --status-unquarantine-border: rgb(34 211 238 / 0.3);
+  --status-unquarantine-ink: #a5f3fc;
+  --status-unquarantine-dot: #22d3ee;
+
+  --status-retired-bg: rgb(113 113 122 / 0.16);
+  --status-retired-border: rgb(113 113 122 / 0.32);
+  --status-retired-ink: #a1a1aa;
+  --status-retired-dot: #71717a;
+
+  --status-skip-bg: rgb(139 92 246 / 0.15);
+  --status-skip-border: rgb(167 139 250 / 0.32);
+  --status-skip-ink: #ddd6fe;
+  --status-skip-dot: #a78bfa;
+
+  /* Elevation Shadows */
+  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.32);
+  --shadow-overlay: 0 24px 64px -12px rgb(0 0 0 / 0.72), 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-sidebar: var(--bg-sidebar);
+  --color-surface: var(--bg-surface);
+  --color-surface-subtle: var(--bg-surface-subtle);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-surface-active: var(--bg-surface-active);
+  --color-elevated: var(--bg-elevated);
+
+  --color-hairline: var(--border-subtle);
+  --color-strong: var(--border-strong);
+
+  --color-ink: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-faint: var(--ink-faint);
+
+  --color-accent-primary: var(--accent-primary);
+  --color-accent-primary-hover: var(--accent-primary-hover);
+  --color-accent-primary-fg: var(--accent-primary-fg);
+
+  --color-brand: var(--accent-brand);
+  --color-brand-hover: var(--accent-brand-hover);
+  --color-brand-solid: var(--accent-brand-solid);
+  --color-brand-solid-hover: var(--accent-brand-solid-hover);
+  --color-brand-fg: var(--accent-brand-fg);
+  --color-brand-subtle: var(--accent-brand-subtle);
+  --color-brand-border: var(--accent-brand-border);
+  --color-brand-ink: var(--accent-brand-ink);
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+  }
+
+  /* Crisp keyboard focus visibility across interactive controls */
+  :focus-visible {
+    outline: 2px solid var(--accent-brand);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   Scoped Light-Mode Compatibility Bridge for Pre-7B/7C Legacy Page Views
+   --------------------------------------------------------------------------
+   Phase 7A introduces Light Mode as default before Slices 7B (Settings /
+   Analytics) and 7C (Quarantines / Specs / Drift / Inbox) migrate each view
+   to native semantic primitives. Remapping Tailwind v4 slate & pale semantic
+   text tokens strictly inside :root:not(.dark) [data-legacy-surface="true"]
+   keeps every existing page crisp, high-contrast, and WCAG-AA legible in
+   Light Mode while leaving Dark Mode and all Phase 7A primitives untouched.
+   ========================================================================== */
+
+:root:not(.dark) [data-legacy-surface="true"] {
+  --color-slate-950: #f4f4f5;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #e4e4e7;
+  --color-slate-700: #d4d4d8;
+  --color-slate-600: #a1a1aa;
+  --color-slate-500: #71717a;
+  --color-slate-400: #52525b;
+  --color-slate-300: #3f3f46;
+  --color-slate-200: #27272a;
+  --color-slate-100: #18181b;
+  --color-slate-50: #09090b;
+
+  --color-indigo-50: #312e81;
+  --color-indigo-100: #312e81;
+  --color-indigo-200: #3730a3;
+  --color-indigo-300: #4338ca;
+  --color-indigo-400: #4f46e5;
+
+  --color-amber-50: #78350f;
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+
+  --color-emerald-50: #064e3b;
+  --color-emerald-100: #064e3b;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+
+  --color-rose-50: #881337;
+  --color-rose-100: #881337;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+
+  --color-sky-50: #0c4a6e;
+  --color-sky-100: #0c4a6e;
+  --color-sky-200: #075985;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+
+  --color-cyan-50: #164e63;
+  --color-cyan-100: #164e63;
+  --color-cyan-200: #155e75;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+
+  --color-teal-50: #134e4a;
+  --color-teal-100: #134e4a;
+  --color-teal-200: #115e59;
+  --color-teal-300: #0f766e;
+
+  --color-purple-50: #4c1d95;
+  --color-purple-100: #4c1d95;
+  --color-purple-200: #5b21b6;
+  --color-purple-300: #6d28d9;
+
+  --color-orange-50: #7c2d12;
+  --color-orange-100: #7c2d12;
+  --color-orange-200: #9a3412;
+  --color-orange-300: #c2410c;
+}
+
+/* Flip bare text-white headings/KPIs on light surfaces while keeping white text on solid CTAs */
+:root:not(.dark)
+  [data-legacy-surface="true"]
+  .text-white:not([class*="bg-brand"]):not([class*="bg-indigo-600"]):not([class*="bg-indigo-700"]):not([class*="bg-emerald-600"]):not([class*="bg-rose-600"]):not([class*="bg-amber-600"]):not([class*="bg-teal-600"]):not([class*="bg-sky-600"]):not([class*="bg-zinc-900"]):not([class*="bg-neutral-900"]) {
+  color: var(--ink-primary);
+}
+
+:root:not(.dark)
+  [data-legacy-surface="true"]
+  .hover\:text-white:hover:not([class*="bg-brand"]):not([class*="bg-indigo-600"]):not([class*="bg-emerald-600"]):not([class*="bg-rose-600"]):not([class*="bg-teal-600"]) {
+  color: var(--ink-primary);
 }
