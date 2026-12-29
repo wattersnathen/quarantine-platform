@@ -68,7 +68,7 @@ function renderSafeLine(line: string, lineIdx: number) {
       {parts.map((part, idx) => {
         if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
           return (
-            <strong key={idx} className="font-semibold text-white">
+            <strong key={idx} className="font-semibold text-ink">
               {part.slice(2, -2)}
             </strong>
           );
@@ -77,7 +77,7 @@ function renderSafeLine(line: string, lineIdx: number) {
           return (
             <code
               key={idx}
-              className="rounded bg-slate-800/90 px-1 py-0.5 font-mono text-[11px] text-indigo-200"
+              className="rounded border border-hairline bg-surface-subtle px-1 py-0.5 font-mono text-[11px] text-ink"
             >
               {part.slice(1, -1)}
             </code>
@@ -94,7 +94,7 @@ function renderSafeLine(line: string, lineIdx: number) {
                   href={safeHref}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="underline decoration-indigo-400/60 text-indigo-300 hover:text-indigo-200 break-all"
+                  className="break-all text-brand underline decoration-brand/50 hover:text-brand-hover"
                 >
                   {trimmedUrl}
                 </a>
@@ -112,14 +112,14 @@ function renderSafeLine(line: string, lineIdx: number) {
 function SafeMessageBody({ text }: { text: string }) {
   const lines = text.split('\n');
   return (
-    <div className="space-y-1.5 text-xs leading-relaxed text-slate-200">
+    <div className="space-y-1.5 text-xs leading-relaxed text-ink-secondary">
       {lines.map((line, i) => {
         const trimmed = line.trim();
         if (!trimmed) return <div key={i} className="h-1" />;
         if (trimmed.startsWith('- ')) {
           return (
             <div key={i} className="flex gap-1.5 pl-1">
-              <span className="text-indigo-400">•</span>
+              <span className="text-brand">•</span>
               <span className="flex-1">{renderSafeLine(trimmed.slice(2), i)}</span>
             </div>
           );
@@ -162,31 +162,43 @@ function PolicyDraftCard({
   return (
     <div
       data-testid="assistant-policy-draft-card"
-      className="mt-3 rounded-lg border border-indigo-500/40 bg-indigo-950/30 p-3 text-xs"
+      className="mt-3 rounded-lg border border-brand-border bg-brand-subtle p-3 text-xs"
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-semibold text-indigo-200">
-          <ShieldCheck className="h-3.5 w-3.5 text-indigo-400" />
+        <div className="flex items-center gap-1.5 font-semibold text-brand-ink">
+          <ShieldCheck className="h-3.5 w-3.5 text-brand" />
           <span>
             {draft.scope === 'org'
               ? 'Organization Policy Draft'
               : `Repo Policy Draft (${draft.repo_github_full_name || 'repository'})`}
           </span>
         </div>
-        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-400/30">
+        <span
+          style={{
+            backgroundColor: 'var(--status-drift-bg)',
+            borderColor: 'var(--status-drift-border)',
+            color: 'var(--status-drift-ink)',
+          }}
+          className="rounded border px-1.5 py-0.5 text-[10px] font-medium"
+        >
           Dry-Run Only
         </span>
       </div>
 
       {draft.changes.length > 0 ? (
-        <div className="mt-2 space-y-1 rounded border border-slate-800 bg-slate-950/70 p-2 font-mono text-[11px]">
+        <div className="mt-2 space-y-1 rounded-md border border-hairline bg-surface p-2 font-mono text-[11px]">
           {draft.changes.map((ch) => (
             <div key={ch.field} className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-slate-300">{ch.field}</span>
-              <span className="text-slate-400">
-                <span className="line-through text-rose-300/80">{formatDiffValue(ch.current)}</span>
+              <span className="text-ink">{ch.field}</span>
+              <span className="text-ink-muted tabular-nums">
+                <span
+                  style={{ color: 'var(--status-regression-ink)' }}
+                  className="line-through opacity-80"
+                >
+                  {formatDiffValue(ch.current)}
+                </span>
                 {' -> '}
-                <span className="font-semibold text-emerald-300">
+                <span style={{ color: 'var(--status-healthy-ink)' }} className="font-semibold">
                   {formatDiffValue(ch.proposed)}
                 </span>
               </span>
@@ -194,18 +206,25 @@ function PolicyDraftCard({
           ))}
         </div>
       ) : (
-        <p className="mt-2 text-[11px] text-slate-400">
+        <p className="mt-2 text-[11px] text-ink-muted">
           No effective policy fields differ from current active settings.
         </p>
       )}
 
       {draft.clamped.length > 0 && (
-        <div className="mt-2 rounded border border-amber-500/30 bg-amber-950/30 p-2 text-[11px] text-amber-200">
+        <div
+          style={{
+            backgroundColor: 'var(--status-drift-bg)',
+            borderColor: 'var(--status-drift-border)',
+            color: 'var(--status-drift-ink)',
+          }}
+          className="mt-2 rounded-md border p-2 text-[11px]"
+        >
           <div className="flex items-center gap-1 font-semibold">
             <AlertTriangle className="h-3 w-3" />
             <span>Clamped by hard limits:</span>
           </div>
-          <ul className="mt-1 space-y-0.5 pl-4 list-disc">
+          <ul className="mt-1 list-disc space-y-0.5 pl-4">
             {draft.clamped.map((c) => (
               <li key={c.key}>
                 <code>{c.key}</code>: requested {formatDiffValue(c.requested)} -&gt; applied{' '}
@@ -217,19 +236,31 @@ function PolicyDraftCard({
       )}
 
       {applyError && (
-        <p className="mt-2 rounded bg-rose-950/50 px-2 py-1 text-[11px] text-rose-200 ring-1 ring-rose-500/30">
+        <p
+          style={{
+            backgroundColor: 'var(--status-regression-bg)',
+            borderColor: 'var(--status-regression-border)',
+            color: 'var(--status-regression-ink)',
+          }}
+          className="mt-2 rounded-md border px-2 py-1 text-[11px]"
+        >
           {applyError}
         </p>
       )}
 
       <div className="mt-2.5 flex items-center justify-between gap-2">
-        <span className="text-[10px] text-slate-400">
+        <span className="text-[10px] text-ink-muted">
           Human confirmation required ({draft.apply_method} {draft.scope} policy)
         </span>
         {applied ? (
           <span
             data-testid="assistant-policy-applied-badge"
-            className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-500/40"
+            style={{
+              backgroundColor: 'var(--status-healthy-bg)',
+              borderColor: 'var(--status-healthy-border)',
+              color: 'var(--status-healthy-ink)',
+            }}
+            className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium"
           >
             <CheckCircle2 className="h-3.5 w-3.5" />
             Policy Applied
@@ -240,7 +271,7 @@ function PolicyDraftCard({
             data-testid="assistant-apply-policy-btn"
             disabled={applying || anyApplying}
             onClick={() => onApply(messageId, draft)}
-            className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+            className="rounded-md bg-accent-primary px-2.5 py-1 text-[11px] font-semibold text-accent-primary-fg transition-colors hover:bg-accent-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
             {applying ? 'Applying...' : 'Apply Policy Change'}
           </button>
@@ -254,16 +285,16 @@ function ToolTraceDisclosure({ response }: { response: AssistantQueryResponse })
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <div className="mt-2.5 border-t border-slate-800/90 pt-2 text-[11px]">
+    <div className="mt-2.5 border-t border-hairline pt-2 text-[11px]">
       <button
         type="button"
         data-testid="assistant-trace-toggle"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between text-slate-400 hover:text-slate-200"
+        className="flex w-full items-center justify-between text-ink-muted hover:text-ink"
       >
-        <span className="inline-flex items-center gap-1.5">
+        <span className="inline-flex items-center gap-1.5 tabular-nums">
           {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-          <Wrench className="h-3 w-3 text-indigo-400" />
+          <Wrench className="h-3 w-3 text-brand" />
           <span>
             {response.metering.mcp_calls} /mcp call{response.metering.mcp_calls === 1 ? '' : 's'}
             {response.metering.mcp_estimated_tokens > 0
@@ -271,8 +302,8 @@ function ToolTraceDisclosure({ response }: { response: AssistantQueryResponse })
               : ''}
           </span>
         </span>
-        <span className="inline-flex items-center gap-1 rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
-          <Cpu className="h-2.5 w-2.5 text-indigo-300" />
+        <span className="inline-flex items-center gap-1 rounded border border-hairline bg-surface-subtle px-1.5 py-0.5 text-[10px] text-ink-secondary">
+          <Cpu className="h-2.5 w-2.5 text-brand" />
           {response.mode === 'llm_mcp' ? response.model || 'LLM + /mcp' : 'Deterministic /mcp'}
         </span>
       </button>
@@ -280,13 +311,15 @@ function ToolTraceDisclosure({ response }: { response: AssistantQueryResponse })
       {expanded && (
         <div
           data-testid="assistant-trace-panel"
-          className="mt-2 space-y-1.5 rounded-md bg-slate-950/80 p-2 font-mono text-[10px]"
+          className="mt-2 space-y-1.5 rounded-md border border-hairline bg-surface-subtle p-2 font-mono text-[10px]"
         >
           {response.fallback_reason && (
-            <div className="text-amber-300">fallback_reason: {response.fallback_reason}</div>
+            <div style={{ color: 'var(--status-drift-ink)' }}>
+              fallback_reason: {response.fallback_reason}
+            </div>
           )}
           {response.metering.llm_total_tokens > 0 && (
-            <div className="text-slate-400">
+            <div className="text-ink-muted tabular-nums">
               llm_tokens: {response.metering.llm_total_tokens} (in:{' '}
               {response.metering.llm_input_tokens}, out: {response.metering.llm_output_tokens},
               thinking: {response.metering.llm_thinking_tokens})
@@ -295,24 +328,27 @@ function ToolTraceDisclosure({ response }: { response: AssistantQueryResponse })
           {response.tool_trace.map((entry, idx) => {
             const statusColor =
               entry.status === 'ok'
-                ? 'text-emerald-300'
+                ? 'var(--status-healthy-ink)'
                 : entry.status === 'blocked'
-                  ? 'text-amber-300'
-                  : 'text-rose-300';
+                  ? 'var(--status-drift-ink)'
+                  : 'var(--status-regression-ink)';
             return (
               <div
                 key={`${entry.target}-${idx}`}
-                className="rounded border border-slate-800/80 bg-slate-900/70 p-1.5"
+                className="rounded border border-hairline bg-surface p-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate text-indigo-200">
+                  <span className="truncate text-ink">
                     {entry.method} {entry.target}
                   </span>
-                  <span className={`shrink-0 font-semibold ${statusColor}`}>
+                  <span
+                    style={{ color: statusColor }}
+                    className="shrink-0 font-semibold tabular-nums"
+                  >
                     {entry.status} ({entry.latency_ms}ms)
                   </span>
                 </div>
-                <div className="mt-0.5 font-sans text-[11px] text-slate-400">{entry.summary}</div>
+                <div className="mt-0.5 font-sans text-[11px] text-ink-muted">{entry.summary}</div>
               </div>
             );
           })}
@@ -596,17 +632,17 @@ export function AssistantDrawer({
     <aside
       data-testid="assistant-drawer"
       aria-label="MCP Assistant Drawer"
-      className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-slate-800 bg-[#0b1120] shadow-2xl"
+      className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-hairline bg-surface shadow-[var(--shadow-overlay)]"
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+      <div className="flex h-14 items-center justify-between border-b border-hairline px-4">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500/20 ring-1 ring-indigo-400/40">
-            <Sparkles className="h-4 w-4 text-indigo-300" />
+          <div className="flex h-7 w-7 items-center justify-center rounded-md border border-brand-border bg-brand-subtle">
+            <Sparkles className="h-3.5 w-3.5 text-brand" />
           </div>
           <div>
-            <div className="text-sm font-semibold text-white">MCP Assistant</div>
-            <div className="text-[11px] text-slate-400">
+            <div className="text-[13px] font-semibold tracking-tight text-ink">MCP Assistant</div>
+            <div className="text-[11px] text-ink-muted">
               {orgName} · Read-only /mcp + Human-confirmed edits
             </div>
           </div>
@@ -616,15 +652,15 @@ export function AssistantDrawer({
           data-testid="close-assistant-btn"
           onClick={onClose}
           aria-label="Close Assistant Drawer"
-          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+          className="rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
       {/* Contextual Scope Bar */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-slate-900/50 px-4 py-2 text-xs">
-        <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+      <div className="flex flex-wrap items-center gap-2 border-b border-hairline bg-surface-subtle/70 px-4 py-2 text-xs">
+        <span className="rounded border border-hairline bg-surface px-2 py-0.5 font-mono text-[10px] text-ink-secondary">
           {pathname}
         </span>
         {repos.length > 0 && (
@@ -636,7 +672,7 @@ export function AssistantDrawer({
               setHasManualRepoSelection(true);
               setSelectedRepoId(e.target.value);
             }}
-            className="max-w-[220px] truncate rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 focus:border-indigo-500 focus:outline-none"
+            className="max-w-[220px] truncate rounded-md border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink focus:border-brand focus:outline-none"
           >
             <option value="">All org repositories</option>
             {repos.map((r) => (
@@ -647,21 +683,21 @@ export function AssistantDrawer({
           </select>
         )}
         {effectiveSpecDetail?.active_quarantine && (
-          <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] text-indigo-300 ring-1 ring-indigo-500/30">
+          <span className="rounded border border-brand-border bg-brand-subtle px-1.5 py-0.5 text-[10px] font-medium text-brand-ink">
             Record scoped
           </span>
         )}
       </div>
 
       {/* Message Stream */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+      <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
         {messages.length === 0 ? (
-          <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-            <div className="flex items-center gap-2 text-xs font-semibold text-white">
-              <Bot className="h-4 w-4 text-indigo-400" />
+          <div className="space-y-3 rounded-xl border border-hairline bg-surface-subtle/60 p-4">
+            <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+              <Bot className="h-4 w-4 text-brand" />
               <span>Grounded in live tenant /mcp diagnostics</span>
             </div>
-            <p className="text-xs leading-relaxed text-slate-400">
+            <p className="text-xs leading-relaxed text-ink-muted">
               Ask why Burn-In didn&apos;t trigger, inspect quarantine overrides, summarize pending
               approvals, or draft a policy change with clamping preview. All policy changes require
               your explicit click to apply.
@@ -672,7 +708,7 @@ export function AssistantDrawer({
                   key={prompt}
                   type="button"
                   onClick={() => void sendMessage(prompt)}
-                  className="rounded-lg border border-slate-700/80 bg-slate-950/70 px-2.5 py-1.5 text-left text-[11px] text-slate-200 transition hover:border-indigo-500/50 hover:bg-indigo-950/30"
+                  className="rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-left text-[11px] text-ink-secondary shadow-[var(--shadow-card)] transition-colors hover:border-strong hover:bg-surface-hover hover:text-ink"
                 >
                   {prompt}
                 </button>
@@ -684,12 +720,21 @@ export function AssistantDrawer({
             <div
               key={m.id}
               data-testid={m.role === 'assistant' ? 'assistant-message' : 'assistant-user-message'}
+              style={
+                m.error
+                  ? {
+                      backgroundColor: 'var(--status-regression-bg)',
+                      borderColor: 'var(--status-regression-border)',
+                      color: 'var(--status-regression-ink)',
+                    }
+                  : undefined
+              }
               className={`rounded-xl p-3 ${
                 m.role === 'user'
-                  ? 'ml-8 bg-indigo-600/20 text-xs text-indigo-100 ring-1 ring-indigo-500/30'
+                  ? 'ml-8 border border-brand-border bg-brand-subtle text-xs text-brand-ink'
                   : m.error
-                    ? 'mr-4 border border-rose-500/40 bg-rose-950/30 text-xs text-rose-200'
-                    : 'mr-2 border border-slate-800 bg-slate-900/75'
+                    ? 'mr-4 border text-xs'
+                    : 'mr-2 border border-hairline bg-surface-subtle/60'
               }`}
             >
               {m.role === 'user' ? (
@@ -725,7 +770,7 @@ export function AssistantDrawer({
         )}
 
         {queryPending && (
-          <div className="mr-8 rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs text-slate-400">
+          <div className="mr-8 rounded-xl border border-hairline bg-surface-subtle/60 p-3 text-xs text-ink-muted">
             Running metered /mcp diagnostics...
           </div>
         )}
@@ -738,7 +783,7 @@ export function AssistantDrawer({
           e.preventDefault();
           void sendMessage(input);
         }}
-        className="border-t border-slate-800 bg-slate-950/70 p-3"
+        className="border-t border-hairline bg-surface-subtle/50 p-3"
       >
         <div className="flex items-center gap-2">
           <input
@@ -749,16 +794,16 @@ export function AssistantDrawer({
             placeholder="Ask about setup, approvals, or draft a policy..."
             disabled={queryPending}
             maxLength={2000}
-            className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
+            className="flex-1 rounded-md border border-strong bg-surface px-3 py-2 text-xs text-ink placeholder:text-ink-faint focus:border-brand focus:outline-none disabled:opacity-60"
           />
           <button
             type="submit"
             data-testid="assistant-send-btn"
             disabled={queryPending || !input.trim()}
             aria-label="Send assistant query"
-            className="inline-flex items-center justify-center rounded-lg bg-indigo-600 p-2 text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-accent-primary text-accent-primary-fg transition-colors hover:bg-accent-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <Send className="h-4 w-4" />
+            <Send className="h-3.5 w-3.5" />
           </button>
         </div>
       </form>

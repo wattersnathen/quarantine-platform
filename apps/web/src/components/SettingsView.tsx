@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, KeyRound, Plus, Shield, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { platformAPI } from '@/lib/api-client';
 
@@ -15,12 +15,18 @@ const ALL_SCOPES = [
   { id: 'quarantine:approve', label: 'quarantine:approve (human-only)' },
 ];
 
-export function SettingsView() {
+export function SettingsView({ initialRepoId = '' }: { initialRepoId?: string }) {
   const queryClient = useQueryClient();
 
   // Repo form
   const [repoName, setRepoName] = useState('');
-  const [selectedRepoId, setSelectedRepoId] = useState('');
+  const [selectedRepoId, setSelectedRepoId] = useState(initialRepoId);
+
+  useEffect(() => {
+    if (initialRepoId) {
+      setSelectedRepoId(initialRepoId);
+    }
+  }, [initialRepoId]);
 
   // API key form
   const [keyName, setKeyName] = useState('');
@@ -50,7 +56,10 @@ export function SettingsView() {
     queryFn: () => platformAPI.listRepos(),
   });
   const repos = reposData?.items ?? [];
-  const activePolicyRepoId = selectedRepoId || repos[0]?.id || '';
+  const activePolicyRepoId =
+    (selectedRepoId && repos.some((r) => r.id === selectedRepoId) ? selectedRepoId : '') ||
+    repos[0]?.id ||
+    '';
 
   const {
     data: effectivePolicy,

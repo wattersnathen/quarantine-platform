@@ -64,7 +64,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const platformAPI = {
   getCurrentOrg: () => request<Organization>('v1/orgs/current'),
 
-  listRepos: () => request<{ items: Repository[] }>('v1/repos'),
+  listRepos: (signal?: AbortSignal) => request<{ items: Repository[] }>('v1/repos', { signal }),
 
   createRepo: (body: { github_full_name: string; policy_config?: Record<string, unknown> }) =>
     request<Repository>('v1/repos', {
@@ -145,13 +145,16 @@ export const platformAPI = {
       body: JSON.stringify(body),
     }),
 
-  listSpecs: (params?: {
-    repo_id?: string;
-    state?: string;
-    q?: string;
-    limit?: number;
-    offset?: number;
-  }) => {
+  listSpecs: (
+    params?: {
+      repo_id?: string;
+      state?: string;
+      q?: string;
+      limit?: number;
+      offset?: number;
+    },
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams();
     if (params?.repo_id) qs.set('repo_id', params.repo_id);
     if (params?.state) qs.set('state', params.state);
@@ -161,6 +164,7 @@ export const platformAPI = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<{ items: TestSpecSummary[]; has_more: boolean; next_offset: number | null }>(
       `v1/specs${suffix}`,
+      { signal },
     );
   },
 

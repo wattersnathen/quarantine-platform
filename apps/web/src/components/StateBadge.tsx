@@ -2,23 +2,86 @@
 
 import type { EnforcementMode, SpecState } from '@/lib/types';
 
-const STATE_STYLES: Record<SpecState, string> = {
-  HEALTHY: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30',
-  PROPOSED_QUARANTINE: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
-  QUARANTINED: 'bg-indigo-500/15 text-indigo-300 ring-indigo-500/30',
-  DRIFT_DETECTED: 'bg-amber-500/20 text-amber-200 ring-amber-400/50',
-  DIAGNOSING: 'bg-orange-500/15 text-orange-300 ring-orange-500/30',
-  REGRESSION_ESCALATED: 'bg-rose-500/20 text-rose-200 ring-rose-500/40',
-  CANDIDATE_RECOVERY: 'bg-teal-500/15 text-teal-300 ring-teal-500/30',
-  PROPOSED_UNQUARANTINE: 'bg-cyan-500/15 text-cyan-300 ring-cyan-500/30',
-  RETIRED: 'bg-slate-700/40 text-slate-400 ring-slate-600/40',
+interface StatusToken {
+  bg: string;
+  border: string;
+  ink: string;
+  dot: string;
+}
+
+const STATE_TOKENS: Record<SpecState, StatusToken> = {
+  HEALTHY: {
+    bg: 'var(--status-healthy-bg)',
+    border: 'var(--status-healthy-border)',
+    ink: 'var(--status-healthy-ink)',
+    dot: 'var(--status-healthy-dot)',
+  },
+  PROPOSED_QUARANTINE: {
+    bg: 'var(--status-proposed-bg)',
+    border: 'var(--status-proposed-border)',
+    ink: 'var(--status-proposed-ink)',
+    dot: 'var(--status-proposed-dot)',
+  },
+  QUARANTINED: {
+    bg: 'var(--status-quarantined-bg)',
+    border: 'var(--status-quarantined-border)',
+    ink: 'var(--status-quarantined-ink)',
+    dot: 'var(--status-quarantined-dot)',
+  },
+  DRIFT_DETECTED: {
+    bg: 'var(--status-drift-bg)',
+    border: 'var(--status-drift-border)',
+    ink: 'var(--status-drift-ink)',
+    dot: 'var(--status-drift-dot)',
+  },
+  DIAGNOSING: {
+    bg: 'var(--status-diagnosing-bg)',
+    border: 'var(--status-diagnosing-border)',
+    ink: 'var(--status-diagnosing-ink)',
+    dot: 'var(--status-diagnosing-dot)',
+  },
+  REGRESSION_ESCALATED: {
+    bg: 'var(--status-regression-bg)',
+    border: 'var(--status-regression-border)',
+    ink: 'var(--status-regression-ink)',
+    dot: 'var(--status-regression-dot)',
+  },
+  CANDIDATE_RECOVERY: {
+    bg: 'var(--status-recovery-bg)',
+    border: 'var(--status-recovery-border)',
+    ink: 'var(--status-recovery-ink)',
+    dot: 'var(--status-recovery-dot)',
+  },
+  PROPOSED_UNQUARANTINE: {
+    bg: 'var(--status-unquarantine-bg)',
+    border: 'var(--status-unquarantine-border)',
+    ink: 'var(--status-unquarantine-ink)',
+    dot: 'var(--status-unquarantine-dot)',
+  },
+  RETIRED: {
+    bg: 'var(--status-retired-bg)',
+    border: 'var(--status-retired-border)',
+    ink: 'var(--status-retired-ink)',
+    dot: 'var(--status-retired-dot)',
+  },
 };
 
 export function StateBadge({ state }: { state: SpecState }) {
+  const token = STATE_TOKENS[state] ?? STATE_TOKENS.RETIRED;
   return (
     <span
-      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold tracking-wide ring-1 ring-inset ${STATE_STYLES[state] ?? 'bg-slate-800 text-slate-300 ring-slate-700'}`}
+      style={{
+        backgroundColor: token.bg,
+        borderColor: token.border,
+        color: token.ink,
+      }}
+      className="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-semibold leading-4 tracking-[0.02em]"
     >
+      <span
+        aria-hidden="true"
+        style={{ backgroundColor: token.dot }}
+        className="h-1.5 w-1.5 shrink-0 rounded-full"
+      />
       {state}
     </span>
   );
@@ -28,11 +91,20 @@ export function ModeBadge({ mode }: { mode: EnforcementMode }) {
   const isSkip = mode === 'skip';
   return (
     <span
-      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${
+      style={
         isSkip
-          ? 'bg-purple-500/15 text-purple-300 ring-purple-500/30'
-          : 'bg-slate-700/50 text-slate-200 ring-slate-600/60'
-      }`}
+          ? {
+              backgroundColor: 'var(--status-skip-bg)',
+              borderColor: 'var(--status-skip-border)',
+              color: 'var(--status-skip-ink)',
+            }
+          : {
+              backgroundColor: 'var(--bg-surface-subtle)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--ink-secondary)',
+            }
+      }
+      className="inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium leading-4"
     >
       {mode}
     </span>
@@ -42,15 +114,21 @@ export function ModeBadge({ mode }: { mode: EnforcementMode }) {
 export function OutcomeDot({ outcome }: { outcome: string }) {
   const color =
     outcome === 'PASSED'
-      ? 'bg-emerald-400'
+      ? 'var(--status-healthy-dot)'
       : outcome === 'QUARANTINED_KNOWN'
-        ? 'bg-indigo-400'
+        ? 'var(--status-quarantined-dot)'
         : outcome === 'QUARANTINED_DRIFT'
-          ? 'bg-amber-400'
+          ? 'var(--status-drift-dot)'
           : outcome === 'SKIPPED_BY_MANIFEST' || outcome === 'SKIPPED'
-            ? 'bg-purple-400'
-            : 'bg-rose-500';
-  return <span className={`inline-block h-2.5 w-2.5 rounded-full ${color}`} title={outcome} />;
+            ? 'var(--status-skip-dot)'
+            : 'var(--status-regression-dot)';
+  return (
+    <span
+      style={{ backgroundColor: color }}
+      className="inline-block h-2.5 w-2.5 rounded-full"
+      title={outcome}
+    />
+  );
 }
 
 export function formatSLACountdown(slaDueAt: string | null): {

@@ -3,7 +3,15 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useState } from 'react';
 
-export function Providers({ children }: { children: React.ReactNode }) {
+import { type ThemeMode, ThemeProvider } from '@/components/ThemeProvider';
+
+export function Providers({
+  initialTheme = 'light',
+  children,
+}: {
+  initialTheme?: ThemeMode;
+  children: React.ReactNode;
+}) {
   const [queryClient] = useState(
     () =>
       new QueryClient({
@@ -16,5 +24,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
       }),
   );
 
-  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+  return (
+    <ThemeProvider initialTheme={initialTheme}>
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    </ThemeProvider>
+  );
 }
