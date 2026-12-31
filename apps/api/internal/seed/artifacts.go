@@ -225,7 +225,7 @@ func uploadSampleArtifacts(
 		if err != nil {
 			if !requireArtifacts {
 				logger.Warn("skipping sample artifact upload (presign failed)", "filename", p.Filename, "error", err)
-				return nil, 0, nil
+				return refs, uploaded, nil
 			}
 			return nil, 0, fmt.Errorf("presign artifact %s: %w", p.Filename, err)
 		}
@@ -234,7 +234,7 @@ func uploadSampleArtifacts(
 		if err != nil {
 			if !requireArtifacts {
 				logger.Warn("skipping sample artifact upload (request build failed)", "filename", p.Filename, "error", err)
-				return nil, 0, nil
+				return refs, uploaded, nil
 			}
 			return nil, 0, fmt.Errorf("build artifact PUT %s: %w", p.Filename, err)
 		}
@@ -247,7 +247,7 @@ func uploadSampleArtifacts(
 		if err != nil {
 			if !requireArtifacts {
 				logger.Warn("skipping sample artifact upload (S3/MinIO unreachable)", "filename", p.Filename)
-				return nil, 0, nil
+				return refs, uploaded, nil
 			}
 			return nil, 0, fmt.Errorf("upload artifact %s to S3/MinIO: %w", p.Filename, err)
 		}
@@ -257,7 +257,7 @@ func uploadSampleArtifacts(
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			if !requireArtifacts {
 				logger.Warn("skipping sample artifact upload (non-2xx S3/MinIO response)", "filename", p.Filename, "status_code", resp.StatusCode)
-				return nil, 0, nil
+				return refs, uploaded, nil
 			}
 			return nil, 0, fmt.Errorf("upload artifact %s failed with HTTP %d", p.Filename, resp.StatusCode)
 		}

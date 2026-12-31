@@ -55,13 +55,16 @@ async function waitForHTTP(url, watchedProc, timeoutMs = 45_000) {
     if (watchedProc && watchedProc.exitCode !== null) {
       throw new Error(`Watched process exited prematurely with code ${watchedProc.exitCode} while waiting for ${url}`);
     }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(remaining) });
       if (res.ok || res.status === 401 || res.status === 403) return;
     } catch {
       // retry until ready
     }
-    await sleep(300);
+    const sleepMs = Math.min(300, Math.max(0, deadline - Date.now()));
+    if (sleepMs > 0) await sleep(sleepMs);
   }
   throw new Error(`Timed out waiting for ${url}`);
 }

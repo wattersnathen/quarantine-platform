@@ -666,6 +666,98 @@ func (r *orgRunner) setSpecOwnerTeam(ctx context.Context, specID uuid.UUID, owne
 	})
 }
 
+func (r *orgRunner) scenarioCompleted(ctx context.Context, specID uuid.UUID, scenarioKey string) (bool, error) {
+	if specID == uuid.Nil {
+		return false, nil
+	}
+	var done bool
+	err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM domain_events
+				WHERE org_id = $1
+				  AND event_type = 'seed.scenario.completed'
+				  AND aggregate_id = $2
+				  AND payload->>'scenario' = $3
+			)`,
+			r.orgID, specID, scenarioKey,
+		).Scan(&done)
+	})
+	return done, err
+}
+
+func (r *orgRunner) markScenarioCompleted(ctx context.Context, specID uuid.UUID, scenarioKey string) error {
+	if specID == uuid.Nil {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]any{"scenario": scenarioKey})
+	if err != nil {
+		return err
+	}
+	return tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO domain_events (org_id, event_type, aggregate_id, actor_id, actor_type, payload)
+			VALUES ($1, 'seed.scenario.completed', $2, 'seed:cli', 'system', $3::jsonb)`,
+			r.orgID, specID, string(payload),
+		)
+		return err
+	})
+}
+
+func (r *orgRunner) runCommitExists(ctx context.Context, repoID uuid.UUID, commitSHA string) (bool, error) {
+	var exists bool
+	err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM test_runs
+				WHERE org_id = $1 AND repo_id = $2 AND commit_sha = $3
+			)`,
+			r.orgID, repoID, commitSHA,
+		).Scan(&exists)
+	})
+	return exists, err
+}
+
+func (r *orgRunner) rerunExecKeyExists(ctx context.Context, rerunJobID uuid.UUID, execKey string) (bool, error) {
+	var exists bool
+	err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM test_runs
+				WHERE org_id = $1 AND rerun_job_id = $2 AND rerun_execution_key = $3
+			)`,
+			r.orgID, rerunJobID, execKey,
+		).Scan(&exists)
+	})
+	return exists, err
+}
+
+func (r *orgRunner) verifySpecAttachedArtifacts(ctx context.Context, specID uuid.UUID, filePath string, minCount int) error {
+	var count int
+	err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM artifacts a
+			JOIN test_run_results trr
+			  ON trr.org_id = a.org_id AND trr.id = a.test_run_result_id
+			WHERE a.org_id = $1
+			  AND trr.test_spec_id = $2
+			  AND a.status = 'ATTACHED'`,
+			r.orgID, specID,
+		).Scan(&count)
+	})
+	if err != nil {
+		return err
+	}
+	if count < minCount {
+		return fmt.Errorf(
+			"existing seeded scenario %s has %d attached artifacts (expected >= %d with --require-artifacts); re-run with --reset to upload required artifacts",
+			filePath, count, minCount,
+		)
+	}
+	return nil
+}
+
 func (r *orgRunner) setSeedSLAMetadata(ctx context.Context, recordID uuid.UUID, slaDue time.Time, tier int16, maskedHits int32) error {
 	if recordID == uuid.Nil {
 		return nil
@@ -773,10 +865,24 @@ func (r *orgRunner) ensureFlakeRadarSpec(repoID uuid.UUID, suite, filePath, titl
 		return err
 	}
 	if existing != nil {
-		return nil
+		done, err := r.scenarioCompleted(r.userCtx, existing.ID, "flake_radar")
+		if err != nil || done {
+			return err
+		}
 	}
 	var specID uuid.UUID
+	if existing != nil {
+		specID = existing.ID
+	}
 	for idx, prNum := range prs {
+		commitSHA := deterministicSHA(fmt.Sprintf("radar:%s:%d", filePath, prNum))
+		alreadyIngested, err := r.runCommitExists(r.userCtx, repoID, commitSHA)
+		if err != nil {
+			return err
+		}
+		if alreadyIngested {
+			continue
+		}
 		pr := prNum
 		obs := report.TestObservation{
 			Suite:      suite,
@@ -802,7 +908,7 @@ func (r *orgRunner) ensureFlakeRadarSpec(repoID uuid.UUID, suite, filePath, titl
 			RepoID:       repoID,
 			RunType:      "ci",
 			Branch:       fmt.Sprintf("feat/pr-%d", prNum),
-			CommitSHA:    deterministicSHA(fmt.Sprintf("radar:%s:%d", filePath, prNum)),
+			CommitSHA:    commitSHA,
 			PRNumber:     &pr,
 			Observations: []report.TestObservation{obs},
 		})
@@ -814,7 +920,10 @@ func (r *orgRunner) ensureFlakeRadarSpec(repoID uuid.UUID, suite, filePath, titl
 		}
 	}
 	if specID != uuid.Nil {
-		return r.setSpecOwnerTeam(r.userCtx, specID, ownerTeam)
+		if err := r.setSpecOwnerTeam(r.userCtx, specID, ownerTeam); err != nil {
+			return err
+		}
+		return r.markScenarioCompleted(r.userCtx, specID, "flake_radar")
 	}
 	return nil
 }
@@ -826,9 +935,14 @@ func (r *orgRunner) ensureQuarantinedSpec(
 	if err != nil {
 		return uuid.Nil, err
 	}
+	var specID, recID uuid.UUID
 	if existing != nil {
-		var recID uuid.UUID
-		err := tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		specID = existing.ID
+		done, err := r.scenarioCompleted(r.userCtx, existing.ID, "quarantined")
+		if err != nil {
+			return uuid.Nil, err
+		}
+		err = tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 			rec, qErr := q.GetActiveQuarantineBySpecID(r.userCtx, sqlcdb.GetActiveQuarantineBySpecIDParams{
 				OrgID:      r.orgID,
 				TestSpecID: existing.ID,
@@ -842,72 +956,91 @@ func (r *orgRunner) ensureQuarantinedSpec(
 			recID = rec.ID
 			return nil
 		})
-		return recID, err
-	}
-
-	detail, err := r.svc.CreateOrProposeQuarantine(r.userCtx, quarantine.CreateQuarantineInput{
-		Action: "quarantine",
-		RepoID: &repoID,
-		Identity: &fingerprint.TestIdentity{
-			Suite:     suite,
-			FilePath:  filePath,
-			TestTitle: title,
-			Variant:   variant,
-		},
-		EnforcementMode: mode,
-		ReasonSummary:   reason,
-		OwnerHandle:     owner,
-		Failure: &fingerprint.FailureInput{
-			ErrorType:     errType,
-			ErrorMessage:  errMsg,
-			FailedLocator: locator,
-		},
-	})
-	if err != nil {
-		return uuid.Nil, err
-	}
-	if err := r.setSpecOwnerTeam(r.userCtx, detail.TestSpecID, owner); err != nil {
-		return uuid.Nil, err
-	}
-
-	// Ingest one masked CI observation so masked_ci_hits and today's CI analytics reflect active masking.
-	pr := int32(250)
-	obs := report.TestObservation{
-		Suite:         suite,
-		FilePath:      filePath,
-		TestTitle:     title,
-		Variant:       variant,
-		RawOutcome:    report.OutcomeFailed,
-		ErrorType:     errType,
-		ErrorMessage:  errMsg,
-		FailedLocator: locator,
-		DurationMs:    1850,
-	}
-	manifestVer := ""
-	if mode == policy.ModeSkip {
-		man, err := r.svc.GetQuarantineManifest(r.ciCtx, repoID, "")
 		if err != nil {
 			return uuid.Nil, err
 		}
-		manifestVer = man.ManifestVersion
-		obs.RawOutcome = report.OutcomeSkippedByManifest
-		obs.ErrorType = ""
-		obs.ErrorMessage = ""
-		obs.FailedLocator = ""
-		obs.DurationMs = 0
+		if done {
+			return recID, nil
+		}
 	}
-	if _, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
-		RepoID:          repoID,
-		RunType:         "ci",
-		Branch:          "feat/masked-ci-run",
-		CommitSHA:       deterministicSHA("masked:" + filePath),
-		PRNumber:        &pr,
-		ManifestVersion: manifestVer,
-		Observations:    []report.TestObservation{obs},
-	}); err != nil {
+
+	if recID == uuid.Nil {
+		detail, err := r.svc.CreateOrProposeQuarantine(r.userCtx, quarantine.CreateQuarantineInput{
+			Action: "quarantine",
+			RepoID: &repoID,
+			Identity: &fingerprint.TestIdentity{
+				Suite:     suite,
+				FilePath:  filePath,
+				TestTitle: title,
+				Variant:   variant,
+			},
+			EnforcementMode: mode,
+			ReasonSummary:   reason,
+			OwnerHandle:     owner,
+			Failure: &fingerprint.FailureInput{
+				ErrorType:     errType,
+				ErrorMessage:  errMsg,
+				FailedLocator: locator,
+			},
+		})
+		if err != nil {
+			return uuid.Nil, err
+		}
+		specID = detail.TestSpecID
+		recID = detail.ID
+		if err := r.setSpecOwnerTeam(r.userCtx, specID, owner); err != nil {
+			return uuid.Nil, err
+		}
+	}
+
+	// Ingest one masked CI observation so masked_ci_hits and today's CI analytics reflect active masking.
+	maskedSHA := deterministicSHA("masked:" + filePath)
+	maskedIngested, err := r.runCommitExists(r.userCtx, repoID, maskedSHA)
+	if err != nil {
 		return uuid.Nil, err
 	}
-	return detail.ID, nil
+	if !maskedIngested {
+		pr := int32(250)
+		obs := report.TestObservation{
+			Suite:         suite,
+			FilePath:      filePath,
+			TestTitle:     title,
+			Variant:       variant,
+			RawOutcome:    report.OutcomeFailed,
+			ErrorType:     errType,
+			ErrorMessage:  errMsg,
+			FailedLocator: locator,
+			DurationMs:    1850,
+		}
+		manifestVer := ""
+		if mode == policy.ModeSkip {
+			man, err := r.svc.GetQuarantineManifest(r.ciCtx, repoID, "")
+			if err != nil {
+				return uuid.Nil, err
+			}
+			manifestVer = man.ManifestVersion
+			obs.RawOutcome = report.OutcomeSkippedByManifest
+			obs.ErrorType = ""
+			obs.ErrorMessage = ""
+			obs.FailedLocator = ""
+			obs.DurationMs = 0
+		}
+		if _, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
+			RepoID:          repoID,
+			RunType:         "ci",
+			Branch:          "feat/masked-ci-run",
+			CommitSHA:       maskedSHA,
+			PRNumber:        &pr,
+			ManifestVersion: manifestVer,
+			Observations:    []report.TestObservation{obs},
+		}); err != nil {
+			return uuid.Nil, err
+		}
+	}
+	if err := r.markScenarioCompleted(r.userCtx, specID, "quarantined"); err != nil {
+		return uuid.Nil, err
+	}
+	return recID, nil
 }
 
 func (r *orgRunner) ensureProposedQuarantineSpec(
@@ -918,8 +1051,13 @@ func (r *orgRunner) ensureProposedQuarantineSpec(
 	if err != nil {
 		return err
 	}
+	var specID uuid.UUID
 	if existing != nil {
-		return nil
+		specID = existing.ID
+		done, err := r.scenarioCompleted(ctx, existing.ID, "proposed_quarantine")
+		if err != nil || done {
+			return err
+		}
 	}
 
 	sha1 := deterministicSHA(fmt.Sprintf("prop:%s:%d", filePath, pr1))
@@ -928,11 +1066,17 @@ func (r *orgRunner) ensureProposedQuarantineSpec(
 	r.prClient.registerPR(pr2, sha2, []string{"CHANGELOG.md", "docs/release-notes.md"})
 
 	r.jobCap.popProposalJobs()
-	var specID uuid.UUID
 	for _, pair := range []struct {
 		pr  int32
 		sha string
 	}{{pr1, sha1}, {pr2, sha2}} {
+		alreadyIngested, err := r.runCommitExists(ctx, repoID, pair.sha)
+		if err != nil {
+			return err
+		}
+		if alreadyIngested {
+			continue
+		}
 		p := pair.pr
 		resp, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
 			RepoID:    repoID,
@@ -967,47 +1111,85 @@ func (r *orgRunner) ensureProposedQuarantineSpec(
 		}
 	}
 
-	jobs := r.jobCap.popProposalJobs()
-	if len(jobs) == 0 {
-		return fmt.Errorf("expected ProposalEvaluateArgs to be captured for %s", filePath)
+	// Re-check current spec state before evaluating proposal so partial reruns resume cleanly.
+	curSpec, err := r.findSpec(repoID, suite, filePath, title, variant)
+	if err != nil || curSpec == nil {
+		return fmt.Errorf("spec %s missing after proposal PR ingest: %w", filePath, err)
 	}
-	worker := quarantine.NewProposalEvaluateWorker(r.opts.AppPool, r.svc, r.prClient, seedRelevanceJudge{}, r.opts.Logger)
-	// Run the latest captured proposal job so both PRs are visible in the DB.
-	lastJob := jobs[len(jobs)-1]
-	return worker.Work(ctx, &river.Job[quarantine.ProposalEvaluateArgs]{
-		JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 4},
-		Args:   lastJob,
-	})
+	specID = curSpec.ID
+	if quarantine.State(curSpec.CurrentState) == quarantine.StateHealthy {
+		var evalArgs quarantine.ProposalEvaluateArgs
+		jobs := r.jobCap.popProposalJobs()
+		if len(jobs) > 0 {
+			evalArgs = jobs[len(jobs)-1]
+		} else {
+			// Resuming a prior run where both PR runs already committed before ProposalEvaluateWorker ran.
+			var latestResultID uuid.UUID
+			if err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+				return tx.QueryRow(ctx, `
+					SELECT id FROM test_run_results
+					WHERE org_id = $1 AND test_spec_id = $2
+					ORDER BY created_at DESC LIMIT 1`,
+					r.orgID, specID,
+				).Scan(&latestResultID)
+			}); err != nil {
+				return fmt.Errorf("lookup latest test_run_result for %s: %w", filePath, err)
+			}
+			evalArgs = quarantine.ProposalEvaluateArgs{
+				OrgID:           r.orgID,
+				TestSpecID:      specID,
+				TestRunResultID: latestResultID,
+			}
+		}
+		worker := quarantine.NewProposalEvaluateWorker(r.opts.AppPool, r.svc, r.prClient, seedRelevanceJudge{}, r.opts.Logger)
+		if err := worker.Work(ctx, &river.Job[quarantine.ProposalEvaluateArgs]{
+			JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 4},
+			Args:   evalArgs,
+		}); err != nil {
+			return err
+		}
+	}
+	return r.markScenarioCompleted(ctx, specID, "proposed_quarantine")
 }
 
 func (r *orgRunner) ensurePolicyEngineAutoQuarantineSpec(
 	ctx context.Context,
 	repoID uuid.UUID, suite, filePath, title, variant, ownerTeam string, pr1, pr2 int32, revertAfter bool,
 ) (uuid.UUID, error) {
+	scenarioKey := "policy_engine_auto"
+	if revertAfter {
+		scenarioKey = "policy_engine_auto_reverted"
+	}
 	existing, err := r.findSpec(repoID, suite, filePath, title, variant)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	if existing != nil {
-		if revertAfter {
-			return uuid.Nil, nil
+		done, err := r.scenarioCompleted(ctx, existing.ID, scenarioKey)
+		if err != nil {
+			return uuid.Nil, err
 		}
-		var recID uuid.UUID
-		err := tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-			rec, qErr := q.GetActiveQuarantineBySpecID(r.userCtx, sqlcdb.GetActiveQuarantineBySpecIDParams{
-				OrgID:      r.orgID,
-				TestSpecID: existing.ID,
-			})
-			if qErr != nil {
-				if errors.Is(qErr, pgx.ErrNoRows) {
-					return nil
-				}
-				return qErr
+		if done {
+			if revertAfter {
+				return uuid.Nil, nil
 			}
-			recID = rec.ID
-			return nil
-		})
-		return recID, err
+			var recID uuid.UUID
+			err := tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+				rec, qErr := q.GetActiveQuarantineBySpecID(r.userCtx, sqlcdb.GetActiveQuarantineBySpecIDParams{
+					OrgID:      r.orgID,
+					TestSpecID: existing.ID,
+				})
+				if qErr != nil {
+					if errors.Is(qErr, pgx.ErrNoRows) {
+						return nil
+					}
+					return qErr
+				}
+				recID = rec.ID
+				return nil
+			})
+			return recID, err
+		}
 	}
 
 	if err := r.ensureProposedQuarantineSpec(
@@ -1028,6 +1210,9 @@ func (r *orgRunner) ensurePolicyEngineAutoQuarantineSpec(
 			TestSpecID: spec.ID,
 		})
 		if qErr != nil {
+			if errors.Is(qErr, pgx.ErrNoRows) && revertAfter {
+				return nil
+			}
 			return qErr
 		}
 		recID = rec.ID
@@ -1037,7 +1222,7 @@ func (r *orgRunner) ensurePolicyEngineAutoQuarantineSpec(
 		return uuid.Nil, err
 	}
 
-	if revertAfter {
+	if revertAfter && recID != uuid.Nil {
 		if _, err := r.svc.RevertQuarantine(r.userCtx, quarantine.RevertQuarantineInput{
 			RecordID: recID,
 			Reason:   "Reverted via 1-Click Undo during seed — real coupon stacking bug found in staging.",
@@ -1045,6 +1230,10 @@ func (r *orgRunner) ensurePolicyEngineAutoQuarantineSpec(
 		}); err != nil {
 			return uuid.Nil, err
 		}
+		recID = uuid.Nil
+	}
+	if err := r.markScenarioCompleted(ctx, spec.ID, scenarioKey); err != nil {
+		return uuid.Nil, err
 	}
 	return recID, nil
 }
@@ -1061,9 +1250,14 @@ func (r *orgRunner) ensureDriftSpec(
 	if err != nil {
 		return uuid.Nil, uuid.Nil, err
 	}
+	var specID, recID, incID uuid.UUID
 	if existing != nil {
-		var recID, incID uuid.UUID
-		err := tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		specID = existing.ID
+		done, err := r.scenarioCompleted(ctx, existing.ID, "drift_detected")
+		if err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+		err = tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 			rec, qErr := q.GetActiveQuarantineBySpecID(r.userCtx, sqlcdb.GetActiveQuarantineBySpecIDParams{
 				OrgID:      r.orgID,
 				TestSpecID: existing.ID,
@@ -1089,13 +1283,23 @@ func (r *orgRunner) ensureDriftSpec(
 			}
 			return nil
 		})
-		return recID, incID, err
+		if err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+		if done {
+			if attachArtifacts && r.opts.RequireArtifacts {
+				if err := r.verifySpecAttachedArtifacts(ctx, existing.ID, filePath, 3); err != nil {
+					return uuid.Nil, uuid.Nil, err
+				}
+			}
+			return recID, incID, nil
+		}
 	}
 
 	// Upload sample artifacts BEFORE creating the quarantine spec so a --require-artifacts
 	// storage failure never leaves a half-seeded QUARANTINED spec behind.
 	var attRefs []report.AttachmentRef
-	if attachArtifacts {
+	if attachArtifacts && incID == uuid.Nil {
 		payloads, err := buildDriftSampleArtifacts(title, driftLocator, driftErrType+": "+driftErrMsg)
 		if err != nil {
 			return uuid.Nil, uuid.Nil, err
@@ -1111,99 +1315,142 @@ func (r *orgRunner) ensureDriftSpec(
 		r.artifacts += uploaded
 	}
 
-	detail, err := r.svc.CreateOrProposeQuarantine(r.userCtx, quarantine.CreateQuarantineInput{
-		Action: "quarantine",
-		RepoID: &repoID,
-		Identity: &fingerprint.TestIdentity{
-			Suite:     suite,
-			FilePath:  filePath,
-			TestTitle: title,
-			Variant:   variant,
-		},
-		EnforcementMode: policy.ModeSoftFail,
-		ReasonSummary:   "Quarantined for known baseline timeout while checkout team stabilizes retry loop",
-		OwnerHandle:     owner,
-		Failure: &fingerprint.FailureInput{
-			ErrorType:     baseErrType,
-			ErrorMessage:  baseErrMsg,
-			FailedLocator: baseLocator,
-		},
-	})
-	if err != nil {
-		return uuid.Nil, uuid.Nil, err
-	}
-	if err := r.setSpecOwnerTeam(ctx, detail.TestSpecID, owner); err != nil {
-		return uuid.Nil, uuid.Nil, err
-	}
-
-	r.jobCap.popDriftJobs()
-	pr := int32(284)
-	if _, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
-		RepoID:      repoID,
-		RunType:     "ci",
-		GithubRunID: "9876543210",
-		Branch:      "feat/payment-gateway-v2",
-		CommitSHA:   deterministicSHA("drift:" + filePath),
-		PRNumber:    &pr,
-		Observations: []report.TestObservation{
-			{
-				Suite:         suite,
-				FilePath:      filePath,
-				TestTitle:     title,
-				Variant:       variant,
-				RawOutcome:    report.OutcomeFailed,
-				ErrorType:     driftErrType,
-				ErrorMessage:  driftErrMsg,
-				StackTrace:    fmt.Sprintf("    at %s:42:17\n    at CheckoutPage.submit (src/pages/checkout.ts:118:9)", filePath),
-				FailedLocator: driftLocator,
-				DurationMs:    4820,
-				Artifacts:     attRefs,
-				DiagnosticContext: map[string]any{
-					"browser":     variant,
-					"http_status": 502,
-					"route":       "/checkout/confirm",
-				},
+	if recID == uuid.Nil {
+		detail, err := r.svc.CreateOrProposeQuarantine(r.userCtx, quarantine.CreateQuarantineInput{
+			Action: "quarantine",
+			RepoID: &repoID,
+			Identity: &fingerprint.TestIdentity{
+				Suite:     suite,
+				FilePath:  filePath,
+				TestTitle: title,
+				Variant:   variant,
 			},
-		},
-	}); err != nil {
+			EnforcementMode: policy.ModeSoftFail,
+			ReasonSummary:   "Quarantined for known baseline timeout while checkout team stabilizes retry loop",
+			OwnerHandle:     owner,
+			Failure: &fingerprint.FailureInput{
+				ErrorType:     baseErrType,
+				ErrorMessage:  baseErrMsg,
+				FailedLocator: baseLocator,
+			},
+		})
+		if err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+		specID = detail.TestSpecID
+		recID = detail.ID
+		if err := r.setSpecOwnerTeam(ctx, specID, owner); err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+	}
+
+	if incID == uuid.Nil {
+		r.jobCap.popDriftJobs()
+		driftSHA := deterministicSHA("drift:" + filePath)
+		driftIngested, err := r.runCommitExists(ctx, repoID, driftSHA)
+		if err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+		if !driftIngested {
+			pr := int32(284)
+			if _, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
+				RepoID:      repoID,
+				RunType:     "ci",
+				GithubRunID: "9876543210",
+				Branch:      "feat/payment-gateway-v2",
+				CommitSHA:   driftSHA,
+				PRNumber:    &pr,
+				Observations: []report.TestObservation{
+					{
+						Suite:         suite,
+						FilePath:      filePath,
+						TestTitle:     title,
+						Variant:       variant,
+						RawOutcome:    report.OutcomeFailed,
+						ErrorType:     driftErrType,
+						ErrorMessage:  driftErrMsg,
+						StackTrace:    fmt.Sprintf("    at %s:42:17\n    at CheckoutPage.submit (src/pages/checkout.ts:118:9)", filePath),
+						FailedLocator: driftLocator,
+						DurationMs:    4820,
+						Artifacts:     attRefs,
+						DiagnosticContext: map[string]any{
+							"browser":     variant,
+							"http_status": 502,
+							"route":       "/checkout/confirm",
+						},
+					},
+				},
+			}); err != nil {
+				return uuid.Nil, uuid.Nil, err
+			}
+		}
+
+		var driftArgs quarantine.DriftClassifyArgs
+		driftJobs := r.jobCap.popDriftJobs()
+		if len(driftJobs) > 0 {
+			driftArgs = driftJobs[0]
+		} else {
+			var triggerResID uuid.UUID
+			if err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+				return tx.QueryRow(ctx, `
+					SELECT id FROM test_run_results
+					WHERE org_id = $1 AND test_spec_id = $2
+					ORDER BY created_at DESC LIMIT 1`,
+					r.orgID, specID,
+				).Scan(&triggerResID)
+			}); err != nil {
+				return uuid.Nil, uuid.Nil, fmt.Errorf("lookup drift trigger result for %s: %w", filePath, err)
+			}
+			driftArgs = quarantine.DriftClassifyArgs{
+				OrgID:              r.orgID,
+				QuarantineRecordID: recID,
+				TestRunResultID:    triggerResID,
+			}
+		}
+
+		judge := seedDriftJudge{
+			verdict:     verdict,
+			confidence:  confidence,
+			explanation: explanation,
+		}
+		worker := quarantine.NewDriftClassifyWorker(r.opts.AppPool, r.svc, drift.UnconfiguredEmbedder{}, judge, r.opts.Logger)
+		if err := worker.Work(ctx, &river.Job[quarantine.DriftClassifyArgs]{
+			JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 5},
+			Args:   driftArgs,
+		}); err != nil {
+			return uuid.Nil, uuid.Nil, fmt.Errorf("run DriftClassifyWorker for %s: %w", filePath, err)
+		}
+
+		err = tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+			incs, iErr := q.ListDriftIncidents(r.userCtx, sqlcdb.ListDriftIncidentsParams{
+				OrgID:              r.orgID,
+				QuarantineRecordID: &recID,
+				Limit:              5,
+				Offset:             0,
+			})
+			if iErr != nil {
+				return iErr
+			}
+			if len(incs) == 0 {
+				return fmt.Errorf("no drift incident created for %s", filePath)
+			}
+			incID = incs[0].ID
+			return nil
+		})
+		if err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+	}
+
+	if attachArtifacts && r.opts.RequireArtifacts {
+		if err := r.verifySpecAttachedArtifacts(ctx, specID, filePath, 3); err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+	}
+	if err := r.markScenarioCompleted(ctx, specID, "drift_detected"); err != nil {
 		return uuid.Nil, uuid.Nil, err
 	}
-
-	driftJobs := r.jobCap.popDriftJobs()
-	if len(driftJobs) == 0 {
-		return uuid.Nil, uuid.Nil, fmt.Errorf("expected DriftClassifyArgs for %s", filePath)
-	}
-	judge := seedDriftJudge{
-		verdict:     verdict,
-		confidence:  confidence,
-		explanation: explanation,
-	}
-	worker := quarantine.NewDriftClassifyWorker(r.opts.AppPool, r.svc, drift.UnconfiguredEmbedder{}, judge, r.opts.Logger)
-	if err := worker.Work(ctx, &river.Job[quarantine.DriftClassifyArgs]{
-		JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 5},
-		Args:   driftJobs[0],
-	}); err != nil {
-		return uuid.Nil, uuid.Nil, fmt.Errorf("run DriftClassifyWorker for %s: %w", filePath, err)
-	}
-
-	var incID uuid.UUID
-	err = tenant.WithTenantQueries(r.userCtx, r.opts.AppPool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
-		incs, iErr := q.ListDriftIncidents(r.userCtx, sqlcdb.ListDriftIncidentsParams{
-			OrgID:              r.orgID,
-			QuarantineRecordID: &detail.ID,
-			Limit:              5,
-			Offset:             0,
-		})
-		if iErr != nil {
-			return iErr
-		}
-		if len(incs) == 0 {
-			return fmt.Errorf("no drift incident created for %s", filePath)
-		}
-		incID = incs[0].ID
-		return nil
-	})
-	return detail.ID, incID, err
+	return recID, incID, nil
 }
 
 func (r *orgRunner) ensureDiagnosingSpec(
@@ -1216,7 +1463,16 @@ func (r *orgRunner) ensureDiagnosingSpec(
 		return err
 	}
 	if existing != nil {
-		return nil
+		done, err := r.scenarioCompleted(ctx, existing.ID, "diagnosing")
+		if err != nil {
+			return err
+		}
+		if done {
+			if r.opts.RequireArtifacts {
+				return r.verifySpecAttachedArtifacts(ctx, existing.ID, filePath, 3)
+			}
+			return nil
+		}
 	}
 	recID, incID, err := r.ensureDriftSpec(
 		ctx, repoID, suite, filePath, title, variant, owner, true,
@@ -1228,20 +1484,42 @@ func (r *orgRunner) ensureDiagnosingSpec(
 	if err != nil {
 		return err
 	}
-	if _, err := r.svc.ClaimDriftIncident(r.userCtx, recID, incID); err != nil {
-		return err
+	spec, err := r.findSpec(repoID, suite, filePath, title, variant)
+	if err != nil || spec == nil {
+		return fmt.Errorf("spec %s missing in diagnosing scenario: %w", filePath, err)
 	}
-	iters := int32(1)
-	if _, err := r.svc.CreateRerun(r.userCtx, quarantine.CreateRerunInput{
-		QuarantineRecordID: recID,
-		Mode:               quarantine.RerunModeDiagnose,
-		Ref:                "main",
-		TargetIterations:   &iters,
-		TriggerReason:      "seed_diagnose_trace_capture",
-	}); err != nil {
-		return err
+	if quarantine.State(spec.CurrentState) == quarantine.StateDriftDetected && recID != uuid.Nil && incID != uuid.Nil {
+		if _, err := r.svc.ClaimDriftIncident(r.userCtx, recID, incID); err != nil {
+			return err
+		}
 	}
-	return nil
+	if recID != uuid.Nil {
+		var hasDiagRerun bool
+		if err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM rerun_jobs
+					WHERE org_id = $1 AND quarantine_record_id = $2 AND mode = 'DIAGNOSE'
+				)`,
+				r.orgID, recID,
+			).Scan(&hasDiagRerun)
+		}); err != nil {
+			return err
+		}
+		if !hasDiagRerun {
+			iters := int32(1)
+			if _, err := r.svc.CreateRerun(r.userCtx, quarantine.CreateRerunInput{
+				QuarantineRecordID: recID,
+				Mode:               quarantine.RerunModeDiagnose,
+				Ref:                "main",
+				TargetIterations:   &iters,
+				TriggerReason:      "seed_diagnose_trace_capture",
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return r.markScenarioCompleted(ctx, spec.ID, "diagnosing")
 }
 
 func (r *orgRunner) ensureRegressionEscalatedSpec(
@@ -1254,7 +1532,10 @@ func (r *orgRunner) ensureRegressionEscalatedSpec(
 		return err
 	}
 	if existing != nil {
-		return nil
+		done, err := r.scenarioCompleted(ctx, existing.ID, "regression_escalated")
+		if err != nil || done {
+			return err
+		}
 	}
 	recID, incID, err := r.ensureDriftSpec(
 		ctx, repoID, suite, filePath, title, variant, owner, false,
@@ -1266,28 +1547,43 @@ func (r *orgRunner) ensureRegressionEscalatedSpec(
 	if err != nil {
 		return err
 	}
-	if _, err := r.svc.ClaimDriftIncident(r.userCtx, recID, incID); err != nil {
-		return err
+	spec, err := r.findSpec(repoID, suite, filePath, title, variant)
+	if err != nil || spec == nil {
+		return fmt.Errorf("spec %s missing in regression_escalated scenario: %w", filePath, err)
 	}
-	_, err = r.svc.ResolveDriftIncident(r.userCtx, quarantine.ResolveDriftIncidentInput{
-		QuarantineRecordID: recID,
-		IncidentID:         incID,
-		Action:             quarantine.DriftActionEscalateRegression,
-		Notes:              "Confirmed real partial-refund rounding regression; escalating to block CI until hotfix merges.",
-	})
-	return err
+	if quarantine.State(spec.CurrentState) == quarantine.StateDriftDetected && recID != uuid.Nil && incID != uuid.Nil {
+		if _, err := r.svc.ClaimDriftIncident(r.userCtx, recID, incID); err != nil {
+			return err
+		}
+	}
+	if quarantine.State(spec.CurrentState) != quarantine.StateRegressionEscalated && recID != uuid.Nil && incID != uuid.Nil {
+		if _, err := r.svc.ResolveDriftIncident(r.userCtx, quarantine.ResolveDriftIncidentInput{
+			QuarantineRecordID: recID,
+			IncidentID:         incID,
+			Action:             quarantine.DriftActionEscalateRegression,
+			Notes:              "Confirmed real partial-refund rounding regression; escalating to block CI until hotfix merges.",
+		}); err != nil {
+			return err
+		}
+	}
+	return r.markScenarioCompleted(ctx, spec.ID, "regression_escalated")
 }
 
 func (r *orgRunner) ensureCandidateRecoverySpec(
 	repoID uuid.UUID, suite, filePath, title, variant, owner string, targetBurnIn, completedPasses int32,
 ) error {
+	scenarioKey := fmt.Sprintf("burnin_%d_of_%d", completedPasses, targetBurnIn)
 	existing, err := r.findSpec(repoID, suite, filePath, title, variant)
 	if err != nil {
 		return err
 	}
 	if existing != nil {
-		return nil
+		done, err := r.scenarioCompleted(r.userCtx, existing.ID, scenarioKey)
+		if err != nil || done {
+			return err
+		}
 	}
+
 	recID, err := r.ensureQuarantinedSpec(
 		repoID, suite, filePath, title, variant, policy.ModeSoftFail, owner,
 		"Google Places mock debounce flake; fix PR merged and burn-in running",
@@ -1296,25 +1592,59 @@ func (r *orgRunner) ensureCandidateRecoverySpec(
 	if err != nil {
 		return err
 	}
-	rerun, err := r.svc.CreateRerun(r.userCtx, quarantine.CreateRerunInput{
-		QuarantineRecordID: recID,
-		Mode:               quarantine.RerunModeBurnIn,
-		Ref:                "main",
-		TargetIterations:   &targetBurnIn,
-		TriggerReason:      "fix_pr_merged",
-	})
-	if err != nil {
+	spec, err := r.findSpec(repoID, suite, filePath, title, variant)
+	if err != nil || spec == nil {
+		return fmt.Errorf("spec %s missing in burn-in scenario: %w", filePath, err)
+	}
+
+	// Resume an existing BURN_IN rerun job if a prior run stopped after CreateRerun or partial passes.
+	var rerunID uuid.UUID
+	if err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(r.userCtx, `
+			SELECT id FROM rerun_jobs
+			WHERE org_id = $1 AND quarantine_record_id = $2 AND mode = 'BURN_IN'
+			ORDER BY created_at DESC LIMIT 1`,
+			r.orgID, recID,
+		).Scan(&rerunID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}); err != nil {
 		return err
 	}
+
+	if rerunID == uuid.Nil {
+		rerun, err := r.svc.CreateRerun(r.userCtx, quarantine.CreateRerunInput{
+			QuarantineRecordID: recID,
+			Mode:               quarantine.RerunModeBurnIn,
+			Ref:                "main",
+			TargetIterations:   &targetBurnIn,
+			TriggerReason:      "fix_pr_merged",
+		})
+		if err != nil {
+			return err
+		}
+		rerunID = rerun.ID
+	}
+
 	for i := int32(1); i <= completedPasses; i++ {
+		execKey := fmt.Sprintf("seed-burnin-%s-iter-%d", filePath, i)
+		exists, err := r.rerunExecKeyExists(r.userCtx, rerunID, execKey)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
 		if _, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
 			RepoID:            repoID,
 			RunType:           "burn_in",
-			GithubRunID:       fmt.Sprintf("burnin-%s-%d", rerun.ID.String()[:8], i),
+			GithubRunID:       fmt.Sprintf("burnin-%s-%d", rerunID.String()[:8], i),
 			Branch:            "main",
 			CommitSHA:         deterministicSHA(fmt.Sprintf("burnin:%s:%d", filePath, i)),
-			RerunJobID:        &rerun.ID,
-			RerunExecutionKey: fmt.Sprintf("seed-burnin-%s-iter-%d", filePath, i),
+			RerunJobID:        &rerunID,
+			RerunExecutionKey: execKey,
 			Observations: []report.TestObservation{
 				{
 					Suite:      suite,
@@ -1329,7 +1659,7 @@ func (r *orgRunner) ensureCandidateRecoverySpec(
 			return err
 		}
 	}
-	return nil
+	return r.markScenarioCompleted(r.userCtx, spec.ID, scenarioKey)
 }
 
 func (r *orgRunner) ensureProposedUnquarantineSpec(
@@ -1344,7 +1674,10 @@ func (r *orgRunner) ensureRetiredSpec(repoID uuid.UUID, suite, filePath, title, 
 		return err
 	}
 	if existing != nil {
-		return nil
+		done, err := r.scenarioCompleted(r.userCtx, existing.ID, "retired")
+		if err != nil || done {
+			return err
+		}
 	}
 	recID, err := r.ensureQuarantinedSpec(
 		repoID, suite, filePath, title, variant, policy.ModeSkip, owner,
@@ -1354,14 +1687,22 @@ func (r *orgRunner) ensureRetiredSpec(repoID uuid.UUID, suite, filePath, title, 
 	if err != nil {
 		return err
 	}
-	target := quarantine.StateRetired
-	reason := "Spec retired after v1 checkout route deprecation"
-	_, err = r.svc.TransitionQuarantine(r.userCtx, quarantine.TransitionQuarantineInput{
-		RecordID:      recID,
-		TargetState:   &target,
-		ReasonSummary: &reason,
-	})
-	return err
+	spec, err := r.findSpec(repoID, suite, filePath, title, variant)
+	if err != nil || spec == nil {
+		return fmt.Errorf("spec %s missing in retired scenario: %w", filePath, err)
+	}
+	if quarantine.State(spec.CurrentState) != quarantine.StateRetired && recID != uuid.Nil {
+		target := quarantine.StateRetired
+		reason := "Spec retired after v1 checkout route deprecation"
+		if _, err := r.svc.TransitionQuarantine(r.userCtx, quarantine.TransitionQuarantineInput{
+			RecordID:      recID,
+			TargetState:   &target,
+			ReasonSummary: &reason,
+		}); err != nil {
+			return err
+		}
+	}
+	return r.markScenarioCompleted(r.userCtx, spec.ID, "retired")
 }
 
 func (r *orgRunner) ensureShadowModeScenario(repoID uuid.UUID, suite string) error {
@@ -1372,43 +1713,59 @@ func (r *orgRunner) ensureShadowModeScenario(repoID uuid.UUID, suite string) err
 	if err != nil {
 		return err
 	}
+	var specID uuid.UUID
 	if existing != nil {
-		return nil
+		specID = existing.ID
+		done, err := r.scenarioCompleted(r.userCtx, existing.ID, "shadow_mode")
+		if err != nil || done {
+			return err
+		}
 	}
-	detail, err := r.svc.CreateOrProposeQuarantine(r.userCtx, quarantine.CreateQuarantineInput{
-		Action: "quarantine",
-		RepoID: &repoID,
-		Identity: &fingerprint.TestIdentity{
-			Suite:     suite,
-			FilePath:  "tests/marketing/newsletter-modal.spec.ts",
-			TestTitle: "submits footer newsletter signup modal",
-			Variant:   "chromium",
-		},
-		EnforcementMode: policy.ModeSoftFail,
-		ReasonSummary:   "Evaluating shadow-mode counterfactual ROI on newsletter modal flake",
-		OwnerHandle:     "@team-growth",
-		Failure: &fingerprint.FailureInput{
-			ErrorType:     "TimeoutError",
-			ErrorMessage:  "locator.click: Timeout 15000ms exceeded waiting for [data-testid='newsletter-submit']",
-			FailedLocator: "[data-testid='newsletter-submit']",
-		},
-	})
-	if err != nil {
-		return err
-	}
-	if err := r.setSpecOwnerTeam(r.userCtx, detail.TestSpecID, "@team-growth"); err != nil {
-		return err
+	if specID == uuid.Nil {
+		detail, err := r.svc.CreateOrProposeQuarantine(r.userCtx, quarantine.CreateQuarantineInput{
+			Action: "quarantine",
+			RepoID: &repoID,
+			Identity: &fingerprint.TestIdentity{
+				Suite:     suite,
+				FilePath:  "tests/marketing/newsletter-modal.spec.ts",
+				TestTitle: "submits footer newsletter signup modal",
+				Variant:   "chromium",
+			},
+			EnforcementMode: policy.ModeSoftFail,
+			ReasonSummary:   "Evaluating shadow-mode counterfactual ROI on newsletter modal flake",
+			OwnerHandle:     "@team-growth",
+			Failure: &fingerprint.FailureInput{
+				ErrorType:     "TimeoutError",
+				ErrorMessage:  "locator.click: Timeout 15000ms exceeded waiting for [data-testid='newsletter-submit']",
+				FailedLocator: "[data-testid='newsletter-submit']",
+			},
+		})
+		if err != nil {
+			return err
+		}
+		specID = detail.TestSpecID
+		if err := r.setSpecOwnerTeam(r.userCtx, specID, "@team-growth"); err != nil {
+			return err
+		}
 	}
 
 	// Ingest 3 shadow-mode CI runs where the quarantined spec fails -> shadow_verdict='pass', ci_verdict='fail'.
 	for i := int32(1); i <= 3; i++ {
 		pr := int32(410) + i
+		shadowSHA := deterministicSHA(fmt.Sprintf("shadow:%d", pr))
+		alreadyIngested, err := r.runCommitExists(r.userCtx, repoID, shadowSHA)
+		if err != nil {
+			return err
+		}
+		if alreadyIngested {
+			continue
+		}
 		exitCode := 1
 		if _, err := r.svc.IngestRun(r.ciCtx, quarantine.IngestRunInput{
 			RepoID:         repoID,
 			RunType:        "ci",
 			Branch:         fmt.Sprintf("feat/shadow-pr-%d", pr),
-			CommitSHA:      deterministicSHA(fmt.Sprintf("shadow:%d", pr)),
+			CommitSHA:      shadowSHA,
 			PRNumber:       &pr,
 			NativeExitCode: &exitCode,
 			Observations: []report.TestObservation{
@@ -1436,7 +1793,7 @@ func (r *orgRunner) ensureShadowModeScenario(repoID uuid.UUID, suite string) err
 			return err
 		}
 	}
-	return nil
+	return r.markScenarioCompleted(r.userCtx, specID, "shadow_mode")
 }
 
 // --- Idempotent Historical Rollups, Telemetry, Layer 3 Feedback & 32 Paginated Waste Alerts ---
@@ -1903,6 +2260,9 @@ func (r *orgRunner) collectSummary(ctx context.Context) (OrgSummary, error) {
 	}
 
 	err := tenant.WithTenantTx(r.userCtx, r.opts.AppPool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT slug, name FROM organizations WHERE id = $1`, r.orgID).Scan(&summary.Slug, &summary.Name); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM repositories WHERE org_id = $1`, r.orgID).Scan(&summary.RepoCount); err != nil {
 			return err
 		}

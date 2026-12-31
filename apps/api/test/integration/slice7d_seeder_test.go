@@ -510,9 +510,28 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 			CIRunsTotal int64 `json:"ci_runs_total"`
 		} `json:"summary"`
 	}
-	_ = json.Unmarshal(ovBody2, &overview2)
+	if err := json.Unmarshal(ovBody2, &overview2); err != nil {
+		t.Fatalf("unmarshal overview after re-seed: %v", err)
+	}
+	if overview2.Summary.CIRunsTotal != overview.Summary.CIRunsTotal {
+		t.Fatalf("idempotency violation: ci_runs_total inflated from %d to %d", overview.Summary.CIRunsTotal, overview2.Summary.CIRunsTotal)
+	}
+
+	// 8b. Re-seeding with a different requested slug/name MUST report the persisted DB org slug & name.
+	renamedOpts := opts
+	renamedOpts.PrimaryOrgSlug = "ignored-different-slug-" + suffix
+	renamedOpts.PrimaryOrgName = "Ignored Different Display Name"
+	resRenamed, err := seed.Run(ctx, renamedOpts)
+	if err != nil {
+		t.Fatalf("seed.Run(full) with alternate name/slug failed: %v", err)
+	}
+	if resRenamed.Primary.Name != res1.Primary.Name || resRenamed.Primary.Slug != res1.Primary.Slug {
+		t.Fatalf("expected persisted org metadata (name=%q slug=%q), got (name=%q slug=%q)",
+			res1.Primary.Name, res1.Primary.Slug, resRenamed.Primary.Name, resRenamed.Primary.Slug)
+	}
+
 	// 9. Re-seeding after interactive 1-Click Undo (policy_engine auto-quarantine reverted)
-	//    MUST succeed cleanly without pgx.ErrNoRows or nil-UUID FK errors.
+	//    MUST succeed cleanly without pgx.ErrNoRows or nil-UUID FK errors, and must NOT overwrite user change.
 	var autoRecID uuid.UUID
 	for _, q := range qPayload.Items {
 		if q.AutonomyOrigin == quarantine.AutonomyOriginPolicyEngine && q.Status == string(quarantine.StateQuarantined) {
@@ -529,6 +548,105 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 	}
 	if _, err := seed.Run(ctx, opts); err != nil {
 		t.Fatalf("seed.Run(full) #3 after interactive 1-Click Undo failed: %v", err)
+	}
+
+	// 10. Required-artifacts check on pre-existing scenario seeded without artifacts:
+	//     seeding once with UnconfiguredPresigner, then rerunning with RequireArtifacts=true MUST fail.
+	noArtClerkOrg := "org_seed_noart_" + suffix
+	if _, err := seed.Run(ctx, seed.Options{
+		AppPool:           sharedEnv.appPool,
+		Profile:           seed.ProfileFull,
+		PrimaryClerkOrgID: noArtClerkOrg,
+		PrimaryOrgSlug:    "noart-" + suffix,
+		IncludeSecondary:  false,
+	}); err != nil {
+		t.Fatalf("seed without artifacts failed: %v", err)
+	}
+	if _, err := seed.Run(ctx, seed.Options{
+		AppPool:           sharedEnv.appPool,
+		Profile:           seed.ProfileFull,
+		PrimaryClerkOrgID: noArtClerkOrg,
+		PrimaryOrgSlug:    "noart-" + suffix,
+		IncludeSecondary:  false,
+		ArtifactPresigner: presigner,
+		RequireArtifacts:  true,
+	}); err == nil {
+		t.Fatalf("expected seed.Run with RequireArtifacts=true to fail when existing drift/diagnosing scenario lacks attached artifacts")
+	}
+
+	// 11. Partial multi-step scenario resumption: simulate an interrupted Burn-In
+	//     (product-gallery.spec.ts stuck at CANDIDATE_RECOVERY with 1/3 passes and no completion marker),
+	//     then run seed.Run(full) and verify it resumes cleanly to PROPOSED_UNQUARANTINE (3/3).
+	resumeOrg := "org_seed_resume_" + suffix
+	resumeRes1, err := seed.Run(ctx, seed.Options{
+		AppPool:           sharedEnv.appPool,
+		Profile:           seed.ProfileOnboardingEmpty,
+		PrimaryClerkOrgID: resumeOrg,
+		PrimaryOrgSlug:    "resume-" + suffix,
+		IncludeSecondary:  false,
+	})
+	if err != nil {
+		t.Fatalf("seed onboarding-empty for resume test: %v", err)
+	}
+	resumeRepoID := seedRepo(t, resumeRes1.Primary.OrgID, "acme/web-storefront")
+	_, resumeUserKey := seedAPIKey(t, resumeRes1.Primary.OrgID, nil, "resume-user", "user", []string{
+		quarantine.ScopeQuarantineRead,
+		quarantine.ScopeQuarantineApprove,
+		quarantine.ScopeRunsIngest,
+		"repos:read",
+	})
+	// Create product-gallery.spec.ts in QUARANTINED (simulating crash before Burn-In rerun/passes).
+	crResp, crBody := doSeedTestJSONRequest(t, srv, http.MethodPost, "/api/v1/quarantines", resumeUserKey, map[string]any{
+		"repo_id": resumeRepoID,
+		"identity": map[string]any{
+			"suite":      "web-e2e",
+			"file_path":  "tests/catalog/product-gallery.spec.ts",
+			"test_title": "opens zoom lightbox on product gallery image click",
+			"variant":    "chromium",
+		},
+		"enforcement_mode": "soft_fail",
+		"reason_summary":   "Interrupted seed run before Burn-In",
+		"failure": map[string]any{
+			"error_type":    "TimeoutError",
+			"error_message": "locator.click: Timeout 10000ms on [data-testid='addr-option-0']",
+		},
+	})
+	if crResp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup partial quarantine failed (%d): %s", crResp.StatusCode, string(crBody))
+	}
+	if _, err := seed.Run(ctx, seed.Options{
+		AppPool:           sharedEnv.appPool,
+		Profile:           seed.ProfileFull,
+		PrimaryClerkOrgID: resumeOrg,
+		PrimaryOrgSlug:    "resume-" + suffix,
+		IncludeSecondary:  false,
+	}); err != nil {
+		t.Fatalf("resuming partial full seed failed: %v", err)
+	}
+	resumedSpecsResp, resumedSpecsBody := doSeedTestJSONRequest(t, srv, http.MethodGet, "/api/v1/specs?limit=200", resumeUserKey, nil)
+	if resumedSpecsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET resumed specs failed: %d", resumedSpecsResp.StatusCode)
+	}
+	var resumedSpecs struct {
+		Items []struct {
+			FilePath     string `json:"file_path"`
+			CurrentState string `json:"current_state"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(resumedSpecsBody, &resumedSpecs); err != nil {
+		t.Fatalf("unmarshal resumed specs: %v", err)
+	}
+	foundResumed := false
+	for _, sp := range resumedSpecs.Items {
+		if sp.FilePath == "tests/catalog/product-gallery.spec.ts" {
+			foundResumed = true
+			if sp.CurrentState != string(quarantine.StateProposedUnquarantine) {
+				t.Fatalf("expected interrupted product-gallery.spec.ts to resume to PROPOSED_UNQUARANTINE, got %q", sp.CurrentState)
+			}
+		}
+	}
+	if !foundResumed {
+		t.Fatalf("resumed product-gallery.spec.ts not found")
 	}
 }
 
@@ -756,6 +874,29 @@ func TestSlice7D_Seeder_SecurityGuards_SuperuserRefusal_AndResetSafety(t *testin
 		t.Fatalf("initial seed of bystander org failed: %v", err)
 	}
 
+	_, bystanderKey := seedAPIKey(t, bystanderRes.Primary.OrgID, nil, "verify-reset-bystander", "user", []string{
+		quarantine.ScopeQuarantineRead,
+		"repos:read",
+	})
+
+	// Capture bystander Shadow ROI BEFORE resetting target org.
+	bShadowBeforeResp, bShadowBeforeBody := doJSONRequest(t, http.MethodGet, "/api/v1/analytics/shadow-roi?days=30", bystanderKey, nil)
+	if bShadowBeforeResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET bystander shadow-roi before reset failed (%d): %s", bShadowBeforeResp.StatusCode, string(bShadowBeforeBody))
+	}
+	var bShadowBefore struct {
+		Summary struct {
+			ShadowRunsTotal        int64 `json:"shadow_runs_total"`
+			ShadowRunsWouldUnblock int64 `json:"shadow_runs_would_unblock"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(bShadowBeforeBody, &bShadowBefore); err != nil {
+		t.Fatalf("unmarshal bystander shadow-roi before reset: %v", err)
+	}
+	if bShadowBefore.Summary.ShadowRunsTotal == 0 {
+		t.Fatalf("expected non-zero bystander shadow_runs_total before reset")
+	}
+
 	// Reset target org to onboarding-empty.
 	_, err = seed.Run(ctx, seed.Options{
 		AppPool:           sharedEnv.appPool,
@@ -770,11 +911,8 @@ func TestSlice7D_Seeder_SecurityGuards_SuperuserRefusal_AndResetSafety(t *testin
 		t.Fatalf("scoped reset to onboarding-empty failed: %v", err)
 	}
 
+	// Mint target verification key AFTER reset (since scoped reset wipes target org api_keys).
 	_, targetKey := seedAPIKey(t, targetFull.Primary.OrgID, nil, "verify-reset-target", "user", []string{
-		quarantine.ScopeQuarantineRead,
-		"repos:read",
-	})
-	_, bystanderKey := seedAPIKey(t, bystanderRes.Primary.OrgID, nil, "verify-reset-bystander", "user", []string{
 		quarantine.ScopeQuarantineRead,
 		"repos:read",
 	})
@@ -792,7 +930,7 @@ func TestSlice7D_Seeder_SecurityGuards_SuperuserRefusal_AndResetSafety(t *testin
 		t.Fatalf("expected 0 repos in reset target org, got %d", len(tRepos.Items))
 	}
 
-	// Bystander org MUST still have its repos & shadow ROI untouched.
+	// Bystander org MUST still have its repos AND Shadow ROI analytics rollups completely untouched.
 	bReposResp, bReposBody := doJSONRequest(t, http.MethodGet, "/api/v1/repos", bystanderKey, nil)
 	if bReposResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET bystander repos failed: %d", bReposResp.StatusCode)
@@ -800,9 +938,27 @@ func TestSlice7D_Seeder_SecurityGuards_SuperuserRefusal_AndResetSafety(t *testin
 	var bRepos struct {
 		Items []map[string]any `json:"items"`
 	}
-	_ = json.Unmarshal(bReposBody, &bRepos)
+	if err := json.Unmarshal(bReposBody, &bRepos); err != nil {
+		t.Fatalf("unmarshal bystander repos: %v", err)
+	}
 	if len(bRepos.Items) == 0 {
 		t.Fatalf("reset leaked across tenants: bystander org repos were wiped!")
+	}
+	bShadowAfterResp, bShadowAfterBody := doJSONRequest(t, http.MethodGet, "/api/v1/analytics/shadow-roi?days=30", bystanderKey, nil)
+	if bShadowAfterResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET bystander shadow-roi after reset failed (%d): %s", bShadowAfterResp.StatusCode, string(bShadowAfterBody))
+	}
+	var bShadowAfter struct {
+		Summary struct {
+			ShadowRunsTotal        int64 `json:"shadow_runs_total"`
+			ShadowRunsWouldUnblock int64 `json:"shadow_runs_would_unblock"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(bShadowAfterBody, &bShadowAfter); err != nil {
+		t.Fatalf("unmarshal bystander shadow-roi after reset: %v", err)
+	}
+	if bShadowAfter.Summary != bShadowBefore.Summary {
+		t.Fatalf("reset altered bystander Shadow ROI: before=%+v after=%+v", bShadowBefore.Summary, bShadowAfter.Summary)
 	}
 
 	// Re-seeding target org with Reset=true and ProfileFull must also succeed cleanly.

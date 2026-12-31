@@ -380,6 +380,19 @@ func resetTargetOrgs(ctx context.Context, poolCfg *pgxpool.Config, targetOrgIDs 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Verify DATABASE_URL and MIGRATION_DATABASE_URL point to the same database by confirming
+	// every resolved target organization exists in this reset database before deleting anything.
+	var foundOrgs int
+	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM organizations WHERE id = ANY($1)`, targetOrgIDs).Scan(&foundOrgs); err != nil {
+		return fmt.Errorf("verify reset target organizations: %w", err)
+	}
+	if foundOrgs != len(targetOrgIDs) {
+		return fmt.Errorf(
+			"refusing --reset: found %d of %d target organization(s) in MIGRATION_DATABASE_URL (DATABASE_URL and MIGRATION_DATABASE_URL may point to different databases)",
+			foundOrgs, len(targetOrgIDs),
+		)
+	}
+
 	// Break nullable bidirectional FK cycle (quarantine_records.llm_usage_event_id <-> llm_usage_events.quarantine_record_id)
 	// before deleting rows in leaf-to-root order.
 	if _, err := tx.Exec(ctx, `UPDATE quarantine_records SET llm_usage_event_id = NULL WHERE org_id = ANY($1) AND llm_usage_event_id IS NOT NULL`, targetOrgIDs); err != nil {
