@@ -142,6 +142,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 		r.Route("/artifacts", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeRunsIngest)).Post("/presign", h.handlePresignArtifactUpload)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/download-url", h.handleGetArtifactDownloadURL)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}/content", h.handleGetArtifactContent)
 		})
 
 		r.Route("/quarantines", func(r chi.Router) {
@@ -196,6 +197,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 
 		r.Route("/specs", func(r chi.Router) {
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/", h.handleListSpecs)
+			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/flake-radar", h.handleListFlakeRadar)
 			r.With(tenant.RequireScope(quarantine.ScopeQuarantineRead)).Get("/{id}", h.handleGetSpec)
 			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Put("/{id}/human-lock", h.handleUpdateSpecHumanLock)
 		})

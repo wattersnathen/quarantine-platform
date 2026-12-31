@@ -3,6 +3,7 @@ package runner
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -10,6 +11,31 @@ import (
 	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 	"github.com/wattersnathen/quarantine-platform/pkg/report"
 )
+
+// ansiEscapeRe matches ECMA-48 CSI (0x30-0x3F params), OSC, and 2-byte ANSI/VT100 terminal
+// escape sequences emitted by Playwright and other test runners in JSON error messages.
+var ansiEscapeRe = regexp.MustCompile(`\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+
+// stripANSI removes terminal color/cursor escape sequences and normalizes carriage returns.
+func stripANSI(s string) string {
+	if s == "" {
+		return ""
+	}
+	cleaned := ansiEscapeRe.ReplaceAllString(s, "")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	return cleaned
+}
+
+// sanitizeMarkdownCodeSpan keeps untrusted runner messages on one line without backticks
+// so they cannot break out of inline Markdown code spans in GitHub Check Run summaries.
+func sanitizeMarkdownCodeSpan(s string, maxChars int) string {
+	cleaned := stripANSI(s)
+	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
+	cleaned = strings.ReplaceAll(cleaned, "`", "'")
+	cleaned = strings.TrimSpace(cleaned)
+	return truncateSnippet(cleaned, maxChars)
+}
 
 type classifiedResult struct {
 	Item        IngestResultItem
@@ -117,7 +143,7 @@ func FormatTerminalSummary(resp *IngestRunResponse, observations []report.TestOb
 	if len(resp.RunErrors) > 0 {
 		fmt.Fprintf(&b, "\nRunner Errors (%d):\n", len(resp.RunErrors))
 		for _, re := range resp.RunErrors {
-			fmt.Fprintf(&b, "  [ERR]  %s\n", truncateSnippet(re.Message, 200))
+			fmt.Fprintf(&b, "  [ERR]  %s\n", truncateSnippet(strings.TrimSpace(stripANSI(re.Message)), 200))
 		}
 	}
 
@@ -218,6 +244,22 @@ func FormatMarkdownSummary(resp *IngestRunResponse, observations []report.TestOb
 	}
 
 	safeBase := sanitizeDashboardBaseURL(dashboardURL)
+	if resp.ShadowMode {
+		sum.WriteString("\n> **Shadow Mode Active**: CI exit verdict mirrored native test execution while counterfactual noise savings were recorded.\n")
+	}
+	if resp.PendingApprovalsCount > 0 {
+		plural := "proposals"
+		if resp.PendingApprovalsCount == 1 {
+			plural = "proposal"
+		}
+		if safeBase != "" {
+			fmt.Fprintf(&sum, "\n> **Pending Approvals**: [%d %s awaiting human review](%s/approvals)\n",
+				resp.PendingApprovalsCount, plural, safeBase)
+		} else {
+			fmt.Fprintf(&sum, "\n> **Pending Approvals**: %d %s awaiting human review.\n",
+				resp.PendingApprovalsCount, plural)
+		}
+	}
 	if detailsURL := buildDashboardDetailsURL(dashboardURL, resp); detailsURL != "" {
 		fmt.Fprintf(&sum, "\n[Open Quarantine Platform](%s) · Run `%s`\n", detailsURL, resp.RunID)
 	}
@@ -249,7 +291,7 @@ func FormatMarkdownSummary(resp *IngestRunResponse, observations []report.TestOb
 	if len(resp.RunErrors) > 0 {
 		sum.WriteString("\n#### Runner Errors\n\n")
 		for _, re := range resp.RunErrors {
-			fmt.Fprintf(&sum, "- `%s`\n", truncateSnippet(re.Message, 240))
+			fmt.Fprintf(&sum, "- `%s`\n", sanitizeMarkdownCodeSpan(re.Message, 240))
 		}
 	}
 
@@ -330,12 +372,12 @@ func firstLineError(obs *report.TestObservation) string {
 	if obs == nil {
 		return ""
 	}
-	msg := strings.TrimSpace(obs.ErrorMessage)
+	msg := strings.TrimSpace(stripANSI(obs.ErrorMessage))
 	if msg == "" {
 		return ""
 	}
 	if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
-		msg = msg[:nl]
+		msg = strings.TrimSpace(msg[:nl])
 	}
 	return truncateSnippet(msg, 180)
 }

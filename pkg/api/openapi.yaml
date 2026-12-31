@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.15.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 6C — Embedded /mcp-Powered Assistant Drawer & Phase 6 Checkpoint).
+  version: 0.16.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 7C — Triage Surfaces Refactor, Flake Radar, Artifact Preview & CI Polish).
 servers:
   - url: http://localhost:8080
 security:
@@ -847,6 +847,43 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /api/v1/specs/flake-radar:
+    get:
+      summary: List pre-quarantine noisy HEALTHY specs ranked by cross-PR failures and flaky retry rates
+      parameters:
+        - name: repo_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 14
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        "200":
+          description: Pre-quarantine Flake Radar leaderboard for HEALTHY specs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlakeRadarResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /api/v1/specs/{id}:
     get:
       summary: Fetch a test spec with active quarantine, quarantine history, signatures, and recent run timeline
@@ -1108,6 +1145,47 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/artifacts/{id}/content:
+    get:
+      summary: Fetch bounded inline UTF-8 text preview for an allowlisted text/markdown/JSON artifact (such as Playwright error-context.md)
+      description: Requires quarantine:read scope. Verifies tenant ownership via RLS and repo/record scope, enforces MIME allowlist (text/markdown, text/plain, application/json) to prevent XSS, and caps preview size at 128 KiB.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Bounded UTF-8 text preview of the artifact
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactContentResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "415":
+          description: Artifact MIME type is not eligible for inline text preview
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Upstream artifact storage fetch failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2689,6 +2767,10 @@ components:
         shadow_verdict:
           type: [string, "null"]
           enum: [pass, fail, null]
+        pending_approvals_count:
+          type: integer
+          minimum: 0
+          description: Count of PENDING approval requests in this repository at ingestion time for CI check run deep-linking
         manifest_version:
           type: [string, "null"]
         rerun_job_id:
@@ -5047,3 +5129,118 @@ components:
         generated_at:
           type: string
           format: date-time
+
+    FlakeRadarItem:
+      type: object
+      required:
+        - id
+        - repo_id
+        - repo_github_full_name
+        - test_key
+        - suite
+        - file_path
+        - canonical_name
+        - variant_key
+        - owner_team
+        - current_state
+        - human_locked
+        - total_runs
+        - failed_runs
+        - flaky_passes
+        - total_retries
+        - distinct_failing_prs
+        - fail_rate_pct
+        - flake_rate_pct
+        - latest_error_type
+        - latest_error_message
+        - last_seen_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        repo_github_full_name:
+          type: string
+        test_key:
+          type: string
+        suite:
+          type: string
+        file_path:
+          type: string
+        canonical_name:
+          type: string
+        variant_key:
+          type: string
+        owner_team:
+          type: string
+        current_state:
+          $ref: "#/components/schemas/SpecState"
+        human_locked:
+          type: boolean
+        repropose_cooldown_until:
+          type: [string, "null"]
+          format: date-time
+        total_runs:
+          type: integer
+        failed_runs:
+          type: integer
+        flaky_passes:
+          type: integer
+        total_retries:
+          type: integer
+          format: int64
+        distinct_failing_prs:
+          type: integer
+        fail_rate_pct:
+          type: number
+        flake_rate_pct:
+          type: number
+        latest_error_type:
+          type: string
+        latest_error_message:
+          type: string
+        last_failed_at:
+          type: [string, "null"]
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+
+    FlakeRadarResponse:
+      type: object
+      required: [window_days, generated_at, items]
+      properties:
+        window_days:
+          type: integer
+        repo_id:
+          type: [string, "null"]
+          format: uuid
+        generated_at:
+          type: string
+          format: date-time
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/FlakeRadarItem"
+
+    ArtifactContentResponse:
+      type: object
+      required: [artifact_id, name, filename, content_type, size_bytes, content, truncated]
+      properties:
+        artifact_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        filename:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+        content:
+          type: string
+        truncated:
+          type: boolean

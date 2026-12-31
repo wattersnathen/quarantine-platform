@@ -255,6 +255,14 @@ WHERE ar.org_id = $1
 ORDER BY ar.expires_at ASC
 LIMIT 100;
 
+-- name: CountPendingApprovalsByRepo :one
+SELECT COUNT(*)::int AS pending_count
+FROM approval_requests
+WHERE org_id = $1
+  AND repo_id = $2
+  AND decision = 'PENDING'
+  AND (expires_at IS NULL OR expires_at > now());
+
 -- name: CountDistinctFailingPRsForSpecHash :one
 SELECT COUNT(DISTINCT tr.pr_number)::int AS distinct_prs
 FROM test_run_results trr

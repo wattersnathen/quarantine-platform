@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
+	"net/http"
 	"path"
 	"regexp"
 	"strings"
@@ -21,14 +23,20 @@ import (
 
 const (
 	// MaxArtifactSizeBytes enforces a 50 MiB ceiling for uploaded Playwright traces & screenshots.
-	MaxArtifactSizeBytes   int64 = 50 << 20
-	maxArtifactNameLen           = 120
-	maxArtifactFilenameLen       = 120
+	MaxArtifactSizeBytes int64 = 50 << 20
+	// MaxArtifactPreviewBytes caps server-side inline text/markdown previews (e.g., error-context.md) at 128 KiB.
+	MaxArtifactPreviewBytes = 128 << 10
+	maxArtifactNameLen      = 120
+	maxArtifactFilenameLen  = 120
 )
 
 var (
 	// ErrStorageUnconfigured signals that S3/R2 artifact storage is not configured (HTTP 503).
 	ErrStorageUnconfigured = errors.New("artifact storage is not configured")
+	// ErrArtifactPreviewUnsupported signals that the artifact's MIME type is not eligible for inline text preview (HTTP 415).
+	ErrArtifactPreviewUnsupported = errors.New("artifact content type does not support inline text preview")
+	// ErrArtifactUpstreamFailed signals that fetching the artifact from S3/R2/MinIO failed (HTTP 502).
+	ErrArtifactUpstreamFailed = errors.New("failed to fetch artifact content from storage")
 
 	sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -50,7 +58,29 @@ var (
 		"image/jpeg": true,
 		"image/webp": true,
 	}
+
+	inlineSafeTextPreviewTypes = map[string]bool{
+		"text/markdown":    true,
+		"text/plain":       true,
+		"application/json": true,
+	}
+
+	// Shared HTTP client for bounded internal object-storage previews: avoids per-request
+	// transport/socket leaks, disables ambient proxies, and strictly blocks redirects (Invariant #23).
+	artifactPreviewHTTPClient = newArtifactPreviewHTTPClient()
 )
+
+func newArtifactPreviewHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // PresignArtifactUploadInput captures POST /api/v1/artifacts/presign parameters.
 type PresignArtifactUploadInput struct {
@@ -83,6 +113,18 @@ type PresignArtifactDownloadResponse struct {
 	ContentType string                     `json:"content_type"`
 	SizeBytes   int64                      `json:"size_bytes"`
 	Download    artifacts.PresignedRequest `json:"download"`
+}
+
+// ArtifactContentResponse is returned by GET /api/v1/artifacts/{id}/content for bounded
+// inline previews of text/markdown/JSON artifacts (such as Playwright error-context.md).
+type ArtifactContentResponse struct {
+	ArtifactID  uuid.UUID `json:"artifact_id"`
+	Name        string    `json:"name"`
+	Filename    string    `json:"filename"`
+	ContentType string    `json:"content_type"`
+	SizeBytes   int64     `json:"size_bytes"`
+	Content     string    `json:"content"`
+	Truncated   bool      `json:"truncated"`
 }
 
 // SetArtifactPresigner attaches the S3/R2 presigner to the domain service.
@@ -312,6 +354,144 @@ func (s *Service) GetArtifactDownloadURL(ctx context.Context, artifactID uuid.UU
 		ContentType: art.ContentType,
 		SizeBytes:   art.SizeBytes,
 		Download:    directive,
+	}, nil
+}
+
+// GetArtifactContent fetches a bounded UTF-8 text preview (up to 128 KiB) of an allowlisted
+// text/markdown/JSON artifact directly from tenant-verified object storage. Network I/O
+// runs strictly outside the DB transaction and blocks HTTP redirects (Invariants #5, #12, #23).
+func (s *Service) GetArtifactContent(ctx context.Context, artifactID uuid.UUID) (ArtifactContentResponse, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return ArtifactContentResponse{}, tenant.ErrMissingTenantContext
+	}
+	presigner := s.getArtifactPresigner()
+	if artifacts.IsUnconfigured(presigner) {
+		return ArtifactContentResponse{}, ErrStorageUnconfigured
+	}
+	if artifactID == uuid.Nil {
+		return ArtifactContentResponse{}, fmt.Errorf("%w: invalid artifact id", ErrValidation)
+	}
+
+	var art sqlcdb.Artifact
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		row, err := q.GetArtifactByID(ctx, sqlcdb.GetArtifactByIDParams{
+			OrgID: tc.OrgID,
+			ID:    artifactID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if !tc.AllowsRepo(row.RepoID) {
+			return ErrRepoScopeMismatch
+		}
+		if tc.QuarantineRecordID != nil {
+			belongs, bErr := q.ArtifactBelongsToQuarantineRecord(ctx, sqlcdb.ArtifactBelongsToQuarantineRecordParams{
+				OrgID: tc.OrgID,
+				ID:    row.ID,
+				ID_2:  *tc.QuarantineRecordID,
+			})
+			if bErr != nil {
+				return bErr
+			}
+			if !belongs {
+				return ErrRecordScopeMismatch
+			}
+		}
+		art = row
+		return nil
+	})
+	if err != nil {
+		return ArtifactContentResponse{}, err
+	}
+
+	expectedPrefix := fmt.Sprintf("orgs/%s/repos/%s/", tc.OrgID.String(), art.RepoID.String())
+	if !strings.HasPrefix(art.ObjectKey, expectedPrefix) {
+		return ArtifactContentResponse{}, fmt.Errorf("artifact object key prefix invariant violated")
+	}
+
+	if !inlineSafeTextPreviewTypes[art.ContentType] {
+		return ArtifactContentResponse{}, fmt.Errorf("%w: %s", ErrArtifactPreviewUnsupported, art.ContentType)
+	}
+
+	getIn := artifacts.GetObjectInput{
+		ObjectKey:   art.ObjectKey,
+		ContentType: art.ContentType,
+	}
+	var directive artifacts.PresignedRequest
+	if internalPresigner, ok := presigner.(artifacts.InternalGetPresigner); ok {
+		directive, err = internalPresigner.PresignInternalGet(ctx, getIn)
+	} else {
+		directive, err = presigner.PresignGet(ctx, getIn)
+	}
+	if err != nil {
+		if errors.Is(err, artifacts.ErrStorageUnconfigured) {
+			return ArtifactContentResponse{}, ErrStorageUnconfigured
+		}
+		return ArtifactContentResponse{}, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, directive.URL, nil)
+	if err != nil {
+		return ArtifactContentResponse{}, fmt.Errorf("%w: build request", ErrArtifactUpstreamFailed)
+	}
+
+	resp, err := artifactPreviewHTTPClient.Do(req)
+	if err != nil {
+		// Never wrap raw *url.Error which embeds SigV4 query credentials (X-Amz-Signature).
+		return ArtifactContentResponse{}, fmt.Errorf("%w: upstream storage request failed", ErrArtifactUpstreamFailed)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return ArtifactContentResponse{}, ErrNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ArtifactContentResponse{}, fmt.Errorf("%w: upstream status %d", ErrArtifactUpstreamFailed, resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxArtifactPreviewBytes+1))
+	if err != nil {
+		return ArtifactContentResponse{}, fmt.Errorf("%w: read body", ErrArtifactUpstreamFailed)
+	}
+
+	truncated := len(raw) > MaxArtifactPreviewBytes
+	if truncated {
+		raw = raw[:MaxArtifactPreviewBytes]
+		// Drop any incomplete trailing multi-byte UTF-8 sequence split at the 128 KiB cap
+		// so UTF-8 repair does not emit a synthetic replacement character at the boundary.
+		pos := len(raw) - 1
+		for pos >= 0 && len(raw)-pos <= 3 && !utf8.RuneStart(raw[pos]) {
+			pos--
+		}
+		if pos >= 0 && len(raw)-pos <= 4 && utf8.RuneStart(raw[pos]) && !utf8.FullRune(raw[pos:]) {
+			raw = raw[:pos]
+		}
+	}
+
+	// Repair invalid UTF-8 BEFORE enforcing the final rune-safe 128 KiB byte cap, since
+	// single invalid bytes expand to 3-byte U+FFFD replacement runes.
+	repaired := strings.ToValidUTF8(string(raw), "\uFFFD")
+	if len(repaired) > MaxArtifactPreviewBytes {
+		truncated = true
+		cut := MaxArtifactPreviewBytes
+		for cut > 0 && !utf8.RuneStart(repaired[cut]) {
+			cut--
+		}
+		repaired = repaired[:cut]
+	}
+
+	return ArtifactContentResponse{
+		ArtifactID:  art.ID,
+		Name:        art.Name,
+		Filename:    art.Filename,
+		ContentType: art.ContentType,
+		SizeBytes:   art.SizeBytes,
+		Content:     repaired,
+		Truncated:   truncated,
 	}, nil
 }
 

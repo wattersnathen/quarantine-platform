@@ -188,12 +188,21 @@ export interface QuarantineDetail {
   enforcement_mode: EnforcementMode;
   reason_summary: string;
   owner_handle: string;
+  owner_team?: string;
+  owner_source?: string;
   created_by_actor: string;
   approved_by_user: string | null;
   masked_ci_hits: number;
   sla_due_at: string | null;
+  sla_notified_tier?: number;
   quarantined_at: string | null;
   resolved_at: string | null;
+  consecutive_passes?: number;
+  fix_pr_url?: string;
+  autonomy_origin?: string;
+  reverted_by_user?: string | null;
+  reverted_at?: string | null;
+  revert_reason?: string;
   signatures: FailureSignature[];
   events?: DomainEvent[];
   created_at: string;
@@ -213,8 +222,17 @@ export interface TestSpecSummary {
   canonical_name: string;
   variant_key: string;
   owner_team: string;
+  owner_source?: string;
   current_state: SpecState;
   last_seen_at: string;
+  human_locked?: boolean;
+  human_lock_reason?: string;
+  human_locked_by?: string | null;
+  human_locked_at?: string | null;
+  repropose_cooldown_until?: string | null;
+  last_human_override_reason?: string;
+  last_human_override_by?: string | null;
+  last_human_override_at?: string | null;
   created_at: string;
   updated_at: string;
   active_quarantine_id: string | null;
@@ -247,6 +265,16 @@ export interface PresignArtifactDownloadResponse {
     url: string;
     expires_at: string;
   };
+}
+
+export interface ArtifactContentResponse {
+  artifact_id: string;
+  name: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  content: string;
+  truncated: boolean;
 }
 
 export interface SpecRunResult {
@@ -358,13 +386,63 @@ export interface DriftIncidentDetail extends DriftIncidentSummary {
 
 export interface RerunJobSummary {
   id: string;
+  org_id?: string;
+  repo_id?: string;
+  quarantine_record_id?: string;
+  test_spec_id?: string;
   mode: 'HEARTBEAT' | 'BURN_IN' | 'DIAGNOSE';
-  status: string;
+  trigger_reason?: string;
+  status: 'PENDING' | 'DISPATCHED' | 'RUNNING' | 'PASSED' | 'FAILED' | 'CANCELLED' | string;
+  recovery_cycle?: number;
   target_iterations: number;
   passed_iterations: number;
   failed_iterations: number;
+  github_workflow_run_id?: string | null;
+  error_message?: string;
+  created_by_actor?: string;
+  dispatched_at?: string | null;
+  completed_at?: string | null;
   ref: string;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface RevertQuarantineResponse {
+  detail: QuarantineDetail;
+  cooldown_until: string | null;
+}
+
+export interface FlakeRadarItem {
+  id: string;
+  repo_id: string;
+  repo_github_full_name: string;
+  test_key: string;
+  suite: string;
+  file_path: string;
+  canonical_name: string;
+  variant_key: string;
+  owner_team: string;
+  current_state: SpecState;
+  human_locked: boolean;
+  repropose_cooldown_until: string | null;
+  total_runs: number;
+  failed_runs: number;
+  flaky_passes: number;
+  total_retries: number;
+  distinct_failing_prs: number;
+  fail_rate_pct: number;
+  flake_rate_pct: number;
+  latest_error_type: string;
+  latest_error_message: string;
+  last_failed_at: string | null;
+  last_seen_at: string;
+}
+
+export interface FlakeRadarResponse {
+  window_days: number;
+  repo_id: string | null;
+  generated_at: string;
+  items: FlakeRadarItem[];
 }
 
 export interface ResolveDriftIncidentResponse {

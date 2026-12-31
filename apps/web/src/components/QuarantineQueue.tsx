@@ -2,22 +2,25 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle,
   ArrowRight,
   Clock,
   Filter,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   formatSLACountdown,
+  isReversibleAutonomyRecord,
   ModeBadge,
   StateBadge,
 } from '@/components/StateBadge';
+import { Badge, Button, EmptyState, MetricTile, PageHeader, Panel } from '@/components/ui';
 import { platformAPI, PlatformAPIError } from '@/lib/api-client';
 import type { EnforcementMode, QuarantineDetail, SpecState } from '@/lib/types';
 
@@ -38,10 +41,20 @@ export function QuarantineQueue() {
   const queryClient = useQueryClient();
   const [selectedRepo, setSelectedRepo] = useState<string>('');
   const [selectedState, setSelectedState] = useState<string>('ALL');
+  const [selectedTeam, setSelectedTeam] = useState<string>('');
   const [activeOnly, setActiveOnly] = useState<boolean>(true);
   const [search, setSearch] = useState<string>('');
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  const filterKey = `${selectedRepo}|${selectedState}|${selectedTeam}|${activeOnly}`;
+  const currentFilterRef = useRef(filterKey);
+  useEffect(() => {
+    currentFilterRef.current = filterKey;
+  }, [filterKey]);
+
+  const modalDialogRef = useRef<HTMLDialogElement | null>(null);
 
   // Create modal form state
   const [createSource, setCreateSource] = useState<'observed' | 'manual'>('observed');
@@ -58,6 +71,21 @@ export function QuarantineQueue() {
   const [formErrorType, setFormErrorType] = useState<string>('');
   const [formErrorMessage, setFormErrorMessage] = useState<string>('');
   const [formFailedLocator, setFormFailedLocator] = useState<string>('');
+
+  const closeCreateModal = () => {
+    setShowCreateModal(false);
+    setActionError(null);
+  };
+
+  useEffect(() => {
+    const dialog = modalDialogRef.current;
+    if (!dialog) return;
+    if (showCreateModal) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [showCreateModal]);
 
   const { data: reposData } = useQuery({
     queryKey: ['repos'],
@@ -94,6 +122,16 @@ export function QuarantineQueue() {
       }),
   });
 
+  const invalidateAll = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['quarantines'] }),
+      queryClient.invalidateQueries({ queryKey: ['approvals'] }),
+      queryClient.invalidateQueries({ queryKey: ['specs'] }),
+      queryClient.invalidateQueries({ queryKey: ['spec-detail'] }),
+      queryClient.invalidateQueries({ queryKey: ['flake-radar'] }),
+    ]);
+  };
+
   const updateMutation = useMutation({
     mutationFn: ({
       id,
@@ -104,13 +142,39 @@ export function QuarantineQueue() {
     }) => platformAPI.updateQuarantine(id, patch),
     onSuccess: async () => {
       setActionError(null);
-      await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
-      await queryClient.invalidateQueries({ queryKey: ['approvals'] });
-      await queryClient.invalidateQueries({ queryKey: ['specs'] });
-      await queryClient.invalidateQueries({ queryKey: ['spec-detail'] });
+      await invalidateAll();
     },
     onError: (err) => {
+      setActionSuccess(null);
       setActionError(err instanceof Error ? err.message : 'Failed to update quarantine');
+    },
+  });
+
+  const revertMutation = useMutation({
+    mutationFn: ({ id }: { id: string; canonicalName: string; originFilterKey: string }) =>
+      platformAPI.revertQuarantine(id, {
+        reason: 'Reverted automated quarantine from Quarantine Queue',
+        surface: 'web',
+      }),
+    onSuccess: async (res, vars) => {
+      if (currentFilterRef.current === vars.originFilterKey) {
+        setActionError(null);
+        setActionSuccess(
+          `Reverted ${vars.canonicalName} back to ${res.detail.status}. Re-proposal cooldown active.`,
+        );
+      }
+      await invalidateAll();
+    },
+    onError: async (err, vars) => {
+      if (currentFilterRef.current === vars.originFilterKey) {
+        setActionSuccess(null);
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to revert automated quarantine',
+        );
+      }
+      if (err instanceof PlatformAPIError && err.status === 409) {
+        await invalidateAll();
+      }
     },
   });
 
@@ -120,7 +184,6 @@ export function QuarantineQueue() {
         if (!selectedObservedSpecId) {
           throw new Error('Select an observed HEALTHY spec or switch to Manual Entry.');
         }
-        // Fetch latest observed failure with an actual Stage 1 signal so primary signature matches accurately.
         const detail = await platformAPI.getSpecDetail(selectedObservedSpecId);
         const latestFailure = detail.recent_results.find(
           (r) =>
@@ -208,6 +271,7 @@ export function QuarantineQueue() {
     },
     onSuccess: async () => {
       setActionError(null);
+      setActionSuccess('Quarantine activated.');
       setShowCreateModal(false);
       setSelectedObservedSpecId('');
       setFormFilePath('');
@@ -218,10 +282,7 @@ export function QuarantineQueue() {
       setFormErrorType('');
       setFormErrorMessage('');
       setFormFailedLocator('');
-      await queryClient.invalidateQueries({ queryKey: ['quarantines'] });
-      await queryClient.invalidateQueries({ queryKey: ['approvals'] });
-      await queryClient.invalidateQueries({ queryKey: ['specs'] });
-      await queryClient.invalidateQueries({ queryKey: ['spec-detail'] });
+      await invalidateAll();
     },
     onError: (err) => {
       setActionError(err instanceof Error ? err.message : 'Failed to create quarantine');
@@ -236,18 +297,40 @@ export function QuarantineQueue() {
     return map;
   }, [repos]);
 
+  const ownerTeams = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of quarantinesData?.items ?? []) {
+      const team = (item.owner_team || item.owner_handle || '').trim();
+      if (team) set.add(team);
+    }
+    if (selectedTeam && selectedTeam !== '__unassigned__') {
+      set.add(selectedTeam);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [quarantinesData?.items, selectedTeam]);
+
   const items = useMemo(() => {
     const raw = quarantinesData?.items ?? [];
     const q = search.trim().toLowerCase();
-    if (!q) return raw;
-    return raw.filter(
-      (item) =>
+    return raw.filter((item) => {
+      if (selectedTeam) {
+        const itemTeam = (item.owner_team || item.owner_handle || '').trim();
+        if (selectedTeam === '__unassigned__') {
+          if (itemTeam !== '') return false;
+        } else if (itemTeam !== selectedTeam) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
         item.canonical_name.toLowerCase().includes(q) ||
         item.file_path.toLowerCase().includes(q) ||
         item.owner_handle.toLowerCase().includes(q) ||
-        item.reason_summary.toLowerCase().includes(q),
-    );
-  }, [quarantinesData, search]);
+        (item.owner_team ?? '').toLowerCase().includes(q) ||
+        item.reason_summary.toLowerCase().includes(q)
+      );
+    });
+  }, [quarantinesData, search, selectedTeam]);
 
   const metrics = useMemo(() => {
     const all = quarantinesData?.items ?? [];
@@ -270,97 +353,78 @@ export function QuarantineQueue() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">Quarantine Queue</h1>
-          <p className="mt-1 text-sm text-slate-400">
-            Platform-owned quarantine state with <code className="text-amber-300">DRIFT_DETECTED</code>{' '}
-            pinned at top. Toggle <code className="text-slate-300">soft_fail</code> /{' '}
-            <code className="text-slate-300">skip</code> enforcement or inspect failure timelines.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
-          </button>
-          <button
-            type="button"
-            disabled={repos.length === 0}
-            onClick={() => {
-              if (!formRepoId && repos[0]) setFormRepoId(repos[0].id);
-              setActionError(null);
-              setShowCreateModal(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Quarantine Spec
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        eyebrow="Lifecycle"
+        title="Quarantine Queue"
+        description={
+          <>
+            Platform-owned quarantine state with{' '}
+            <code className="font-mono text-xs text-ink">DRIFT_DETECTED</code> pinned to the top.
+            Filter by owner team, toggle enforcement modes, or jump directly into triage.
+          </>
+        }
+        actions={
+          <>
+            <Button variant="secondary" size="sm" onClick={() => void refetch()}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </Button>
+            <Button
+              variant="brand"
+              size="sm"
+              disabled={repos.length === 0}
+              onClick={() => {
+                if (!formRepoId && repos[0]) setFormRepoId(repos[0].id);
+                setActionError(null);
+                setShowCreateModal(true);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Quarantine Spec
+            </Button>
+          </>
+        }
+      />
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs font-medium text-slate-400">Records in View</div>
-          <div className="mt-2 text-2xl font-semibold text-white" data-testid="kpi-total">
-            {metrics.total}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            {metrics.softFailCount} soft_fail · {metrics.skipCount} skip
-          </div>
-        </div>
-
-        <div
-          className={`rounded-xl border p-4 ${
-            metrics.driftCount > 0
-              ? 'border-amber-500/40 bg-amber-500/5'
-              : 'border-slate-800 bg-slate-900/70'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-xs font-medium text-amber-300">
-            <AlertTriangle className="h-3.5 w-3.5" />
-            Drift Detected
-          </div>
-          <div className="mt-2 text-2xl font-semibold text-white" data-testid="kpi-drift">
-            {metrics.driftCount}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-400">Pinned to top for triage</div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-300">
-            <ShieldCheck className="h-3.5 w-3.5" />
-            Masked CI Hits
-          </div>
-          <div className="mt-2 text-2xl font-semibold text-white" data-testid="kpi-masked-hits">
-            {metrics.maskedHits}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">Known-signature failures masked</div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs font-medium text-slate-400">Connected Repos</div>
-          <div className="mt-2 text-2xl font-semibold text-white">{repos.length}</div>
-          <Link
-            href="/settings"
-            className="mt-1 inline-flex items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
-          >
-            Manage repos & API keys <ArrowRight className="h-3 w-3" />
-          </Link>
-        </div>
+        <MetricTile
+          label="Records in View"
+          value={metrics.total}
+          testId="kpi-total"
+          sublabel={`${metrics.softFailCount} soft_fail · ${metrics.skipCount} skip`}
+        />
+        <MetricTile
+          label="Drift Detected"
+          value={metrics.driftCount}
+          testId="kpi-drift"
+          accent={metrics.driftCount > 0 ? 'warning' : 'neutral'}
+          sublabel="Pinned to top for triage"
+        />
+        <MetricTile
+          label="Masked CI Hits"
+          value={metrics.maskedHits}
+          testId="kpi-masked-hits"
+          accent="success"
+          sublabel="Known-signature failures masked"
+        />
+        <MetricTile
+          label="Connected Repos"
+          value={repos.length}
+          sublabel={
+            <Link
+              href="/settings"
+              className="inline-flex items-center gap-1 font-medium text-brand hover:underline"
+            >
+              Manage repos &amp; rules <ArrowRight className="h-3 w-3" />
+            </Link>
+          }
+        />
       </div>
 
-      {/* Filters */}
-      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-3">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
+      {/* Filter Bar */}
+      <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-hairline bg-surface p-3 shadow-[var(--shadow-card)]">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-ink-muted">
           <Filter className="h-3.5 w-3.5" />
           Filters
         </div>
@@ -368,8 +432,11 @@ export function QuarantineQueue() {
         <select
           aria-label="Filter by repository"
           value={selectedRepo}
-          onChange={(e) => setSelectedRepo(e.target.value)}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+          onChange={(e) => {
+            setSelectedRepo(e.target.value);
+            setSelectedTeam('');
+          }}
+          className="h-8 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
         >
           <option value="">All repositories</option>
           {repos.map((r) => (
@@ -382,8 +449,11 @@ export function QuarantineQueue() {
         <select
           aria-label="Filter by state"
           value={selectedState}
-          onChange={(e) => setSelectedState(e.target.value)}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100"
+          onChange={(e) => {
+            setSelectedState(e.target.value);
+            setSelectedTeam('');
+          }}
+          className="h-8 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
         >
           {FILTER_STATES.map((st) => (
             <option key={st} value={st}>
@@ -392,12 +462,31 @@ export function QuarantineQueue() {
           ))}
         </select>
 
-        <label className="flex items-center gap-2 text-xs text-slate-300">
+        <select
+          aria-label="Filter by owner team"
+          data-testid="quarantine-team-filter"
+          value={selectedTeam}
+          onChange={(e) => setSelectedTeam(e.target.value)}
+          className="h-8 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
+        >
+          <option value="">All owner teams</option>
+          <option value="__unassigned__">Unassigned</option>
+          {ownerTeams.map((team) => (
+            <option key={team} value={team}>
+              {team}
+            </option>
+          ))}
+        </select>
+
+        <label className="flex items-center gap-2 px-1 text-xs text-ink-secondary">
           <input
             type="checkbox"
             checked={activeOnly}
-            onChange={(e) => setActiveOnly(e.target.checked)}
-            className="rounded border-slate-600 bg-slate-950 text-indigo-500"
+            onChange={(e) => {
+              setActiveOnly(e.target.checked);
+              setSelectedTeam('');
+            }}
+            className="rounded border-strong"
           />
           Active only
         </label>
@@ -408,118 +497,140 @@ export function QuarantineQueue() {
           placeholder="Search spec, file, owner, reason..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          className="ml-auto min-w-[220px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+          className="ml-auto h-8 min-w-[220px] rounded-md border border-hairline bg-surface px-3 text-xs text-ink placeholder:text-ink-faint"
         />
       </div>
 
-      {/* Errors */}
+      {/* Feedback banners */}
       {(error || actionError) && !showCreateModal && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+        <div
+          role="alert"
+          className="rounded-xl border border-[var(--status-regression-border)] bg-[var(--status-regression-bg)] p-4 text-sm text-[var(--status-regression-ink)]"
+        >
           {actionError ??
             (error instanceof PlatformAPIError
               ? `${error.message} (${error.code ?? error.status})`
               : 'Failed to load quarantine queue')}
         </div>
       )}
+      {actionSuccess && (
+        <div
+          role="status"
+          className="rounded-xl border border-[var(--status-healthy-border)] bg-[var(--status-healthy-bg)] p-3.5 text-xs text-[var(--status-healthy-ink)]"
+        >
+          {actionSuccess}
+        </div>
+      )}
 
       {/* Queue Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60">
+      <Panel className="overflow-hidden">
         {isLoading ? (
-          <div className="p-10 text-center text-sm text-slate-400">Loading quarantine queue...</div>
+          <div className="p-10 text-center text-sm text-ink-muted">
+            Loading quarantine queue...
+          </div>
         ) : items.length === 0 ? (
-          <div className="p-10 text-center">
-            <p className="text-sm font-medium text-slate-200">No quarantine records match your filters.</p>
-            <p className="mt-1 text-xs text-slate-400">
-              Ingest CI runs with <code className="text-indigo-300">qctl</code> or browse{' '}
-              <Link href="/specs" className="text-indigo-400 underline">
-                Specs Explorer
-              </Link>{' '}
-              to quarantine a flaky spec.
-            </p>
+          <div className="p-5">
+            <EmptyState
+              icon={<ShieldCheck className="h-5 w-5" />}
+              title="No quarantine records match your filters."
+              description={
+                <>
+                  Ingest CI runs with <code className="font-mono text-ink">qctl</code> or inspect{' '}
+                  <Link href="/specs" className="font-medium text-brand underline">
+                    Specs &amp; Flake Radar
+                  </Link>{' '}
+                  to isolate a noisy spec.
+                </>
+              }
+            />
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm" data-testid="quarantine-table">
-              <thead className="border-b border-slate-800 bg-slate-950/60 text-[11px] uppercase tracking-wider text-slate-400">
+              <thead className="border-b border-hairline bg-surface-subtle/70 text-[11px] font-medium uppercase tracking-wider text-ink-muted">
                 <tr>
-                  <th className="px-4 py-3">Spec & Reason</th>
+                  <th className="px-4 py-3">Spec &amp; Reason</th>
                   <th className="px-4 py-3">State</th>
                   <th className="px-4 py-3">Enforcement</th>
                   <th className="px-4 py-3">Hits / SLA</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/80">
+              <tbody className="divide-y divide-hairline">
                 {items.map((item) => {
                   const sla = formatSLACountdown(item.sla_due_at);
                   const isDrift = item.status === 'DRIFT_DETECTED';
+                  const isAutoReversible = isReversibleAutonomyRecord(item);
                   return (
                     <tr
                       key={item.id}
                       data-testid={`quarantine-row-${item.id}`}
-                      className={`transition hover:bg-slate-800/40 ${
-                        isDrift ? 'bg-amber-500/[0.04]' : ''
-                      }`}
+                      style={
+                        isDrift ? { backgroundColor: 'var(--status-drift-bg)' } : undefined
+                      }
+                      className="transition-colors hover:bg-surface-hover/50"
                     >
                       <td className="px-4 py-3.5 align-top">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <Link
-                            href={`/specs/${item.test_spec_id}`}
-                            className="font-medium text-white hover:text-indigo-300"
+                            href={`/specs/${encodeURIComponent(item.test_spec_id)}`}
+                            className="font-semibold text-ink hover:text-brand"
                           >
                             {item.canonical_name}
                           </Link>
                           {item.variant_key && (
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
+                            <Badge tone="neutral" className="font-mono">
                               {item.variant_key}
-                            </span>
+                            </Badge>
                           )}
+                          {isAutoReversible && <Badge tone="info">auto</Badge>}
                         </div>
-                        <div className="mt-0.5 text-xs font-mono text-slate-400">
+                        <div className="mt-0.5 font-mono text-xs text-ink-muted">
                           {repoNameById.get(item.repo_id) ?? item.repo_id.slice(0, 8)} ·{' '}
                           {item.file_path}
                         </div>
-                        <div className="mt-1 text-xs text-slate-300">
-                          {item.reason_summary}
-                          {item.owner_handle && (
-                            <span className="ml-2 text-indigo-300">{item.owner_handle}</span>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+                          <span>{item.reason_summary}</span>
+                          {(item.owner_team || item.owner_handle) && (
+                            <Badge tone="neutral" className="font-mono">
+                              {item.owner_team || item.owner_handle}
+                            </Badge>
                           )}
                         </div>
                       </td>
 
                       <td className="px-4 py-3.5 align-top">
                         <StateBadge state={item.status} />
-                        <div className="mt-1 text-[11px] text-slate-500">
+                        <div className="mt-1 text-[11px] text-ink-faint tabular-nums">
                           {item.signatures.length} signature
                           {item.signatures.length === 1 ? '' : 's'}
                         </div>
                       </td>
 
                       <td className="px-4 py-3.5 align-top">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <ModeBadge mode={item.enforcement_mode} />
                           {!item.resolved_at && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="secondary"
+                              size="xs"
                               disabled={updateMutation.isPending}
                               onClick={() => toggleMode(item)}
                               data-testid={`toggle-mode-${item.id}`}
-                              className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-300 hover:border-indigo-500/60 hover:text-white"
                             >
                               Switch to {item.enforcement_mode === 'soft_fail' ? 'skip' : 'soft_fail'}
-                            </button>
+                            </Button>
                           )}
                         </div>
                       </td>
 
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="text-xs font-medium text-slate-200">
+                      <td className="px-4 py-3.5 align-top tabular-nums">
+                        <div className="text-xs font-medium text-ink">
                           {item.masked_ci_hits} masked hit{item.masked_ci_hits === 1 ? '' : 's'}
                         </div>
                         <div
-                          className={`mt-1 inline-flex items-center gap-1 text-[11px] ${
-                            sla.urgent ? 'text-amber-300' : 'text-slate-400'
-                          }`}
+                          className="mt-1 inline-flex items-center gap-1 text-[11px] text-ink-muted"
+                          style={sla.urgent ? { color: 'var(--status-drift-ink)' } : undefined}
                         >
                           <Clock className="h-3 w-3" />
                           {sla.label}
@@ -531,14 +642,20 @@ export function QuarantineQueue() {
                           {(item.status === 'DRIFT_DETECTED' || item.status === 'DIAGNOSING') && (
                             <Link
                               href={`/drift?record_id=${encodeURIComponent(item.id)}`}
-                              className="rounded-md bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
+                              style={{
+                                backgroundColor: 'var(--status-drift-bg)',
+                                borderColor: 'var(--status-drift-border)',
+                                color: 'var(--status-drift-ink)',
+                              }}
+                              className="inline-flex h-7 items-center rounded-md border px-2.5 text-xs font-medium hover:opacity-90"
                             >
                               Diagnose Drift
                             </Link>
                           )}
                           {item.status === 'DRIFT_DETECTED' && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="secondary"
+                              size="xs"
                               disabled={updateMutation.isPending}
                               onClick={() =>
                                 updateMutation.mutate({
@@ -546,23 +663,28 @@ export function QuarantineQueue() {
                                   patch: { target_state: 'DIAGNOSING' },
                                 })
                               }
-                              className="rounded-md border border-amber-500/40 bg-slate-900 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/15 disabled:opacity-50"
                             >
                               Claim
-                            </button>
+                            </Button>
                           )}
                           {(item.status === 'PROPOSED_QUARANTINE' ||
                             item.status === 'PROPOSED_UNQUARANTINE') && (
                             <Link
                               href={`/approvals?record_id=${encodeURIComponent(item.id)}`}
-                              className="rounded-md bg-sky-500/20 px-2.5 py-1 text-xs font-medium text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30"
+                              style={{
+                                backgroundColor: 'var(--status-proposed-bg)',
+                                borderColor: 'var(--status-proposed-border)',
+                                color: 'var(--status-proposed-ink)',
+                              }}
+                              className="inline-flex h-7 items-center rounded-md border px-2.5 text-xs font-medium hover:opacity-90"
                             >
                               Review Approval
                             </Link>
                           )}
                           {item.status === 'PROPOSED_QUARANTINE' && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="brand"
+                              size="xs"
                               disabled={updateMutation.isPending}
                               onClick={() =>
                                 updateMutation.mutate({
@@ -570,14 +692,30 @@ export function QuarantineQueue() {
                                   patch: { target_state: 'QUARANTINED' },
                                 })
                               }
-                              className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
                             >
                               Approve
-                            </button>
+                            </Button>
+                          )}
+                          {isAutoReversible && (
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              disabled={revertMutation.isPending}
+                              onClick={() =>
+                                revertMutation.mutate({
+                                  id: item.id,
+                                  canonicalName: item.canonical_name,
+                                  originFilterKey: filterKey,
+                                })
+                              }
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Undo
+                            </Button>
                           )}
                           <Link
-                            href={`/specs/${item.test_spec_id}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white"
+                            href={`/specs/${encodeURIComponent(item.test_spec_id)}`}
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-hairline bg-surface px-2.5 text-xs font-medium text-ink hover:bg-surface-hover"
                           >
                             Spec Detail
                             <ArrowRight className="h-3 w-3" />
@@ -591,326 +729,351 @@ export function QuarantineQueue() {
             </table>
           </div>
         )}
-      </div>
+      </Panel>
 
-      {/* Create Quarantine Modal */}
-      {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
-            <h2 className="text-lg font-semibold text-white">Quarantine a Test Spec</h2>
-            <p className="mt-1 text-xs text-slate-400">
-              Select an observed spec (preserves exact server <code className="text-indigo-300">test_key</code>{' '}
-              and failure signature) or enter spec identity manually.
-            </p>
+      {/* Accessible Native Dialog for Quarantine Spec */}
+      <dialog
+        ref={modalDialogRef}
+        aria-labelledby="create-quarantine-title"
+        onCancel={(e) => {
+          e.preventDefault();
+          closeCreateModal();
+        }}
+        onClick={(e) => {
+          if (e.target === modalDialogRef.current) {
+            closeCreateModal();
+          }
+        }}
+        className="m-auto max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-hairline bg-elevated p-0 text-ink shadow-[var(--shadow-overlay)] backdrop:bg-[var(--bg-scrim)] backdrop:backdrop-blur-xs"
+      >
+        <div className="p-6">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 id="create-quarantine-title" className="text-base font-semibold text-ink">
+                Quarantine a Test Spec
+              </h2>
+              <p className="mt-1 text-xs text-ink-muted">
+                Select an observed spec (preserves server{' '}
+                <code className="font-mono text-ink">test_key</code> &amp; failure signature) or
+                enter identity manually.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="Close quarantine dialog"
+              onClick={closeCreateModal}
+              className="rounded-md p-1 text-ink-muted hover:bg-surface-hover hover:text-ink"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
 
-            {actionError && (
-              <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-                {actionError}
-              </div>
-            )}
+          {actionError && (
+            <div
+              role="alert"
+              className="mt-3 rounded-lg border border-[var(--status-regression-border)] bg-[var(--status-regression-bg)] p-3 text-xs text-[var(--status-regression-ink)]"
+            >
+              {actionError}
+            </div>
+          )}
 
-            <div className="mt-4 flex gap-2">
-              <button
-                type="button"
-                onClick={() => setCreateSource('observed')}
-                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  createSource === 'observed'
-                    ? 'bg-indigo-600 text-white'
-                    : 'border border-slate-700 bg-slate-950 text-slate-300'
-                }`}
+          <div className="mt-4 flex gap-2">
+            <Button
+              variant={createSource === 'observed' ? 'primary' : 'secondary'}
+              size="sm"
+              className="flex-1"
+              onClick={() => setCreateSource('observed')}
+            >
+              Observed Spec
+            </Button>
+            <Button
+              variant={createSource === 'manual' ? 'primary' : 'secondary'}
+              size="sm"
+              className="flex-1"
+              onClick={() => setCreateSource('manual')}
+            >
+              Manual Entry
+            </Button>
+          </div>
+
+          <form
+            className="mt-4 space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              createMutation.mutate();
+            }}
+          >
+            <div>
+              <label
+                htmlFor="modal-repo-select"
+                className="block text-xs font-medium text-ink-secondary"
               >
-                Observed Spec
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateSource('manual')}
-                className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                  createSource === 'manual'
-                    ? 'bg-indigo-600 text-white'
-                    : 'border border-slate-700 bg-slate-950 text-slate-300'
-                }`}
+                Repository
+              </label>
+              <select
+                id="modal-repo-select"
+                required
+                value={activeModalRepoId}
+                onChange={(e) => {
+                  setFormRepoId(e.target.value);
+                  setSelectedObservedSpecId('');
+                }}
+                className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
               >
-                Manual Entry
-              </button>
+                {repos.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.github_full_name}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            <form
-              className="mt-4 space-y-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                createMutation.mutate();
-              }}
-            >
+            {createSource === 'observed' ? (
               <div>
                 <label
-                  htmlFor="modal-repo-select"
-                  className="block text-xs font-medium text-slate-300"
+                  htmlFor="modal-observed-spec"
+                  className="block text-xs font-medium text-ink-secondary"
                 >
-                  Repository
+                  Observed HEALTHY Spec
                 </label>
                 <select
-                  id="modal-repo-select"
+                  id="modal-observed-spec"
                   required
-                  value={activeModalRepoId}
-                  onChange={(e) => {
-                    setFormRepoId(e.target.value);
-                    setSelectedObservedSpecId('');
-                  }}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  value={selectedObservedSpecId}
+                  onChange={(e) => setSelectedObservedSpecId(e.target.value)}
+                  className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
                 >
-                  {repos.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.github_full_name}
+                  <option value="">Select a spec...</option>
+                  {healthySpecs.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.canonical_name} ({s.file_path}
+                      {s.variant_key ? ` · ${s.variant_key}` : ''})
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] text-ink-muted">
+                  Automatically binds the spec&apos;s latest observed failure signature when
+                  available.
+                </p>
               </div>
-
-              {createSource === 'observed' ? (
-                <div>
-                  <label
-                    htmlFor="modal-observed-spec"
-                    className="block text-xs font-medium text-slate-300"
-                  >
-                    Observed HEALTHY Spec
-                  </label>
-                  <select
-                    id="modal-observed-spec"
-                    required
-                    value={selectedObservedSpecId}
-                    onChange={(e) => setSelectedObservedSpecId(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  >
-                    <option value="">Select a spec...</option>
-                    {healthySpecs.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.canonical_name} ({s.file_path}
-                        {s.variant_key ? ` · ${s.variant_key}` : ''})
-                      </option>
-                    ))}
-                  </select>
-                  <p className="mt-1 text-[11px] text-slate-400">
-                    Automatically binds the spec&apos;s latest observed failure signature when available.
-                  </p>
-                </div>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label
-                        htmlFor="modal-suite-input"
-                        className="block text-xs font-medium text-slate-300"
-                      >
-                        Suite
-                      </label>
-                      <input
-                        id="modal-suite-input"
-                        required
-                        value={formSuite}
-                        onChange={(e) => setFormSuite(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="modal-variant-input"
-                        className="block text-xs font-medium text-slate-300"
-                      >
-                        Browser / Variant
-                      </label>
-                      <input
-                        id="modal-variant-input"
-                        value={formVariant}
-                        onChange={(e) => setFormVariant(e.target.value)}
-                        placeholder="chromium, webkit, or *"
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                      />
-                    </div>
-                  </div>
-
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label
-                      htmlFor="modal-filepath-input"
-                      className="block text-xs font-medium text-slate-300"
+                      htmlFor="modal-suite-input"
+                      className="block text-xs font-medium text-ink-secondary"
                     >
-                      Spec File Path
+                      Suite
                     </label>
                     <input
-                      id="modal-filepath-input"
+                      id="modal-suite-input"
                       required
-                      value={formFilePath}
-                      onChange={(e) => setFormFilePath(e.target.value)}
-                      placeholder="tests/checkout.spec.ts"
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                      value={formSuite}
+                      onChange={(e) => setFormSuite(e.target.value)}
+                      className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
                     />
                   </div>
-
                   <div>
                     <label
-                      htmlFor="modal-describe-input"
-                      className="block text-xs font-medium text-slate-300"
+                      htmlFor="modal-variant-input"
+                      className="block text-xs font-medium text-ink-secondary"
                     >
-                      Describe Hierarchy (optional, separate nested blocks with <code>&gt;</code>)
+                      Browser / Variant
                     </label>
                     <input
-                      id="modal-describe-input"
-                      value={formDescribeHierarchy}
-                      onChange={(e) => setFormDescribeHierarchy(e.target.value)}
-                      placeholder="Checkout > Payment Modal"
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                      id="modal-variant-input"
+                      value={formVariant}
+                      onChange={(e) => setFormVariant(e.target.value)}
+                      placeholder="chromium, webkit, or *"
+                      className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
                     />
                   </div>
-
-                  <div>
-                    <label
-                      htmlFor="modal-title-input"
-                      className="block text-xs font-medium text-slate-300"
-                    >
-                      Test Title
-                    </label>
-                    <input
-                      id="modal-title-input"
-                      required
-                      value={formTestTitle}
-                      onChange={(e) => setFormTestTitle(e.target.value)}
-                      placeholder="completes payment"
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
-                </>
-              )}
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="modal-mode-select"
-                    className="block text-xs font-medium text-slate-300"
-                  >
-                    Enforcement Mode
-                  </label>
-                  <select
-                    id="modal-mode-select"
-                    value={formMode}
-                    onChange={(e) => setFormMode(e.target.value as EnforcementMode)}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  >
-                    <option value="soft_fail">soft_fail (matches known signature)</option>
-                    <option value="skip">skip (discovery exclusion)</option>
-                  </select>
                 </div>
+
                 <div>
                   <label
-                    htmlFor="modal-owner-input"
-                    className="block text-xs font-medium text-slate-300"
+                    htmlFor="modal-filepath-input"
+                    className="block text-xs font-medium text-ink-secondary"
                   >
-                    Owner Handle
+                    Spec File Path
                   </label>
                   <input
-                    id="modal-owner-input"
-                    value={formOwner}
-                    onChange={(e) => setFormOwner(e.target.value)}
-                    placeholder="@checkout-team"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    id="modal-filepath-input"
+                    required
+                    value={formFilePath}
+                    onChange={(e) => setFormFilePath(e.target.value)}
+                    placeholder="tests/checkout.spec.ts"
+                    className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="modal-describe-input"
+                    className="block text-xs font-medium text-ink-secondary"
+                  >
+                    Describe Hierarchy (optional, separate nested blocks with <code>&gt;</code>)
+                  </label>
+                  <input
+                    id="modal-describe-input"
+                    value={formDescribeHierarchy}
+                    onChange={(e) => setFormDescribeHierarchy(e.target.value)}
+                    placeholder="Checkout > Payment Modal"
+                    className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="modal-title-input"
+                    className="block text-xs font-medium text-ink-secondary"
+                  >
+                    Test Title
+                  </label>
+                  <input
+                    id="modal-title-input"
+                    required
+                    value={formTestTitle}
+                    onChange={(e) => setFormTestTitle(e.target.value)}
+                    placeholder="completes payment"
+                    className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label
+                  htmlFor="modal-mode-select"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Enforcement Mode
+                </label>
+                <select
+                  id="modal-mode-select"
+                  value={formMode}
+                  onChange={(e) => setFormMode(e.target.value as EnforcementMode)}
+                  className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
+                >
+                  <option value="soft_fail">soft_fail (matches known signature)</option>
+                  <option value="skip">skip (discovery exclusion)</option>
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor="modal-owner-input"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Owner Handle
+                </label>
+                <input
+                  id="modal-owner-input"
+                  value={formOwner}
+                  onChange={(e) => setFormOwner(e.target.value)}
+                  placeholder="@checkout-team"
+                  className="mt-1 h-9 w-full rounded-lg border border-hairline bg-surface px-3 text-sm text-ink"
+                />
+              </div>
+            </div>
+
+            {(createSource === 'manual' || formMode === 'soft_fail') && (
+              <div className="space-y-2 rounded-lg border border-hairline bg-surface-subtle/50 p-3">
+                <div className="text-[11px] font-medium text-ink-secondary">
+                  Known Failure Signature{' '}
+                  {formMode === 'soft_fail' && createSource === 'manual'
+                    ? '(required for manual soft_fail)'
+                    : '(optional fallback)'}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label
+                      htmlFor="modal-error-type"
+                      className="block text-[11px] text-ink-muted"
+                    >
+                      Error Type
+                    </label>
+                    <input
+                      id="modal-error-type"
+                      value={formErrorType}
+                      onChange={(e) => setFormErrorType(e.target.value)}
+                      placeholder="TimeoutError"
+                      className="mt-0.5 h-8 w-full rounded border border-hairline bg-surface px-2.5 text-xs text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="modal-failed-locator"
+                      className="block text-[11px] text-ink-muted"
+                    >
+                      Failed Locator
+                    </label>
+                    <input
+                      id="modal-failed-locator"
+                      value={formFailedLocator}
+                      onChange={(e) => setFormFailedLocator(e.target.value)}
+                      placeholder="getByTestId('pay-btn')"
+                      className="mt-0.5 h-8 w-full rounded border border-hairline bg-surface px-2.5 text-xs text-ink"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label
+                    htmlFor="modal-error-message"
+                    className="block text-[11px] text-ink-muted"
+                  >
+                    Error Message
+                  </label>
+                  <input
+                    id="modal-error-message"
+                    value={formErrorMessage}
+                    onChange={(e) => setFormErrorMessage(e.target.value)}
+                    placeholder="locator.click: Timeout 30000ms exceeded"
+                    className="mt-0.5 h-8 w-full rounded border border-hairline bg-surface px-2.5 text-xs text-ink"
                   />
                 </div>
               </div>
+            )}
 
-              {(createSource === 'manual' || formMode === 'soft_fail') && (
-                <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                  <div className="text-[11px] font-medium text-slate-300">
-                    Known Failure Signature{' '}
-                    {formMode === 'soft_fail' && createSource === 'manual'
-                      ? '(required for manual soft_fail)'
-                      : '(optional fallback)'}
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label
-                        htmlFor="modal-error-type"
-                        className="block text-[11px] text-slate-400"
-                      >
-                        Error Type
-                      </label>
-                      <input
-                        id="modal-error-type"
-                        value={formErrorType}
-                        onChange={(e) => setFormErrorType(e.target.value)}
-                        placeholder="TimeoutError"
-                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="modal-failed-locator"
-                        className="block text-[11px] text-slate-400"
-                      >
-                        Failed Locator
-                      </label>
-                      <input
-                        id="modal-failed-locator"
-                        value={formFailedLocator}
-                        onChange={(e) => setFormFailedLocator(e.target.value)}
-                        placeholder="getByTestId('pay-btn')"
-                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label
-                      htmlFor="modal-error-message"
-                      className="block text-[11px] text-slate-400"
-                    >
-                      Error Message
-                    </label>
-                    <input
-                      id="modal-error-message"
-                      value={formErrorMessage}
-                      onChange={(e) => setFormErrorMessage(e.target.value)}
-                      placeholder="locator.click: Timeout 30000ms exceeded"
-                      className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-                    />
-                  </div>
-                </div>
-              )}
+            <div>
+              <label
+                htmlFor="modal-reason-textarea"
+                className="block text-xs font-medium text-ink-secondary"
+              >
+                Reason Summary
+              </label>
+              <textarea
+                id="modal-reason-textarea"
+                required
+                rows={2}
+                value={formReason}
+                onChange={(e) => setFormReason(e.target.value)}
+                placeholder="Intermittent Stripe iframe hydration timeout on CI runners"
+                className="mt-1 w-full rounded-lg border border-hairline bg-surface px-3 py-2 text-sm text-ink"
+              />
+            </div>
 
-              <div>
-                <label
-                  htmlFor="modal-reason-textarea"
-                  className="block text-xs font-medium text-slate-300"
-                >
-                  Reason Summary
-                </label>
-                <textarea
-                  id="modal-reason-textarea"
-                  required
-                  rows={2}
-                  value={formReason}
-                  onChange={(e) => setFormReason(e.target.value)}
-                  placeholder="Intermittent Stripe iframe hydration timeout on CI runners"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateModal(false)}
-                  className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={createMutation.isPending}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
-                >
-                  {createMutation.isPending ? 'Quarantining...' : 'Activate Quarantine'}
-                </button>
-              </div>
-            </form>
-          </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={closeCreateModal}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="brand"
+                size="sm"
+                disabled={createMutation.isPending}
+              >
+                {createMutation.isPending ? 'Quarantining...' : 'Activate Quarantine'}
+              </Button>
+            </div>
+          </form>
         </div>
-      )}
+      </dialog>
     </div>
   );
 }

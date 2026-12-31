@@ -149,6 +149,7 @@ type IngestRunResponse struct {
 	CIVerdict             string                 `json:"ci_verdict"`
 	ShadowMode            bool                   `json:"shadow_mode"`
 	ShadowVerdict         *string                `json:"shadow_verdict,omitempty"`
+	PendingApprovalsCount int                    `json:"pending_approvals_count,omitempty"`
 	ManifestVersion       *string                `json:"manifest_version"`
 	PolicyOverridesActive PolicyOverridesSummary `json:"policy_overrides_active"`
 	Summary               IngestRunSummary       `json:"summary"`

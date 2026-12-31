@@ -459,6 +459,48 @@ func (h *handler) handleListSpecs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, page)
 }
 
+func (h *handler) handleListFlakeRadar(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := quarantine.FlakeRadarFilter{
+		Days:  quarantine.DefaultFlakeRadarDays,
+		Limit: quarantine.DefaultFlakeRadarLimit,
+	}
+
+	if repoIDStr := strings.TrimSpace(q.Get("repo_id")); repoIDStr != "" {
+		parsed, err := uuid.Parse(repoIDStr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid repo_id query parameter")
+			return
+		}
+		filter.RepoID = &parsed
+	}
+
+	if daysStr := strings.TrimSpace(q.Get("days")); daysStr != "" {
+		parsed, err := strconv.Atoi(daysStr)
+		if err != nil || parsed < quarantine.MinFlakeRadarDays || parsed > quarantine.MaxFlakeRadarDays {
+			writeError(w, http.StatusBadRequest, "validation_error", "days must be an integer between 1 and 90")
+			return
+		}
+		filter.Days = parsed
+	}
+
+	if limitStr := strings.TrimSpace(q.Get("limit")); limitStr != "" {
+		parsed, err := strconv.Atoi(limitStr)
+		if err != nil || parsed < 1 || parsed > quarantine.MaxFlakeRadarLimit {
+			writeError(w, http.StatusBadRequest, "validation_error", "limit must be an integer between 1 and 100")
+			return
+		}
+		filter.Limit = int32(parsed)
+	}
+
+	resp, err := h.qSvc.ListFlakeRadar(r.Context(), filter)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (h *handler) handleGetSpec(w http.ResponseWriter, r *http.Request) {
 	specID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
@@ -544,6 +586,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, "job_queue_unavailable", err.Error())
 	case errors.Is(err, quarantine.ErrStorageUnconfigured):
 		writeError(w, http.StatusServiceUnavailable, "artifact_storage_unconfigured", err.Error())
+	case errors.Is(err, quarantine.ErrArtifactPreviewUnsupported):
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", err.Error())
+	case errors.Is(err, quarantine.ErrArtifactUpstreamFailed):
+		writeError(w, http.StatusBadGateway, "artifact_upstream_error", "failed to fetch artifact content from storage")
 	case errors.Is(err, quarantine.ErrEncryptionNotConfigured):
 		writeError(w, http.StatusServiceUnavailable, "integration_encryption_unconfigured", err.Error())
 	case errors.Is(err, github.ErrOwnershipUnconfigured):

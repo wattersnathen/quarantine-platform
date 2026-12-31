@@ -697,7 +697,7 @@ export function AppShell({
             </div>
           ) : (
             <div key={currentOrg?.id}>
-              <div data-legacy-surface="true">{children}</div>
+              <div>{children}</div>
               {currentOrg && (
                 <>
                   <AssistantDrawer

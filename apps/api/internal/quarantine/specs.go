@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -101,6 +103,156 @@ type TestSpecDetail struct {
 	ActiveQuarantine  *QuarantineDetailDTO  `json:"active_quarantine"`
 	QuarantineHistory []QuarantineDetailDTO `json:"quarantine_history"`
 	RecentResults     []SpecRunResult       `json:"recent_results"`
+}
+
+const (
+	DefaultFlakeRadarDays  = 14
+	MinFlakeRadarDays      = 1
+	MaxFlakeRadarDays      = 90
+	DefaultFlakeRadarLimit = 25
+	MaxFlakeRadarLimit     = 100
+)
+
+// FlakeRadarFilter filters GET /api/v1/specs/flake-radar.
+type FlakeRadarFilter struct {
+	RepoID *uuid.UUID
+	Days   int
+	Limit  int32
+}
+
+// FlakeRadarItem represents a noisy HEALTHY spec ranked on the pre-quarantine Flake Radar.
+type FlakeRadarItem struct {
+	ID                     uuid.UUID  `json:"id"`
+	RepoID                 uuid.UUID  `json:"repo_id"`
+	RepoGithubFullName     string     `json:"repo_github_full_name"`
+	TestKey                string     `json:"test_key"`
+	Suite                  string     `json:"suite"`
+	FilePath               string     `json:"file_path"`
+	CanonicalName          string     `json:"canonical_name"`
+	VariantKey             string     `json:"variant_key"`
+	OwnerTeam              string     `json:"owner_team"`
+	CurrentState           State      `json:"current_state"`
+	HumanLocked            bool       `json:"human_locked"`
+	ReproposeCooldownUntil *time.Time `json:"repropose_cooldown_until"`
+	TotalRuns              int32      `json:"total_runs"`
+	FailedRuns             int32      `json:"failed_runs"`
+	FlakyPasses            int32      `json:"flaky_passes"`
+	TotalRetries           int64      `json:"total_retries"`
+	DistinctFailingPRs     int32      `json:"distinct_failing_prs"`
+	FailRatePct            float64    `json:"fail_rate_pct"`
+	FlakeRatePct           float64    `json:"flake_rate_pct"`
+	LatestErrorType        string     `json:"latest_error_type"`
+	LatestErrorMessage     string     `json:"latest_error_message"`
+	LastFailedAt           *time.Time `json:"last_failed_at"`
+	LastSeenAt             time.Time  `json:"last_seen_at"`
+}
+
+// FlakeRadarResponse is returned by GET /api/v1/specs/flake-radar.
+type FlakeRadarResponse struct {
+	WindowDays  int              `json:"window_days"`
+	RepoID      *uuid.UUID       `json:"repo_id"`
+	GeneratedAt time.Time        `json:"generated_at"`
+	Items       []FlakeRadarItem `json:"items"`
+}
+
+// ListFlakeRadar returns pre-quarantine noisy HEALTHY specs ranked by distinct failing PRs,
+// failure/flaky retry frequency, and total retries within the lookback window.
+func (s *Service) ListFlakeRadar(ctx context.Context, filter FlakeRadarFilter) (FlakeRadarResponse, error) {
+	tc, ok := tenant.FromContext(ctx)
+	if !ok {
+		return FlakeRadarResponse{}, tenant.ErrMissingTenantContext
+	}
+	if tc.IsRecordScoped() {
+		return FlakeRadarResponse{}, ErrRecordScopeMismatch
+	}
+
+	repoFilter := filter.RepoID
+	if tc.RepoID != nil {
+		if repoFilter != nil && *repoFilter != *tc.RepoID {
+			return FlakeRadarResponse{}, ErrRepoScopeMismatch
+		}
+		repoFilter = tc.RepoID
+	}
+
+	days := filter.Days
+	if days == 0 {
+		days = DefaultFlakeRadarDays
+	}
+	if days < MinFlakeRadarDays || days > MaxFlakeRadarDays {
+		return FlakeRadarResponse{}, fmt.Errorf("%w: days must be between %d and %d", ErrValidation, MinFlakeRadarDays, MaxFlakeRadarDays)
+	}
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = DefaultFlakeRadarLimit
+	}
+	if limit > MaxFlakeRadarLimit {
+		limit = MaxFlakeRadarLimit
+	}
+
+	now := time.Now().UTC()
+	since := now.Add(-time.Duration(days) * 24 * time.Hour)
+
+	var resp FlakeRadarResponse
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		rows, err := q.ListFlakeRadarSpecs(ctx, sqlcdb.ListFlakeRadarSpecsParams{
+			OrgID:     tc.OrgID,
+			CreatedAt: since,
+			Limit:     limit,
+			RepoID:    repoFilter,
+		})
+		if err != nil {
+			return err
+		}
+
+		items := make([]FlakeRadarItem, 0, len(rows))
+		for _, r := range rows {
+			var failPct, flakePct float64
+			if r.TotalRuns > 0 {
+				failPct = math.Round((float64(r.FailedRuns)*1000.0)/float64(r.TotalRuns)) / 10.0
+				flakePct = math.Round((float64(r.FailedRuns+r.FlakyPasses)*1000.0)/float64(r.TotalRuns)) / 10.0
+			}
+			var lastFailed *time.Time
+			if !r.LastFailedAt.IsZero() {
+				t := r.LastFailedAt
+				lastFailed = &t
+			}
+			items = append(items, FlakeRadarItem{
+				ID:                     r.ID,
+				RepoID:                 r.RepoID,
+				RepoGithubFullName:     r.RepoGithubFullName,
+				TestKey:                r.TestKey,
+				Suite:                  r.Suite,
+				FilePath:               r.FilePath,
+				CanonicalName:          r.CanonicalName,
+				VariantKey:             r.VariantKey,
+				OwnerTeam:              r.OwnerTeam,
+				CurrentState:           State(r.CurrentState),
+				HumanLocked:            r.HumanLocked,
+				ReproposeCooldownUntil: r.ReproposeCooldownUntil,
+				TotalRuns:              r.TotalRuns,
+				FailedRuns:             r.FailedRuns,
+				FlakyPasses:            r.FlakyPasses,
+				TotalRetries:           r.TotalRetries,
+				DistinctFailingPRs:     r.DistinctFailingPrs,
+				FailRatePct:            failPct,
+				FlakeRatePct:           flakePct,
+				LatestErrorType:        r.LatestErrorType,
+				LatestErrorMessage:     r.LatestErrorMessage,
+				LastFailedAt:           lastFailed,
+				LastSeenAt:             r.LastSeenAt,
+			})
+		}
+
+		resp = FlakeRadarResponse{
+			WindowDays:  days,
+			RepoID:      repoFilter,
+			GeneratedAt: now,
+			Items:       items,
+		}
+		return nil
+	})
+	return resp, err
 }
 
 // ListSpecs returns paginated observed specs in the authenticated tenant ordered with DRIFT_DETECTED first.

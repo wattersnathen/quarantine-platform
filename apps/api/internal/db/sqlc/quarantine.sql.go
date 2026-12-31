@@ -1041,6 +1041,183 @@ func (q *Queries) ListFailureSignaturesByRecord(ctx context.Context, arg ListFai
 	return items, nil
 }
 
+const listFlakeRadarSpecs = `-- name: ListFlakeRadarSpecs :many
+SELECT
+    ts.id,
+    ts.org_id,
+    ts.repo_id,
+    r.github_full_name AS repo_github_full_name,
+    ts.test_key,
+    ts.suite,
+    ts.file_path,
+    ts.canonical_name,
+    ts.variant_key,
+    ts.owner_team,
+    ts.current_state,
+    ts.human_locked,
+    ts.repropose_cooldown_until,
+    ts.last_seen_at,
+    COUNT(trr.id)::int AS total_runs,
+    COUNT(trr.id) FILTER (WHERE trr.raw_outcome IN ('failed', 'timed_out', 'interrupted'))::int AS failed_runs,
+    COUNT(trr.id) FILTER (WHERE trr.raw_outcome = 'flaky' OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))::int AS flaky_passes,
+    COALESCE(SUM(trr.retry_count), 0)::bigint AS total_retries,
+    COUNT(DISTINCT tr.pr_number) FILTER (
+        WHERE (trr.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky') OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))
+          AND tr.pr_number IS NOT NULL
+          AND tr.pr_number > 0
+    )::int AS distinct_failing_prs,
+    lt.created_at AS last_failed_at,
+    COALESCE(lf.error_type, '')::text AS latest_error_type,
+    COALESCE(lf.error_message, '')::text AS latest_error_message
+FROM test_specs ts
+JOIN repositories r
+  ON r.org_id = ts.org_id AND r.id = ts.repo_id
+JOIN test_run_results trr
+  ON trr.org_id = ts.org_id AND trr.test_spec_id = ts.id
+JOIN test_runs tr
+  ON tr.org_id = trr.org_id AND tr.id = trr.test_run_id
+LEFT JOIN LATERAL (
+    SELECT trr2.created_at
+    FROM test_run_results trr2
+    JOIN test_runs tr2
+      ON tr2.org_id = trr2.org_id AND tr2.id = trr2.test_run_id
+    WHERE trr2.org_id = ts.org_id
+      AND trr2.test_spec_id = ts.id
+      AND trr2.created_at >= $2
+      AND tr2.run_type = 'ci'
+      AND tr2.rerun_job_id IS NULL
+      AND trr2.effective_outcome NOT IN ('QUARANTINED_KNOWN', 'QUARANTINED_DRIFT', 'SKIPPED_BY_MANIFEST')
+      AND (trr2.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky') OR (trr2.raw_outcome = 'passed' AND trr2.retry_count > 0))
+    ORDER BY trr2.created_at DESC
+    LIMIT 1
+) lt ON true
+LEFT JOIN LATERAL (
+    SELECT trr3.error_type, trr3.error_message
+    FROM test_run_results trr3
+    JOIN test_runs tr3
+      ON tr3.org_id = trr3.org_id AND tr3.id = trr3.test_run_id
+    WHERE trr3.org_id = ts.org_id
+      AND trr3.test_spec_id = ts.id
+      AND trr3.created_at >= $2
+      AND tr3.run_type = 'ci'
+      AND tr3.rerun_job_id IS NULL
+      AND trr3.effective_outcome NOT IN ('QUARANTINED_KNOWN', 'QUARANTINED_DRIFT', 'SKIPPED_BY_MANIFEST')
+      AND (trr3.error_type <> '' OR trr3.error_message <> '')
+    ORDER BY trr3.created_at DESC
+    LIMIT 1
+) lf ON true
+WHERE ts.org_id = $1
+  AND ts.current_state = 'HEALTHY'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM test_specs w
+      WHERE w.org_id = ts.org_id
+        AND w.repo_id = ts.repo_id
+        AND w.suite = ts.suite
+        AND w.file_path = ts.file_path
+        AND w.canonical_name = ts.canonical_name
+        AND w.variant_key = '*'
+        AND w.current_state NOT IN ('HEALTHY', 'RETIRED')
+  )
+  AND trr.created_at >= $2
+  AND tr.run_type = 'ci'
+  AND tr.rerun_job_id IS NULL
+  AND trr.effective_outcome NOT IN ('QUARANTINED_KNOWN', 'QUARANTINED_DRIFT', 'SKIPPED_BY_MANIFEST')
+  AND ($4::uuid IS NULL OR ts.repo_id = $4)
+GROUP BY ts.id, r.github_full_name, lf.error_type, lf.error_message, lt.created_at
+HAVING COUNT(trr.id) FILTER (
+    WHERE trr.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky')
+       OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0)
+) > 0
+ORDER BY
+    distinct_failing_prs DESC,
+    (COUNT(trr.id) FILTER (WHERE trr.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky') OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))) DESC,
+    total_retries DESC,
+    last_failed_at DESC NULLS LAST,
+    ts.id DESC
+LIMIT $3
+`
+
+type ListFlakeRadarSpecsParams struct {
+	OrgID     uuid.UUID  `json:"org_id"`
+	CreatedAt time.Time  `json:"created_at"`
+	Limit     int32      `json:"limit"`
+	RepoID    *uuid.UUID `json:"repo_id"`
+}
+
+type ListFlakeRadarSpecsRow struct {
+	ID                     uuid.UUID  `json:"id"`
+	OrgID                  uuid.UUID  `json:"org_id"`
+	RepoID                 uuid.UUID  `json:"repo_id"`
+	RepoGithubFullName     string     `json:"repo_github_full_name"`
+	TestKey                string     `json:"test_key"`
+	Suite                  string     `json:"suite"`
+	FilePath               string     `json:"file_path"`
+	CanonicalName          string     `json:"canonical_name"`
+	VariantKey             string     `json:"variant_key"`
+	OwnerTeam              string     `json:"owner_team"`
+	CurrentState           string     `json:"current_state"`
+	HumanLocked            bool       `json:"human_locked"`
+	ReproposeCooldownUntil *time.Time `json:"repropose_cooldown_until"`
+	LastSeenAt             time.Time  `json:"last_seen_at"`
+	TotalRuns              int32      `json:"total_runs"`
+	FailedRuns             int32      `json:"failed_runs"`
+	FlakyPasses            int32      `json:"flaky_passes"`
+	TotalRetries           int64      `json:"total_retries"`
+	DistinctFailingPrs     int32      `json:"distinct_failing_prs"`
+	LastFailedAt           time.Time  `json:"last_failed_at"`
+	LatestErrorType        string     `json:"latest_error_type"`
+	LatestErrorMessage     string     `json:"latest_error_message"`
+}
+
+func (q *Queries) ListFlakeRadarSpecs(ctx context.Context, arg ListFlakeRadarSpecsParams) ([]ListFlakeRadarSpecsRow, error) {
+	rows, err := q.db.Query(ctx, listFlakeRadarSpecs,
+		arg.OrgID,
+		arg.CreatedAt,
+		arg.Limit,
+		arg.RepoID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListFlakeRadarSpecsRow{}
+	for rows.Next() {
+		var i ListFlakeRadarSpecsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.RepoID,
+			&i.RepoGithubFullName,
+			&i.TestKey,
+			&i.Suite,
+			&i.FilePath,
+			&i.CanonicalName,
+			&i.VariantKey,
+			&i.OwnerTeam,
+			&i.CurrentState,
+			&i.HumanLocked,
+			&i.ReproposeCooldownUntil,
+			&i.LastSeenAt,
+			&i.TotalRuns,
+			&i.FailedRuns,
+			&i.FlakyPasses,
+			&i.TotalRetries,
+			&i.DistinctFailingPrs,
+			&i.LastFailedAt,
+			&i.LatestErrorType,
+			&i.LatestErrorMessage,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listQuarantines = `-- name: ListQuarantines :many
 SELECT
     qr.id,

@@ -9,6 +9,7 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   ApprovalRequestType,
+  ArtifactContentResponse,
   AssistantQueryRequest,
   AssistantQueryResponse,
   CreateAgentWebhookResponse,
@@ -21,6 +22,7 @@ import type {
   DriftResolutionAction,
   EffectivePolicyWithBudget,
   EnforcementMode,
+  FlakeRadarResponse,
   GitHubInstallation,
   IntegrationConfig,
   IntegrationProvider,
@@ -29,8 +31,10 @@ import type {
   PresignArtifactDownloadResponse,
   QuarantineDetail,
   Repository,
+  RerunJobSummary,
   ResolveDriftIncidentResponse,
   ResolvedPolicySnapshot,
+  RevertQuarantineResponse,
   ShadowROISummaryResponse,
   SpecState,
   TestSpecDetail,
@@ -187,8 +191,57 @@ export const platformAPI = {
       owner_handle?: string;
     },
   ) =>
-    request<QuarantineDetail>(`v1/quarantines/${id}`, {
+    request<QuarantineDetail>(`v1/quarantines/${encodeURIComponent(id)}`, {
       method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  revertQuarantine: (
+    id: string,
+    body?: { reason?: string; surface?: 'web' | 'api' },
+  ) =>
+    request<RevertQuarantineResponse>(`v1/quarantines/${encodeURIComponent(id)}/revert`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? { surface: 'web' }),
+    }),
+
+  listRerunsByQuarantine: (recordId: string) =>
+    request<{ items: RerunJobSummary[] }>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/reruns`,
+    ),
+
+  createRerun: (
+    recordId: string,
+    body: {
+      mode: 'HEARTBEAT' | 'BURN_IN' | 'DIAGNOSE';
+      ref?: string;
+      target_iterations?: number;
+      trigger_reason?: string;
+    },
+  ) =>
+    request<RerunJobSummary>(`v1/quarantines/${encodeURIComponent(recordId)}/reruns`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  listFlakeRadar: (
+    params?: { repo_id?: string; days?: number; limit?: number },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<FlakeRadarResponse>(`v1/specs/flake-radar${suffix}`, { signal });
+  },
+
+  updateSpecHumanLock: (
+    specId: string,
+    body: { human_locked: boolean; reason?: string },
+  ) =>
+    request<TestSpecSummary>(`v1/specs/${encodeURIComponent(specId)}/human-lock`, {
+      method: 'PUT',
       body: JSON.stringify(body),
     }),
 
@@ -215,11 +268,17 @@ export const platformAPI = {
     );
   },
 
-  getSpecDetail: (id: string) => request<TestSpecDetail>(`v1/specs/${id}`),
+  getSpecDetail: (id: string) => request<TestSpecDetail>(`v1/specs/${encodeURIComponent(id)}`),
 
   getArtifactDownloadURL: (artifactId: string) =>
     request<PresignArtifactDownloadResponse>(
       `v1/artifacts/${encodeURIComponent(artifactId)}/download-url`,
+    ),
+
+  getArtifactContent: (artifactId: string, signal?: AbortSignal) =>
+    request<ArtifactContentResponse>(
+      `v1/artifacts/${encodeURIComponent(artifactId)}/content`,
+      { signal },
     ),
 
   listDriftIncidents: (params?: {

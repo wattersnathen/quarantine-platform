@@ -97,22 +97,35 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     const ingest1Body = (await ingest1.json()) as { ci_verdict: string };
     expect(ingest1Body.ci_verdict).toBe('fail');
 
-    // 5. Browse Specs & Flake Radar -> open Spec Detail for the failing checkout spec
+    // 5. Browse Specs & Flake Radar -> verify noisy HEALTHY spec appears on Flake Radar -> open Spec Detail
     await page.getByTestId('nav-item-specs').click();
+    await page.getByTestId('specs-tab-flake-radar').click();
+    await expect(page.getByTestId('flake-radar-table')).toContainText('Checkout > completes payment');
+    await expect(page.getByTestId('flake-radar-table')).toContainText('TimeoutError');
+    await page.getByTestId('specs-tab-all').click();
     await expect(page.getByTestId('specs-table')).toContainText('Checkout > completes payment');
     await page.getByRole('link', { name: 'Checkout > completes payment' }).click();
 
     await expect(page.getByTestId('spec-title')).toHaveText('Checkout > completes payment');
+    await expect(page.getByTestId('lifecycle-stepper')).toHaveAttribute('data-state', 'HEALTHY');
     await expect(page.getByTestId('run-timeline-strip')).toContainText('UNQUARANTINED_FAILURE');
     await expect(page.getByTestId('selected-run-inspector')).toContainText('TimeoutError');
     await expect(page.getByTestId('selected-run-inspector')).toContainText("getByTestId('pay-btn')");
 
-    // 6. 1-Click Quarantine using observed failure signature
+    // Toggle per-spec Human Lock ON -> verify badge -> toggle OFF
+    await page.getByTestId('spec-human-lock-btn').click();
+    await expect(page.getByText('Human Locked')).toBeVisible();
+    await page.getByTestId('spec-human-lock-btn').click();
+    await expect(page.getByText('Human Locked')).toBeHidden();
+
+    // 6. 1-Click Quarantine using observed failure signature -> verify Lifecycle Stepper & Live Re-Run Tracker
     await page
       .getByTestId('quarantine-reason-input')
       .fill('Known Stripe iframe hydration flake');
     await page.getByTestId('quarantine-submit-btn').click();
 
+    await expect(page.getByTestId('lifecycle-stepper')).toHaveAttribute('data-state', 'QUARANTINED');
+    await expect(page.getByTestId('live-rerun-tracker')).toBeVisible();
     await expect(page.getByTestId('signatures-list')).toContainText('TimeoutError');
     await expect(page.getByTestId('signatures-list')).toContainText('PRIMARY');
     await expect(page.getByTestId('audit-events-list')).toContainText('quarantine.activated');
@@ -149,8 +162,9 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await page.reload();
     await expect(page.getByTestId('run-timeline-strip')).toContainText('QUARANTINED_KNOWN');
 
-    // 8. Quarantines queue: verify spec appears with 1 masked hit & toggle soft_fail -> skip
+    // 8. Quarantines queue: verify spec appears with 1 masked hit, Owner Team filter is visible, & toggle soft_fail -> skip
     await page.getByTestId('nav-item-quarantines').click();
+    await expect(page.getByTestId('quarantine-team-filter')).toBeVisible();
     await expect(page.getByTestId('quarantine-table')).toContainText('Checkout > completes payment');
     await expect(page.getByTestId('quarantine-table')).toContainText('1 masked hit');
     await expect(page.getByTestId('quarantine-table')).toContainText('soft_fail');
@@ -206,9 +220,10 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
       )
       .toBeGreaterThanOrEqual(1);
 
-    // Navigate to Drift Diagnosis Workbench and inspect the committed incident
+    // Navigate to Drift Diagnosis Workbench and inspect the committed incident + Drift Lifecycle branch
     await page.getByTestId('nav-item-drift').click();
     await expect(page.getByTestId('drift-detail-workbench')).toBeVisible({ timeout: 15000 });
+    await expect(page.getByTestId('lifecycle-drift-branch')).toBeVisible();
     await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('TimeoutError');
     await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('AssertionError');
     await expect(page.getByTestId('drift-side-by-side-diff')).toContainText('502 Bad Gateway');
@@ -605,6 +620,11 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
 
     await page.getByTestId('nav-item-drift').click();
     await expect(page.getByText('No drift incidents here')).toBeVisible();
+
+    await page.getByTestId('nav-item-specs').click();
+    await page.getByTestId('specs-tab-flake-radar').click();
+    await expect(page.getByText('No noisy healthy specs detected')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText('Checkout > completes payment')).toBeHidden();
 
     await page.getByTestId('nav-item-settings').click();
     await expect(page.getByTestId('org-summary')).toContainText('Globex Corp');

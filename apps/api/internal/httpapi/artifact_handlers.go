@@ -59,3 +59,22 @@ func (h *handler) handleGetArtifactDownloadURL(w http.ResponseWriter, r *http.Re
 
 	writeJSON(w, http.StatusOK, resp)
 }
+
+func (h *handler) handleGetArtifactContent(w http.ResponseWriter, r *http.Request) {
+	artifactID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid artifact id")
+		return
+	}
+
+	resp, err := h.qSvc.GetArtifactContent(r.Context(), artifactID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.Header().Add("Vary", "Authorization")
+	writeJSON(w, http.StatusOK, resp)
+}
