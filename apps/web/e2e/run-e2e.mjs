@@ -103,11 +103,12 @@ async function main() {
       .split(':')
       .pop();
 
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 60; i++) {
       try {
-        execSync(`docker exec ${pgContainerId} pg_isready -U postgres -d quarantine_e2e`, {
-          stdio: 'ignore',
-        });
+        execSync(
+          `docker exec ${pgContainerId} psql -h 127.0.0.1 -U postgres -d quarantine_e2e -c "SELECT 1;"`,
+          { stdio: 'ignore' },
+        );
         break;
       } catch {
         await sleep(500);
@@ -116,7 +117,7 @@ async function main() {
 
     // Provision non-superuser app_user with an ephemeral random password (Invariant #2).
     execSync(
-      `docker exec ${pgContainerId} psql -U postgres -d quarantine_e2e -c "CREATE ROLE app_user LOGIN PASSWORD '${appUserPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;"`,
+      `docker exec ${pgContainerId} psql -h 127.0.0.1 -U postgres -d quarantine_e2e -c "CREATE ROLE app_user LOGIN PASSWORD '${appUserPassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;"`,
       { stdio: 'inherit' },
     );
 
@@ -126,6 +127,8 @@ async function main() {
       cwd: REPO_ROOT,
       stdio: 'inherit',
     });
+
+    const integrationEncKey = crypto.randomBytes(32).toString('base64');
 
     const apiProc = spawn(apiBin, [], {
       cwd: REPO_ROOT,
@@ -138,6 +141,8 @@ async function main() {
         DATABASE_URL: `postgres://app_user:${appUserPassword}@127.0.0.1:${mappedPort}/quarantine_e2e?sslmode=disable`,
         CLERK_JWKS_URL: `http://127.0.0.1:${JWKS_PORT}/.well-known/jwks.json`,
         CLERK_ISSUER: ISSUER,
+        INTEGRATION_ENCRYPTION_KEY: integrationEncKey,
+        INTEGRATION_ENCRYPTION_KEY_VERSION: 'e2e-v1',
       },
     });
     children.push(apiProc);

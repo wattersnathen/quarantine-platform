@@ -272,9 +272,11 @@ func (s *Service) PauseRepoAutonomy(ctx context.Context, repoID uuid.UUID, in Pa
 			return err
 		}
 
+		rid := updated.ID
 		out = EffectivePolicyWithBudget{
 			ResolvedPolicySnapshot: snap,
 			Budget:                 budget,
+			PolicyRevision:         ComputePolicyRevision(tc.OrgID, "repo", &rid, updated.PolicyConfig),
 			QuarantineYAMLSHA:      updated.QuarantineYamlSha,
 			QuarantineYAMLSyncedAt: updated.QuarantineYamlSyncedAt,
 			QuarantineYAMLError:    updated.QuarantineYamlError,

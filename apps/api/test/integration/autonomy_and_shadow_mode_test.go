@@ -1809,3 +1809,87 @@ func TestSlice6B_ReviewFixes_ShadowNativeExit_SkipDrift_PolicyPause_Reconcile_An
 		t.Fatalf("Minor #5 regression: manual proposal misattributed %d human feedback row(s) to unrelated llm_usage_event", misattributedCount)
 	}
 }
+
+func TestSlice7B_YAMLSyncPreservesRepoPause_AndPolicyRevisionConcurrency(t *testing.T) {
+	srv, _, cleanup := newAutonomyTestServer(t, nil, nil, nil, nil)
+	defer cleanup()
+
+	org := seedOrg(t, "yaml-pause-rev")
+	repo := seedRepo(t, org.ID, "acme/yaml-pause-repo")
+	_, humanKey := seedAPIKey(t, org.ID, nil, "human", "user", []string{"org:read", "repos:read", "repos:write", "quarantine:read", "quarantine:approve"})
+
+	// 1. Pause repository autonomy via kill-switch.
+	pauseRes := doAuthedJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/autonomy/pause", repo), humanKey, map[string]any{
+		"paused": true,
+		"reason": "incident freeze",
+	})
+	if pauseRes.StatusCode != http.StatusOK {
+		t.Fatalf("pause repo expected 200, got %d: %s", pauseRes.StatusCode, readBody(t, pauseRes))
+	}
+	var pausedSnap struct {
+		Effective struct {
+			AutonomyPaused bool `json:"autonomy_paused"`
+		} `json:"effective"`
+		PolicyRevision string `json:"policy_revision"`
+	}
+	decodeJSON(t, pauseRes, &pausedSnap)
+	if !pausedSnap.Effective.AutonomyPaused {
+		t.Fatalf("expected autonomy_paused=true after pause")
+	}
+	if !strings.HasPrefix(pausedSnap.PolicyRevision, "polv1:") {
+		t.Fatalf("expected policy_revision on pause response, got %q", pausedSnap.PolicyRevision)
+	}
+
+	// 2. Sync quarantine.yaml omitting autonomy_paused -> MUST preserve autonomy_paused=true!
+	syncRes := doAuthedJSON(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/repos/%s/policy/sync-yaml", repo), humanKey, map[string]any{
+		"yaml":       "burn_in_runs: 5\nsla_days: 10\n",
+		"commit_sha": "abc1234",
+	})
+	if syncRes.StatusCode != http.StatusOK {
+		t.Fatalf("sync-yaml expected 200, got %d: %s", syncRes.StatusCode, readBody(t, syncRes))
+	}
+	var syncedSnap struct {
+		Effective struct {
+			AutonomyPaused bool `json:"autonomy_paused"`
+			BurnInRuns     int  `json:"burn_in_runs"`
+		} `json:"effective"`
+		PolicyRevision string `json:"policy_revision"`
+	}
+	decodeJSON(t, syncRes, &syncedSnap)
+	if !syncedSnap.Effective.AutonomyPaused {
+		t.Fatalf("expected sync-yaml without autonomy_paused to preserve stored autonomy_paused=true")
+	}
+	if syncedSnap.Effective.BurnInRuns != 5 {
+		t.Fatalf("expected burn_in_runs=5 from synced YAML, got %d", syncedSnap.Effective.BurnInRuns)
+	}
+	if syncedSnap.PolicyRevision == "" || syncedSnap.PolicyRevision == pausedSnap.PolicyRevision {
+		t.Fatalf("expected policy_revision to advance after sync-yaml (old=%q, new=%q)", pausedSnap.PolicyRevision, syncedSnap.PolicyRevision)
+	}
+
+	// 3. Verify GET /orgs/current and GET /repos return policy_revision and enforce stale If-Match 409.
+	orgRes := doAuthedJSON(t, srv, http.MethodGet, "/api/v1/orgs/current", humanKey, nil)
+	if orgRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /orgs/current expected 200, got %d", orgRes.StatusCode)
+	}
+	var orgDTO struct {
+		PolicyRevision string `json:"policy_revision"`
+	}
+	decodeJSON(t, orgRes, &orgDTO)
+	if !strings.HasPrefix(orgDTO.PolicyRevision, "polv1:") {
+		t.Fatalf("expected org policy_revision, got %q", orgDTO.PolicyRevision)
+	}
+
+	staleReqBody, _ := json.Marshal(map[string]any{"burn_in_runs": 7})
+	staleReq, _ := http.NewRequest(http.MethodPut, srv.URL+fmt.Sprintf("/api/v1/repos/%s/policy", repo), bytes.NewReader(staleReqBody))
+	staleReq.Header.Set("Authorization", "Bearer "+humanKey)
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleReq.Header.Set("If-Match", pausedSnap.PolicyRevision)
+	staleResp, err := http.DefaultClient.Do(staleReq)
+	if err != nil {
+		t.Fatalf("stale If-Match PUT failed: %v", err)
+	}
+	defer staleResp.Body.Close()
+	if staleResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 policy_revision_conflict for stale If-Match, got %d", staleResp.StatusCode)
+	}
+}

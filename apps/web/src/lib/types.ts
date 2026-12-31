@@ -22,6 +22,7 @@ export interface Organization {
   name: string;
   external_auth_org_id: string | null;
   plan_limits: Record<string, unknown>;
+  policy_revision?: string;
   created_at: string;
 }
 
@@ -31,6 +32,7 @@ export interface Repository {
   github_full_name: string;
   github_installation_id: number | null;
   policy_config: Record<string, unknown>;
+  policy_revision?: string;
   created_at: string;
 }
 
@@ -52,19 +54,70 @@ export interface CreateAPIKeyResponse {
   plaintext_key: string;
 }
 
+export type AutonomyTemplate =
+  | 'supervised_hitl'
+  | 'guardrailed_recovery'
+  | 'evidence_autonomous'
+  | 'custom';
+
+export type AutoQuarantineMode = 'propose' | 'auto_soft_fail';
+
 export interface EffectivePolicy {
   default_enforcement_mode: EnforcementMode;
   sla_days: number;
+  sla_escalation_team_hours: number;
+  sla_escalation_em_hours: number;
+  stale_spec_retire_days: number;
   burn_in_runs: number;
+  recovery_pass_threshold: number;
+  heartbeat_interval_hours: number;
   auto_unquarantine_after_burnin: boolean;
   drift_blocks_ci: boolean;
   max_quarantined_specs: number;
+  auto_propose_enabled: boolean;
+  auto_propose_min_distinct_prs: number;
+  auto_propose_window_hours: number;
+  proposal_ttl_hours: number;
+  ai_monthly_token_budget: number;
+  ai_daily_cost_cap_usd: number;
+  mcp_record_rate_limit_per_15m: number;
+  mcp_bundle_max_est_tokens: number;
+  mcp_daily_response_token_ceiling: number;
+  ai_auto_revoke_runaway_agent_token: boolean;
+  autonomy_template: AutonomyTemplate;
+  shadow_mode: boolean;
+  autonomy_paused: boolean;
+  auto_quarantine_mode: AutoQuarantineMode;
+  auto_quarantine_min_distinct_prs: number;
+  auto_quarantine_window_hours: number;
+  auto_quarantine_min_confidence: number;
+  repropose_cooldown_hours: number;
+  require_human_approval: boolean;
+  allow_auto_quarantine: boolean;
+  hard_max_auto_quarantine_ratio: number;
   agents_cannot_self_approve: boolean;
   jira_done_requires_burnin: boolean;
-  auto_propose_enabled?: boolean;
-  auto_propose_min_distinct_prs?: number;
-  auto_propose_window_hours?: number;
-  proposal_ttl_hours?: number;
+}
+
+export interface SpecOverrideRule {
+  file_pattern?: string;
+  suite?: string;
+  variant?: string;
+  default_enforcement_mode?: EnforcementMode;
+  sla_days?: number;
+  burn_in_runs?: number;
+  auto_unquarantine_after_burnin?: boolean;
+  drift_blocks_ci?: boolean;
+  auto_quarantine_mode?: AutoQuarantineMode;
+  require_human_approval?: boolean;
+  allow_auto_quarantine?: boolean;
+}
+
+export interface BudgetUtilization {
+  active_count: number;
+  limit: number;
+  remaining: number;
+  exceeded: boolean;
 }
 
 export interface FieldProvenance {
@@ -88,6 +141,14 @@ export interface ResolvedPolicySnapshot {
   non_default_keys: string[];
   clamped: ClampedField[];
   config_revision?: string;
+}
+
+export interface EffectivePolicyWithBudget extends ResolvedPolicySnapshot {
+  budget: BudgetUtilization;
+  policy_revision?: string;
+  quarantine_yaml_sha?: string;
+  quarantine_yaml_synced_at?: string | null;
+  quarantine_yaml_error?: string;
 }
 
 export interface FailureSignature {
@@ -566,5 +627,268 @@ export interface AssistantQueryResponse {
   proposed_policy_draft?: AssistantPolicyDraft | null;
   suggested_followups?: string[];
   metering: AssistantMeteringSummary;
+  generated_at: string;
+}
+
+export type IntegrationProvider = 'github' | 'slack' | 'jira';
+
+export interface GitHubInstallation {
+  id: string;
+  org_id: string;
+  github_installation_id: number;
+  github_account_login: string;
+  allowed_repositories: string[];
+  created_at: string;
+}
+
+export interface GitHubWebhookSettings {
+  auto_migrate_renames?: boolean;
+  auto_burn_in_on_pr_merge?: boolean;
+  trigger_burn_in_on_spec_touch?: boolean;
+  path_prefixes?: string[];
+}
+
+export interface SlackIntegrationSettings {
+  default_channel: string;
+  escalation_team_channel?: string;
+  escalation_em_channel?: string;
+  app_base_url?: string;
+  allowed_approver_user_ids?: string[];
+}
+
+export interface JiraIntegrationSettings {
+  project_key: string;
+  issue_type?: string;
+  done_statuses?: string[];
+  done_status_categories?: string[];
+}
+
+export interface IntegrationConfig {
+  id: string;
+  org_id: string;
+  provider: IntegrationProvider;
+  external_tenant_id: string;
+  base_url: string;
+  settings: Record<string, unknown>;
+  field_mappings: Record<string, unknown>;
+  enabled: boolean;
+  credentials_configured: Record<string, boolean>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentWebhook {
+  id: string;
+  org_id: string;
+  repo_id: string | null;
+  name: string;
+  endpoint_url: string;
+  subscribed_events: string[];
+  token_ttl_minutes: number;
+  enabled: boolean;
+  signing_secret_configured: boolean;
+  created_by_actor: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateAgentWebhookResponse {
+  webhook: AgentWebhook;
+  signing_secret: string;
+}
+
+export interface UpdateAgentWebhookResponse {
+  webhook: AgentWebhook;
+  signing_secret?: string;
+}
+
+export interface DispatchAgentResponse {
+  deliveries: AgentWebhookDelivery[];
+}
+
+export interface AILlmTotals {
+  requests_total: number;
+  errors_total: number;
+  circuit_broken_total: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  thinking_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd_micros: number;
+  estimated_cost_usd: number;
+}
+
+export interface AIMcpTotals {
+  calls_total: number;
+  errors_total: number;
+  rate_limited_total: number;
+  productive_transitions: number;
+  estimated_response_tokens: number;
+}
+
+export interface AIBudgetStatus {
+  monthly_tokens_used: number;
+  monthly_token_budget: number;
+  monthly_utilization_pct: number;
+  daily_cost_usd_micros: number;
+  daily_cost_cap_usd: number;
+  daily_cost_utilization_pct: number;
+  daily_mcp_response_tokens: number;
+  daily_mcp_response_token_ceiling: number;
+  budget_cap_reached: boolean;
+}
+
+export interface AIDailyPoint {
+  date: string;
+  llm_requests_total: number;
+  llm_errors_total: number;
+  llm_circuit_broken_total: number;
+  llm_input_tokens: number;
+  llm_cached_input_tokens: number;
+  llm_output_tokens: number;
+  llm_thinking_tokens: number;
+  llm_total_tokens: number;
+  llm_estimated_cost_usd: number;
+  mcp_calls_total: number;
+  mcp_errors_total: number;
+  mcp_rate_limited_total: number;
+  mcp_productive_transitions: number;
+  mcp_estimated_response_tokens: number;
+}
+
+export interface LLMOperationBreakdown {
+  operation: string;
+  model: string;
+  request_count: number;
+  error_count: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  output_tokens: number;
+  thinking_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd_micros: number;
+  avg_latency_ms: number;
+}
+
+export interface MCPTargetBreakdown {
+  method: string;
+  target_name: string;
+  call_count: number;
+  error_count: number;
+  rate_limited_count: number;
+  productive_count: number;
+  estimated_response_tokens: number;
+  avg_latency_ms: number;
+}
+
+export interface LLMHumanAgreementSummary {
+  llm_operation: string;
+  model: string;
+  prompt_version: string;
+  total_feedback: number;
+  agreed_count: number;
+  disagreed_count: number;
+  reverted_count: number;
+  agreement_rate_pct: number;
+  avg_agreed_confidence: number;
+  avg_disagreed_confidence: number;
+}
+
+export interface AITelemetrySummaryResponse {
+  window_days: number;
+  window_start: string;
+  window_end: string;
+  repo_id?: string | null;
+  llm_totals: AILlmTotals;
+  mcp_totals: AIMcpTotals;
+  budget_status: AIBudgetStatus;
+  open_waste_alerts_count: number;
+  daily_series: AIDailyPoint[];
+  llm_by_operation: LLMOperationBreakdown[];
+  mcp_by_target: MCPTargetBreakdown[];
+  human_agreement_summary: LLMHumanAgreementSummary[];
+  generated_at: string;
+}
+
+export interface AIWasteAlert {
+  id: string;
+  org_id: string;
+  repo_id?: string | null;
+  quarantine_record_id?: string | null;
+  detector_type: string;
+  severity: 'info' | 'warning' | 'critical' | string;
+  dedupe_key: string;
+  status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED' | string;
+  title: string;
+  summary: string;
+  recommended_action: string;
+  metadata: Record<string, unknown>;
+  acknowledged_by_user?: string | null;
+  acknowledged_at?: string | null;
+  resolved_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ListAIWasteAlertsResponse {
+  items: AIWasteAlert[];
+  has_more: boolean;
+  next_offset: number | null;
+}
+
+export interface ShadowROIMetrics {
+  shadow_runs_total: number;
+  shadow_runs_would_unblock: number;
+  shadow_would_unblock_rate_pct: number;
+  shadow_masked_known_failures: number;
+  shadow_skipped_would_count: number;
+  shadow_total_noise_saved: number;
+  shadow_drift_unevaluated_count: number;
+  stage2_drift_evaluated: boolean;
+  stage2_drift_note: string;
+  would_auto_quarantine_count: number;
+  would_auto_unquarantine_count: number;
+  auto_quarantines_activated: number;
+  auto_quarantines_reverted: number;
+  auto_unquarantines_completed: number;
+}
+
+export interface ShadowROIDailyPoint {
+  date: string;
+  shadow_runs_total: number;
+  shadow_runs_would_unblock: number;
+  shadow_masked_known_failures: number;
+  shadow_skipped_would_count: number;
+  shadow_drift_unevaluated_count: number;
+  auto_quarantines_activated: number;
+  auto_quarantines_reverted: number;
+  auto_unquarantines_completed: number;
+}
+
+export interface ShadowROIRepoRollup {
+  repo_id: string;
+  github_full_name: string;
+  shadow_mode_active: boolean;
+  autonomy_template: string;
+  autonomy_paused: boolean;
+  shadow_runs_total: number;
+  shadow_runs_would_unblock: number;
+  shadow_masked_known_failures: number;
+  shadow_skipped_would_count: number;
+  shadow_drift_unevaluated_count: number;
+  auto_quarantines_activated: number;
+  auto_quarantines_reverted: number;
+  auto_unquarantines_completed: number;
+}
+
+export interface ShadowROISummaryResponse {
+  window_days: number;
+  from_date: string;
+  to_date: string;
+  repo_id?: string | null;
+  summary: ShadowROIMetrics;
+  daily_series: ShadowROIDailyPoint[];
+  repo_rollups: ShadowROIRepoRollup[];
   generated_at: string;
 }

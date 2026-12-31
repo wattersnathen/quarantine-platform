@@ -40,7 +40,8 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page.getByTestId('effective-policy-panel')).toContainText('soft_fail');
     await expect(page.getByTestId('effective-policy-panel')).toContainText('platform_default');
 
-    // 3. Mint a CI API key and capture its one-time plaintext token
+    // 3. Mint a CI API key on the API Keys tab and capture its one-time plaintext token
+    await page.getByTestId('settings-tab-keys').click();
     await page.getByTestId('api-key-name-input').fill(`Playwright CI ${uniqueSuffix}`);
     await page.getByTestId('mint-api-key-btn').click();
     const keyBanner = page.getByTestId('minted-api-key-banner');
@@ -244,6 +245,7 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     // rejected with 403 Forbidden (Invariant #15), then inspect evidence + audit trail and approve
     // as a human user in the Approvals Inbox.
     await page.getByTestId('nav-item-settings').click();
+    await page.getByTestId('settings-tab-keys').click();
     await page.locator('#api-key-actor-select').selectOption('agent');
     await expect(
       page.getByLabel('quarantine:approve (human-only)'),
@@ -430,9 +432,131 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     await expect(page).toHaveURL(new RegExp(`/settings\\?repo_id=${createdRepo!.id}`));
     await expect(page.locator('#policy-repo-select')).toHaveValue(createdRepo!.id);
 
-    // Return to Analytics (keeping Assistant Drawer open across org switch to prove tenant reset!)
+    // 8g. Phase 7B Self-Serve Onboarding Wizard, Policy Provenance Editor, Integrations Manager,
+    // Agents & MCP Hub, and AI/MCP FinOps + Shadow ROI Telemetry Tabs E2E:
+    // Temporarily close the right-hand Assistant Drawer while interacting with right-column controls,
+    // then re-open it before Step 9 to keep testing live cross-org conversation reset.
+    await page.getByTestId('close-assistant-btn').click();
+    await expect(page.getByTestId('assistant-drawer')).toBeHidden();
+
+    // 1) Policy Provenance Editor: set org hard ceiling (hard_min_burn_in_runs=4), set repo burn_in_runs=2
+    //    and verify backend clamping disclosure + Pause Autonomy kill-switch toggle.
+    await page.getByTestId('policy-scope-org-btn').click();
+    await page.getByTestId('org-ceiling-hard_min_burn_in_runs').fill('4');
+    await page.getByTestId('save-org-policy-btn').click();
+    await expect(page.getByTestId('policy-editor-notice')).toContainText('Organization policy');
+
+    await page.getByTestId('policy-scope-repo-btn').click();
+    await page.getByTestId('policy-input-repo-burn_in_runs').fill('2');
+    await page.getByTestId('save-repo-policy-btn').click();
+    await expect(page.getByTestId('policy-clamped-banner')).toContainText('burn_in_runs');
+    await expect(page.getByTestId('effective-policy-panel')).toContainText('Clamped by Org Ceiling');
+
+    // Toggle Org Autonomy Kill-Switch Pause -> Resume
+    await page.getByTestId('toggle-org-autonomy-pause-btn').click();
+    await expect(page.getByTestId('org-summary')).toContainText('Autonomy Paused');
+    await page.getByTestId('toggle-org-autonomy-pause-btn').click();
+    await expect(page.getByTestId('org-summary')).not.toContainText('Autonomy Paused');
+
+    // 2) Onboarding Wizard: enable Shadow Mode on Step 1 -> verify org summary badge -> step through to Step 4
+    await page.getByTestId('settings-tab-onboarding').click();
+    await expect(page.getByTestId('onboarding-wizard')).toBeVisible();
+    await page.getByTestId('wizard-shadow-mode-toggle').check();
+    await page.getByTestId('wizard-save-step-1').click();
+    await expect(page.getByTestId('org-summary')).toContainText('Org Shadow Mode');
+    await expect(page.getByTestId('wizard-step-2-panel')).toBeVisible();
+    await page.getByTestId('wizard-continue-step-3').click();
+    await expect(page.getByTestId('wizard-step-3-panel')).toBeVisible();
+    await page.getByTestId('wizard-step-4-tab').click();
+    await expect(page.getByTestId('wizard-first-run-status')).toContainText('First run received', {
+      timeout: 10000,
+    });
+
+    // 3) Integrations Manager: bind Mode B GitHub App installation + save Mode A webhook with path_prefixes
+    await page.getByTestId('settings-tab-integrations').click();
+    await expect(page.getByTestId('integrations-manager')).toBeVisible();
+    await page.getByTestId('gh-install-id-input').fill('99112233');
+    await page.getByTestId('gh-install-login-input').fill('acme');
+    await page.getByTestId('bind-gh-installation-btn').click();
+    await expect(page.getByTestId('github-installations-list')).toContainText('#99112233');
+
+    await page.getByTestId('gh-webhook-tenant-input').fill('99112233');
+    await page.getByTestId('gh-webhook-secret-input').fill('super-secret-e2e-webhook-token-1234');
+    await page.getByTestId('gh-path-prefixes-input').fill('tests, apps/web/e2e');
+    await page.getByTestId('save-gh-integration-btn').click();
+    await expect(page.getByTestId('integrations-notice')).toContainText('GitHub webhook integration saved');
+
+    // 4) Agents & MCP Hub: register outbound HMAC agent webhook, verify one-time secret banner, rotate secret, then delete
+    await page.getByTestId('settings-tab-agents').click();
+    await expect(page.getByTestId('agent-mcp-hub')).toBeVisible();
+    await page.getByTestId('agent-webhook-name-input').fill(`Triage Bot ${uniqueSuffix}`);
+    await page
+      .getByTestId('agent-webhook-url-input')
+      .fill('https://agents.example.com/hooks/quarantine');
+    await page.getByTestId('create-agent-webhook-btn').click();
+    await expect(page.getByTestId('agent-webhook-secret-banner')).toBeVisible();
+    const initialWebhookSecret = (
+      await page.getByTestId('agent-webhook-secret-value').innerText()
+    ).trim();
+    expect(initialWebhookSecret.length).toBeGreaterThanOrEqual(16);
+    await expect(page.getByTestId('agent-webhooks-table')).toContainText(
+      `Triage Bot ${uniqueSuffix}`,
+    );
+
+    // Rotate signing secret and verify a fresh secret is returned
+    const whRow = page.getByTestId('agent-webhooks-table').locator('tr', {
+      hasText: `Triage Bot ${uniqueSuffix}`,
+    });
+    await whRow.getByRole('button', { name: 'Rotate' }).click();
+    await expect(page.getByTestId('agent-hub-notice')).toContainText('Rotated HMAC signing secret');
+    const rotatedWebhookSecret = (
+      await page.getByTestId('agent-webhook-secret-value').innerText()
+    ).trim();
+    expect(rotatedWebhookSecret).not.toBe(initialWebhookSecret);
+
+    // Register a second webhook to verify delete (204 No Content proxy path!) while keeping the first for Globex isolation check
+    await page.getByTestId('agent-webhook-name-input').fill(`Temp Bot ${uniqueSuffix}`);
+    await page
+      .getByTestId('agent-webhook-url-input')
+      .fill('https://agents.example.com/hooks/temp');
+    await page.getByTestId('create-agent-webhook-btn').click();
+    const tempRow = page.getByTestId('agent-webhooks-table').locator('tr', {
+      hasText: `Temp Bot ${uniqueSuffix}`,
+    });
+    await expect(tempRow).toBeVisible();
+    await tempRow.locator('[data-testid^="delete-agent-webhook-"]').click();
+    await expect(page.getByTestId('agent-hub-notice')).toContainText('Deleted agent webhook');
+    await expect(page.getByTestId('agent-webhooks-table')).not.toContainText(
+      `Temp Bot ${uniqueSuffix}`,
+    );
+    await expect(page.getByTestId('mcp-client-hub')).toContainText('/mcp');
+
+    // Verify Cmd+K navigation back to the initial default tab ('policy') updates the visible tab cleanly
+    await page.getByTestId('cmd-palette-trigger').click();
+    await expect(page.getByTestId('command-palette')).toBeVisible();
+    await page.getByTestId('cmd-palette-input').fill('Rules & Setup');
+    await page.getByTestId('command-palette').getByRole('option', { name: /Rules & Setup/ }).click();
+    await expect(page.getByTestId('policy-provenance-editor')).toBeVisible();
+
+    // 5) Analytics: inspect AI & MCP FinOps Telemetry (verifying live /mcp calls from Step 8d/8e!)
+    //    and Shadow Mode & Autonomy ROI tab (verifying repo Shadow Mode active).
     await page.getByTestId('nav-item-analytics').click();
     await expect(page.getByTestId('analytics-dashboard')).toBeVisible();
+    await page.getByTestId('analytics-tab-ai-finops').click();
+    await expect(page.getByTestId('ai-finops-telemetry-tab')).toBeVisible();
+    await expect(page.getByTestId('ai-mcp-targets-table')).toContainText('propose_quarantine');
+    await expect(page.getByTestId('ai-budget-guardrails')).toContainText('Monthly LLM Token Budget');
+
+    await page.getByTestId('analytics-tab-shadow-roi').click();
+    await expect(page.getByTestId('shadow-roi-tab')).toBeVisible();
+    await expect(page.getByTestId('shadow-repo-rollups-table')).toContainText(repoName);
+    await expect(page.getByTestId('shadow-repo-rollups-table')).toContainText('Shadow');
+
+    // Return to CI & Team Health tab and re-open Assistant Drawer before Step 9 org-switch check!
+    await page.getByTestId('analytics-tab-overview').click();
+    await expect(page.getByTestId('kpi-ci-unblocked-count')).toHaveText('2');
+    await page.getByTestId('open-assistant-btn').click();
+    await expect(page.getByTestId('assistant-drawer')).toBeVisible();
 
     // 9. Multi-tenant Org Switcher: switch to Globex Corp -> zero Acme records, approvals, analytics, drift incidents, or Assistant Drawer history leak (RLS verified)
     const switcher = page.getByTestId('org-switcher');
@@ -484,14 +608,51 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
 
     await page.getByTestId('nav-item-settings').click();
     await expect(page.getByTestId('org-summary')).toContainText('Globex Corp');
+    await expect(page.getByTestId('org-summary')).not.toContainText('Org Shadow Mode');
+
+    // Verify Globex Corp cross-tenant isolation across Integrations, Agents & MCP, and API Keys tabs
+    // Deterministically await post-fetch loaded/empty states before asserting absence!
+    await page.getByTestId('settings-tab-integrations').click();
+    await expect(page.getByTestId('integrations-manager')).toHaveAttribute('data-loaded', 'true', {
+      timeout: 10000,
+    });
+    await expect(page.getByTestId('integrations-manager')).toContainText(
+      'No GitHub App installations bound yet.',
+    );
+    await expect(page.getByTestId('integrations-manager')).not.toContainText('#99112233');
+
+    await page.getByTestId('settings-tab-agents').click();
+    await expect(page.getByTestId('agent-mcp-hub')).toContainText(
+      'No outbound agent webhooks yet',
+      { timeout: 10000 },
+    );
+    await expect(page.getByTestId('agent-mcp-hub')).not.toContainText(`Triage Bot ${uniqueSuffix}`);
+
+    await page.getByTestId('settings-tab-keys').click();
+    await expect(page.getByTestId('api-keys-table')).toContainText('No API keys minted yet.', {
+      timeout: 10000,
+    });
     await expect(page.getByTestId('api-keys-table')).not.toContainText(`Playwright CI ${uniqueSuffix}`);
 
+    // Also verify Globex Corp AI FinOps & Shadow ROI tabs leak zero Acme telemetry
+    await page.getByTestId('nav-item-analytics').click();
+    await page.getByTestId('analytics-tab-ai-finops').click();
+    await expect(page.getByTestId('ai-kpi-mcp-calls')).toHaveText('0', { timeout: 10000 });
+    await page.getByTestId('analytics-tab-shadow-roi').click();
+    await expect(page.getByTestId('shadow-repo-rollups-table')).toContainText(
+      'No repositories registered in this organization yet.',
+      { timeout: 10000 },
+    );
+    await expect(page.getByTestId('shadow-repo-rollups-table')).not.toContainText(repoName);
+
     // 10. Switch back to Acme Engineering and revoke the minted API key
+    await page.getByTestId('nav-item-settings').click();
     const acmeOption = await switcher.locator('option', { hasText: 'Acme Engineering' }).getAttribute('value');
     expect(acmeOption).toBeTruthy();
     await switcher.selectOption(acmeOption!);
     await expect(page.getByTestId('org-summary')).toContainText('Acme Engineering');
 
+    await page.getByTestId('settings-tab-keys').click();
     const keyRow = page.getByTestId('api-keys-table').locator('tr', {
       hasText: `Playwright CI ${uniqueSuffix}`,
     });

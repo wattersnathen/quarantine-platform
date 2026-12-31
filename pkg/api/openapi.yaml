@@ -2208,6 +2208,9 @@ components:
         plan_limits:
           type: object
           additionalProperties: true
+        policy_revision:
+          type: string
+          description: Deterministic revision tag for optimistic concurrency (If-Match on PUT /orgs/current/policy)
         created_at:
           type: string
           format: date-time
@@ -2291,6 +2294,9 @@ components:
         policy_config:
           type: object
           additionalProperties: true
+        policy_revision:
+          type: string
+          description: Deterministic revision tag for optimistic concurrency (If-Match on PUT /repos/{id}/policy)
         created_at:
           type: string
           format: date-time
@@ -3851,6 +3857,9 @@ components:
           properties:
             budget:
               $ref: "#/components/schemas/BudgetUtilization"
+            policy_revision:
+              type: string
+              description: Deterministic revision tag for optimistic concurrency (If-Match on PUT /repos/{id}/policy)
             quarantine_yaml_sha:
               type: string
             quarantine_yaml_synced_at:
