@@ -137,7 +137,7 @@ type FlakeRadarItem struct {
 	TotalRuns              int32      `json:"total_runs"`
 	FailedRuns             int32      `json:"failed_runs"`
 	FlakyPasses            int32      `json:"flaky_passes"`
-	TotalRetries           int32      `json:"total_retries"`
+	TotalRetries           int64      `json:"total_retries"`
 	DistinctFailingPRs     int32      `json:"distinct_failing_prs"`
 	FailRatePct            float64    `json:"fail_rate_pct"`
 	FlakeRatePct           float64    `json:"flake_rate_pct"`

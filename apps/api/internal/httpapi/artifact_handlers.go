@@ -75,5 +75,6 @@ func (h *handler) handleGetArtifactContent(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.Header().Add("Vary", "Authorization")
 	writeJSON(w, http.StatusOK, resp)
 }

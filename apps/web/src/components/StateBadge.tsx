@@ -157,6 +157,43 @@ export function formatSLACountdown(slaDueAt: string | null): {
 }
 
 /**
+ * Active quarantine states matching IsActiveQuarantineState in
+ * apps/api/internal/quarantine/state_machine.go (explicitly excludes REGRESSION_ESCALATED,
+ * PROPOSED_QUARANTINE, HEALTHY, and RETIRED).
+ */
+const ACTIVE_QUARANTINE_STATES: ReadonlySet<SpecState> = new Set<SpecState>([
+  'QUARANTINED',
+  'DRIFT_DETECTED',
+  'DIAGNOSING',
+  'CANDIDATE_RECOVERY',
+  'PROPOSED_UNQUARANTINE',
+]);
+
+/**
+ * Matches ValidateRevertTransition in apps/api/internal/quarantine/state_machine.go so 1-Click
+ * Undo controls only appear when the server will accept POST /api/v1/quarantines/{id}/revert.
+ */
+export function isReversibleAutonomyRecord(
+  rec:
+    | {
+        status: SpecState;
+        autonomy_origin?: string;
+        reverted_at?: string | null;
+        resolved_at?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!rec) return false;
+  return (
+    rec.autonomy_origin === 'policy_engine' &&
+    !rec.reverted_at &&
+    !rec.resolved_at &&
+    ACTIVE_QUARANTINE_STATES.has(rec.status)
+  );
+}
+
+/**
  * Valid next-state targets matching apps/api/internal/quarantine/state_machine.go.
  * All mutations still validate authoritatively on the Go backend (Invariant #8).
  */

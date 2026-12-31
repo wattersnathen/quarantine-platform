@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -192,6 +193,32 @@ func TestSlice7C_FlakeRadar_RankingAndCrossTenantRLSIsolation(t *testing.T) {
 		},
 	})
 
+	// Interrupted outcome + 64-bit retry_count sum (> math.MaxInt32) must appear on Radar without overflow.
+	ingest(keyA, repoA, 106, []map[string]any{
+		{
+			"suite":         "web-e2e",
+			"file_path":     "tests/interrupted.spec.ts",
+			"test_title":    "aborted worker run",
+			"variant":       "chromium",
+			"raw_outcome":   "interrupted",
+			"error_type":    "InterruptedError",
+			"error_message": "worker killed",
+			"duration_ms":   1200,
+			"retry_count":   2000000000,
+		},
+	})
+	ingest(keyA, repoA, 107, []map[string]any{
+		{
+			"suite":       "web-e2e",
+			"file_path":   "tests/interrupted.spec.ts",
+			"test_title":  "aborted worker run",
+			"variant":     "chromium",
+			"raw_outcome": "passed",
+			"duration_ms": 500,
+			"retry_count": 1000000000,
+		},
+	})
+
 	// Org B ingests a noisy spec that must NEVER appear in Org A's Flake Radar.
 	ingest(keyB, repoB, 201, []map[string]any{
 		{
@@ -221,7 +248,7 @@ func TestSlice7C_FlakeRadar_RankingAndCrossTenantRLSIsolation(t *testing.T) {
 			TotalRuns          int32     `json:"total_runs"`
 			FailedRuns         int32     `json:"failed_runs"`
 			FlakyPasses        int32     `json:"flaky_passes"`
-			TotalRetries       int32     `json:"total_retries"`
+			TotalRetries       int64     `json:"total_retries"`
 			DistinctFailingPRs int32     `json:"distinct_failing_prs"`
 			FailRatePct        float64   `json:"fail_rate_pct"`
 			FlakeRatePct       float64   `json:"flake_rate_pct"`
@@ -235,8 +262,8 @@ func TestSlice7C_FlakeRadar_RankingAndCrossTenantRLSIsolation(t *testing.T) {
 	if radar.WindowDays != 14 {
 		t.Fatalf("expected window_days=14, got %d", radar.WindowDays)
 	}
-	if len(radar.Items) != 1 {
-		t.Fatalf("expected exactly 1 noisy HEALTHY spec in Org A flake radar (excluding clean, quarantined, and Org B), got %d: %s", len(radar.Items), string(body))
+	if len(radar.Items) != 2 {
+		t.Fatalf("expected 2 noisy HEALTHY specs (checkout + interrupted, excluding clean, quarantined, wildcard, and Org B), got %d: %s", len(radar.Items), string(body))
 	}
 	item := radar.Items[0]
 	if item.CanonicalName != "completes payment" || item.CurrentState != "HEALTHY" {
@@ -250,6 +277,11 @@ func TestSlice7C_FlakeRadar_RankingAndCrossTenantRLSIsolation(t *testing.T) {
 	}
 	if item.LatestErrorType != "TimeoutError" {
 		t.Fatalf("expected latest_error_type=TimeoutError, got %q", item.LatestErrorType)
+	}
+
+	interruptedItem := radar.Items[1]
+	if interruptedItem.CanonicalName != "aborted worker run" || interruptedItem.FailedRuns != 1 || interruptedItem.FlakyPasses != 1 || interruptedItem.TotalRetries != 3000000000 || interruptedItem.DistinctFailingPRs != 2 {
+		t.Fatalf("unexpected interrupted/bigint radar item: %+v", interruptedItem)
 	}
 
 	// Negative cross-tenant RLS test: Org B filtering by Org A's repo_id must see zero rows.
@@ -347,6 +379,9 @@ func TestSlice7C_ArtifactContentPreview_AllowlistTruncationAndCrossTenantIsolati
 	mdID := uploadArtifact("error-context", "error-context.md", "text/markdown", []byte(mdContent))
 	largePayload := []byte(strings.Repeat("A", 140*1024))
 	largeID := uploadArtifact("large-log", "console.txt", "text/plain", largePayload)
+	// Invalid UTF-8 payload at exact 128 KiB boundary whose U+FFFD expansion would exceed 128 KiB.
+	invalidUTF8Payload := bytes.Repeat([]byte{0xff, 'A'}, 64*1024)
+	invalidUTF8ID := uploadArtifact("invalid-utf8", "invalid-utf8.txt", "text/plain", invalidUTF8Payload)
 	pngID := uploadArtifact("screenshot", "failure.png", "image/png", []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
 
 	// 1. Markdown preview succeeds in Org A.
@@ -367,6 +402,9 @@ func TestSlice7C_ArtifactContentPreview_AllowlistTruncationAndCrossTenantIsolati
 	resp, body := getContent(srv, keyA, mdID)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for error-context.md preview, got %d: %s", resp.StatusCode, string(body))
+	}
+	if varyVals := strings.Join(resp.Header.Values("Vary"), ", "); !strings.Contains(varyVals, "Authorization") {
+		t.Fatalf("expected Vary header to include Authorization, got %q", varyVals)
 	}
 	var mdResp struct {
 		ArtifactID  uuid.UUID `json:"artifact_id"`
@@ -396,6 +434,23 @@ func TestSlice7C_ArtifactContentPreview_AllowlistTruncationAndCrossTenantIsolati
 	}
 	if !largeOut.Truncated || len(largeOut.Content) != 128*1024 {
 		t.Fatalf("expected truncated=true and len=131072, got truncated=%v len=%d", largeOut.Truncated, len(largeOut.Content))
+	}
+
+	// 2b. Invalid UTF-8 expansion must stay <= 128 KiB, valid UTF-8, and set truncated=true.
+	invResp, invBody := getContent(srv, keyA, invalidUTF8ID)
+	if invResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for invalid-utf8 preview, got %d: %s", invResp.StatusCode, string(invBody))
+	}
+	var invOut struct {
+		Content   string `json:"content"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(invBody, &invOut); err != nil {
+		t.Fatalf("decode invalid-utf8 content: %v", err)
+	}
+	if !invOut.Truncated || len(invOut.Content) > 128*1024 || !utf8.ValidString(invOut.Content) {
+		t.Fatalf("expected truncated=true, valid UTF-8, len<=131072; got truncated=%v len=%d valid=%v",
+			invOut.Truncated, len(invOut.Content), utf8.ValidString(invOut.Content))
 	}
 
 	// 3. Binary image MIME type is rejected with 415 Unsupported Media Type.

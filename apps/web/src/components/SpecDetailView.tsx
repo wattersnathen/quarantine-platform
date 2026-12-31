@@ -26,6 +26,7 @@ import { LifecycleStepper } from '@/components/LifecycleStepper';
 import {
   allowedNextStates,
   formatSLACountdown,
+  isReversibleAutonomyRecord,
   ModeBadge,
   OutcomeDot,
   StateBadge,
@@ -94,20 +95,45 @@ export function SpecDetailView({ specId }: { specId: string }) {
   const reruns: RerunJobSummary[] = rerunsData?.items ?? [];
   const hasActiveRerun = reruns.some((r) => isRerunActive(r.status));
 
-  // When a previously active rerun transitions to a terminal state during auto-polling,
-  // refresh spec-detail and list caches so LifecycleStepper and audit events never stay stale.
+  // Refresh spec-detail and list caches whenever any tracked rerun reaches a terminal state —
+  // including fast reruns that complete before the tracker ever observes them in an active state.
   const prevActiveRerunIdsRef = useRef<Set<string>>(new Set());
+  const triggeredRerunIdsRef = useRef<Set<string>>(new Set());
+  const refreshedTerminalKeysRef = useRef<Set<string>>(new Set());
+  const activeRecordUpdatedAt = data?.active_quarantine?.updated_at ?? null;
+
   useEffect(() => {
     const currentActive = new Set(reruns.filter((r) => isRerunActive(r.status)).map((r) => r.id));
-    let completedAny = false;
+    const recordUpdatedMs = activeRecordUpdatedAt ? Date.parse(activeRecordUpdatedAt) : Number.NaN;
+    let shouldRefresh = false;
+
     for (const prevId of prevActiveRerunIdsRef.current) {
       if (!currentActive.has(prevId)) {
-        completedAny = true;
+        shouldRefresh = true;
         break;
       }
     }
+
+    for (const job of reruns) {
+      if (isRerunActive(job.status)) continue;
+      const terminalKey = `${job.id}:${job.status}`;
+      if (refreshedTerminalKeysRef.current.has(terminalKey)) continue;
+
+      const wasTriggeredHere = triggeredRerunIdsRef.current.has(job.id);
+      const jobTimeStr = job.completed_at ?? job.updated_at ?? null;
+      const jobTimeMs = jobTimeStr ? Date.parse(jobTimeStr) : Number.NaN;
+      const newerThanDetail =
+        !Number.isNaN(jobTimeMs) && !Number.isNaN(recordUpdatedMs) && jobTimeMs > recordUpdatedMs;
+
+      if (wasTriggeredHere || newerThanDetail) {
+        refreshedTerminalKeysRef.current.add(terminalKey);
+        triggeredRerunIdsRef.current.delete(job.id);
+        shouldRefresh = true;
+      }
+    }
+
     prevActiveRerunIdsRef.current = currentActive;
-    if (completedAny) {
+    if (shouldRefresh) {
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ['spec-detail', specId] }),
         queryClient.invalidateQueries({ queryKey: ['quarantines'] }),
@@ -116,7 +142,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
         queryClient.invalidateQueries({ queryKey: ['flake-radar'] }),
       ]);
     }
-  }, [reruns, queryClient, specId]);
+  }, [reruns, activeRecordUpdatedAt, queryClient, specId]);
 
   const invalidateSpecViews = async () => {
     await Promise.all([
@@ -166,6 +192,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
         trigger_reason: `Manual ${rerunMode} triggered from Spec Detail`,
       }),
     onSuccess: async (job) => {
+      triggeredRerunIdsRef.current.add(job.id);
       setMutationError(null);
       setMutationSuccess(
         `Queued ${job.mode} rerun (${job.target_iterations} iteration${job.target_iterations === 1 ? '' : 's'}) — live progress tracker is polling automatically.`,
@@ -302,11 +329,7 @@ export function SpecDetailView({ specId }: { specId: string }) {
     (selectedRunId ? runs.find((r) => r.id === selectedRunId) : null) ?? runs[0] ?? null;
   const sla = formatSLACountdown(activeQ?.sla_due_at ?? null);
   const nextStates = activeQ ? allowedNextStates(activeQ.status) : [];
-  const isReversibleAuto =
-    activeQ != null &&
-    activeQ.autonomy_origin === 'policy_engine' &&
-    !activeQ.reverted_at &&
-    !activeQ.resolved_at;
+  const isReversibleAuto = isReversibleAutonomyRecord(activeQ);
 
   const copyTestKey = async () => {
     try {
@@ -328,7 +351,8 @@ export function SpecDetailView({ specId }: { specId: string }) {
     activeQ != null &&
     (activeQ.status === 'QUARANTINED' ||
       activeQ.status === 'DRIFT_DETECTED' ||
-      activeQ.status === 'DIAGNOSING');
+      activeQ.status === 'DIAGNOSING' ||
+      activeQ.status === 'REGRESSION_ESCALATED');
 
   return (
     <div className="space-y-6">

@@ -124,7 +124,7 @@ export function defaultStateGuidance(
       };
     case 'RETIRED':
       return {
-        why: 'Spec was not observed on the default branch past the stale-spec threshold.',
+        why: 'Spec has been retired (archived manually or by the stale-spec sweep) and is no longer actively quarantined.',
         nextAction: 'History is preserved; ingesting a new run automatically restores it to HEALTHY.',
       };
   }
@@ -309,7 +309,7 @@ export function LifecycleStepper({
           >
             <Archive className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
             <span>
-              <strong className="font-semibold text-ink">RETIRED (Terminal)</strong> — Stale spec
+              <strong className="font-semibold text-ink">RETIRED (Terminal)</strong> — Spec
               archived with full audit history preserved.
             </span>
           </div>

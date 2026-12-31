@@ -5190,6 +5190,7 @@ components:
           type: integer
         total_retries:
           type: integer
+          format: int64
         distinct_failing_prs:
           type: integer
         fail_rate_pct:

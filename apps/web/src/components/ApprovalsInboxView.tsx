@@ -26,7 +26,7 @@ import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { LifecycleStepper } from '@/components/LifecycleStepper';
-import { ModeBadge, StateBadge } from '@/components/StateBadge';
+import { isReversibleAutonomyRecord, ModeBadge, StateBadge } from '@/components/StateBadge';
 import { Badge, Button, EmptyState, Kbd, PageHeader, Panel, PanelBody, PanelHeader } from '@/components/ui';
 import { platformAPI, PlatformAPIError } from '@/lib/api-client';
 import type {
@@ -682,9 +682,7 @@ export function ApprovalsInboxView({
 
   const reversibleAutoRecords = useMemo(() => {
     const all = activeAutoQuarantinesData?.items ?? [];
-    return all.filter(
-      (rec) => rec.autonomy_origin === 'policy_engine' && !rec.reverted_at && !rec.resolved_at,
-    );
+    return all.filter((rec) => isReversibleAutonomyRecord(rec));
   }, [activeAutoQuarantinesData?.items]);
 
   const {
@@ -880,18 +878,33 @@ export function ApprovalsInboxView({
   });
 
   const revertMutation = useMutation({
-    mutationFn: (vars: { recordId: string; canonicalName: string }) =>
+    mutationFn: (vars: {
+      recordId: string;
+      canonicalName: string;
+      originApprovalId: string | null;
+      originFilterKey: string;
+    }) =>
       platformAPI.revertQuarantine(vars.recordId, {
         reason: 'Reverted via Approvals Inbox 1-click Undo',
         surface: 'web',
       }),
     onSuccess: async (res, vars) => {
-      setActionError(null);
-      setActionSuccess(
-        `Reverted automated quarantine for ${vars.canonicalName} back to ${res.detail.status}. Re-proposal cooldown active.`,
-      );
+      queryClient.setQueryData(['quarantine-detail', vars.recordId], res.detail);
+      const stillViewingOrigin =
+        currentViewRef.current.activeApprovalId === vars.originApprovalId &&
+        currentViewRef.current.filterKey === vars.originFilterKey;
+      if (stillViewingOrigin) {
+        setActionError(null);
+        setActionSuccess(
+          `Reverted automated quarantine for ${vars.canonicalName} back to ${res.detail.status}. Re-proposal cooldown active.`,
+        );
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['quarantines'] }),
+        queryClient.invalidateQueries({ queryKey: ['quarantine-detail', vars.recordId] }),
+        queryClient.invalidateQueries({
+          queryKey: ['quarantine-detail', 'fallback', vars.recordId],
+        }),
         queryClient.invalidateQueries({ queryKey: ['approvals'] }),
         queryClient.invalidateQueries({ queryKey: ['specs'] }),
         queryClient.invalidateQueries({ queryKey: ['spec-detail'] }),
@@ -900,12 +913,22 @@ export function ApprovalsInboxView({
       ]);
     },
     onError: async (err, vars) => {
-      setActionSuccess(null);
-      setActionError(err instanceof Error ? err.message : 'Failed to revert automated quarantine');
+      const stillViewingOrigin =
+        currentViewRef.current.activeApprovalId === vars.originApprovalId &&
+        currentViewRef.current.filterKey === vars.originFilterKey;
+      if (stillViewingOrigin) {
+        setActionSuccess(null);
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to revert automated quarantine',
+        );
+      }
       if (err instanceof PlatformAPIError && err.status === 409) {
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ['quarantines'] }),
           queryClient.invalidateQueries({ queryKey: ['quarantine-detail', vars.recordId] }),
+          queryClient.invalidateQueries({
+            queryKey: ['quarantine-detail', 'fallback', vars.recordId],
+          }),
           queryClient.invalidateQueries({ queryKey: ['approvals'] }),
           queryClient.invalidateQueries({ queryKey: ['specs'] }),
           queryClient.invalidateQueries({ queryKey: ['flake-radar'] }),
@@ -951,19 +974,34 @@ export function ApprovalsInboxView({
   const isPendingAndActionable =
     activeApproval?.decision === 'PENDING' && !(activeExpiry?.expired ?? false);
 
-  // Keyboard triage: j/k moves list selection, a approves, r rejects (when focus is outside inputs and no overlay is open).
+  const isExplicitlySelected =
+    selectedApprovalId !== null &&
+    activeApproval !== null &&
+    selectedApprovalId === activeApproval.id;
+
+  // Keyboard triage: j/k explicitly selects & moves through the list (including single-row lists),
+  // while a/r approve/reject ONLY when the active proposal was explicitly selected by the reviewer
+  // (preventing a background refetch or post-decision fallback from silently shifting targets).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat) return;
       if (hasOpenOverlay() || isEditableElement(e.target)) return;
 
-      if ((e.key === 'j' || e.key === 'k') && approvals.length > 1) {
-        const curIdx = approvals.findIndex((a) => a.id === activeApprovalId);
+      if ((e.key === 'j' || e.key === 'k') && approvals.length > 0) {
+        const explicitIdx =
+          selectedApprovalId !== null
+            ? approvals.findIndex((a) => a.id === selectedApprovalId)
+            : -1;
+        if (explicitIdx < 0) {
+          e.preventDefault();
+          handleSelectApproval(approvals[0].id);
+          return;
+        }
         const nextIdx =
           e.key === 'j'
-            ? Math.min(approvals.length - 1, curIdx < 0 ? 0 : curIdx + 1)
-            : Math.max(0, curIdx < 0 ? 0 : curIdx - 1);
-        if (nextIdx !== curIdx && approvals[nextIdx]) {
+            ? Math.min(approvals.length - 1, explicitIdx + 1)
+            : Math.max(0, explicitIdx - 1);
+        if (nextIdx !== explicitIdx && approvals[nextIdx]) {
           e.preventDefault();
           handleSelectApproval(approvals[nextIdx].id);
         }
@@ -973,6 +1011,7 @@ export function ApprovalsInboxView({
       if (
         (e.key === 'a' || e.key === 'r') &&
         !isInteractiveControl(e.target) &&
+        isExplicitlySelected &&
         activeApproval &&
         isPendingAndActionable &&
         !decideMutation.isPending
@@ -996,7 +1035,8 @@ export function ApprovalsInboxView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     approvals,
-    activeApprovalId,
+    selectedApprovalId,
+    isExplicitlySelected,
     activeApproval,
     isPendingAndActionable,
     decideMutation,
@@ -1090,6 +1130,8 @@ export function ApprovalsInboxView({
                     revertMutation.mutate({
                       recordId: rec.id,
                       canonicalName: rec.canonical_name,
+                      originApprovalId: activeApprovalId,
+                      originFilterKey: filterKey,
                     })
                   }
                 >

@@ -374,6 +374,10 @@ export function SpecsList() {
               <div className="p-10 text-center text-sm text-ink-muted">
                 Scanning CI history for noisy healthy specs...
               </div>
+            ) : radarError && radarItems.length === 0 ? (
+              <div className="p-10 text-center text-sm text-ink-muted">
+                Unable to load Flake Radar right now. See error details above.
+              </div>
             ) : radarItems.length === 0 ? (
               <div className="p-5">
                 <EmptyState

@@ -458,29 +458,30 @@ func (s *Service) GetArtifactContent(ctx context.Context, artifactID uuid.UUID) 
 		return ArtifactContentResponse{}, fmt.Errorf("%w: read body", ErrArtifactUpstreamFailed)
 	}
 
-	truncated := false
-	if len(raw) > MaxArtifactPreviewBytes {
-		truncated = true
+	truncated := len(raw) > MaxArtifactPreviewBytes
+	if truncated {
 		raw = raw[:MaxArtifactPreviewBytes]
-		// Trim trailing incomplete UTF-8 multi-byte rune if truncation split one.
-		for len(raw) > 0 && !utf8.Valid(raw) {
-			if len(raw) > 4 && utf8.Valid(raw[:len(raw)-1]) {
-				raw = raw[:len(raw)-1]
-				break
-			}
-			// Only walk back up to 3 continuation bytes.
-			trimmed := false
-			for back := 1; back <= 3 && back <= len(raw); back++ {
-				if utf8.Valid(raw[:len(raw)-back]) {
-					raw = raw[:len(raw)-back]
-					trimmed = true
-					break
-				}
-			}
-			if !trimmed {
-				break
-			}
+		// Drop any incomplete trailing multi-byte UTF-8 sequence split at the 128 KiB cap
+		// so UTF-8 repair does not emit a synthetic replacement character at the boundary.
+		pos := len(raw) - 1
+		for pos >= 0 && len(raw)-pos <= 3 && !utf8.RuneStart(raw[pos]) {
+			pos--
 		}
+		if pos >= 0 && len(raw)-pos <= 4 && utf8.RuneStart(raw[pos]) && !utf8.FullRune(raw[pos:]) {
+			raw = raw[:pos]
+		}
+	}
+
+	// Repair invalid UTF-8 BEFORE enforcing the final rune-safe 128 KiB byte cap, since
+	// single invalid bytes expand to 3-byte U+FFFD replacement runes.
+	repaired := strings.ToValidUTF8(string(raw), "\uFFFD")
+	if len(repaired) > MaxArtifactPreviewBytes {
+		truncated = true
+		cut := MaxArtifactPreviewBytes
+		for cut > 0 && !utf8.RuneStart(repaired[cut]) {
+			cut--
+		}
+		repaired = repaired[:cut]
 	}
 
 	return ArtifactContentResponse{
@@ -489,7 +490,7 @@ func (s *Service) GetArtifactContent(ctx context.Context, artifactID uuid.UUID) 
 		Filename:    art.Filename,
 		ContentType: art.ContentType,
 		SizeBytes:   art.SizeBytes,
-		Content:     strings.ToValidUTF8(string(raw), "\uFFFD"),
+		Content:     repaired,
 		Truncated:   truncated,
 	}, nil
 }

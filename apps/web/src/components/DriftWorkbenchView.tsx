@@ -1212,7 +1212,8 @@ export function DriftWorkbenchView({
                         <p className="text-xs text-ink-secondary">
                           Moves to <strong className="text-ink">CANDIDATE_RECOVERY</strong>.
                           Automatically starts Burn-In when the PR merges to the default branch (if
-                          GitHub merge automation is enabled), or immediately if already merged.
+                          GitHub merge automation is enabled); for an already-merged PR, check the
+                          box below to trigger Burn-In immediately.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">

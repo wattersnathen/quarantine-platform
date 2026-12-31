@@ -14,7 +14,12 @@ import {
 import Link from 'next/link';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { formatSLACountdown, ModeBadge, StateBadge } from '@/components/StateBadge';
+import {
+  formatSLACountdown,
+  isReversibleAutonomyRecord,
+  ModeBadge,
+  StateBadge,
+} from '@/components/StateBadge';
 import { Badge, Button, EmptyState, MetricTile, PageHeader, Panel } from '@/components/ui';
 import { platformAPI, PlatformAPIError } from '@/lib/api-client';
 import type { EnforcementMode, QuarantineDetail, SpecState } from '@/lib/types';
@@ -42,6 +47,12 @@ export function QuarantineQueue() {
   const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  const filterKey = `${selectedRepo}|${selectedState}|${selectedTeam}|${activeOnly}`;
+  const currentFilterRef = useRef(filterKey);
+  useEffect(() => {
+    currentFilterRef.current = filterKey;
+  }, [filterKey]);
 
   const modalDialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -140,21 +151,30 @@ export function QuarantineQueue() {
   });
 
   const revertMutation = useMutation({
-    mutationFn: ({ id }: { id: string; canonicalName: string }) =>
+    mutationFn: ({ id }: { id: string; canonicalName: string; originFilterKey: string }) =>
       platformAPI.revertQuarantine(id, {
         reason: 'Reverted automated quarantine from Quarantine Queue',
         surface: 'web',
       }),
     onSuccess: async (res, vars) => {
-      setActionError(null);
-      setActionSuccess(
-        `Reverted ${vars.canonicalName} back to ${res.detail.status}. Re-proposal cooldown active.`,
-      );
+      if (currentFilterRef.current === vars.originFilterKey) {
+        setActionError(null);
+        setActionSuccess(
+          `Reverted ${vars.canonicalName} back to ${res.detail.status}. Re-proposal cooldown active.`,
+        );
+      }
       await invalidateAll();
     },
-    onError: (err) => {
-      setActionSuccess(null);
-      setActionError(err instanceof Error ? err.message : 'Failed to revert automated quarantine');
+    onError: async (err, vars) => {
+      if (currentFilterRef.current === vars.originFilterKey) {
+        setActionSuccess(null);
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to revert automated quarantine',
+        );
+      }
+      if (err instanceof PlatformAPIError && err.status === 409) {
+        await invalidateAll();
+      }
     },
   });
 
@@ -283,8 +303,11 @@ export function QuarantineQueue() {
       const team = (item.owner_team || item.owner_handle || '').trim();
       if (team) set.add(team);
     }
+    if (selectedTeam && selectedTeam !== '__unassigned__') {
+      set.add(selectedTeam);
+    }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [quarantinesData?.items]);
+  }, [quarantinesData?.items, selectedTeam]);
 
   const items = useMemo(() => {
     const raw = quarantinesData?.items ?? [];
@@ -409,7 +432,10 @@ export function QuarantineQueue() {
         <select
           aria-label="Filter by repository"
           value={selectedRepo}
-          onChange={(e) => setSelectedRepo(e.target.value)}
+          onChange={(e) => {
+            setSelectedRepo(e.target.value);
+            setSelectedTeam('');
+          }}
           className="h-8 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
         >
           <option value="">All repositories</option>
@@ -423,7 +449,10 @@ export function QuarantineQueue() {
         <select
           aria-label="Filter by state"
           value={selectedState}
-          onChange={(e) => setSelectedState(e.target.value)}
+          onChange={(e) => {
+            setSelectedState(e.target.value);
+            setSelectedTeam('');
+          }}
           className="h-8 rounded-md border border-hairline bg-surface px-2.5 text-xs text-ink"
         >
           {FILTER_STATES.map((st) => (
@@ -453,7 +482,10 @@ export function QuarantineQueue() {
           <input
             type="checkbox"
             checked={activeOnly}
-            onChange={(e) => setActiveOnly(e.target.checked)}
+            onChange={(e) => {
+              setActiveOnly(e.target.checked);
+              setSelectedTeam('');
+            }}
             className="rounded border-strong"
           />
           Active only
@@ -528,10 +560,7 @@ export function QuarantineQueue() {
                 {items.map((item) => {
                   const sla = formatSLACountdown(item.sla_due_at);
                   const isDrift = item.status === 'DRIFT_DETECTED';
-                  const isAutoReversible =
-                    item.autonomy_origin === 'policy_engine' &&
-                    !item.reverted_at &&
-                    !item.resolved_at;
+                  const isAutoReversible = isReversibleAutonomyRecord(item);
                   return (
                     <tr
                       key={item.id}
@@ -676,6 +705,7 @@ export function QuarantineQueue() {
                                 revertMutation.mutate({
                                   id: item.id,
                                   canonicalName: item.canonical_name,
+                                  originFilterKey: filterKey,
                                 })
                               }
                             >

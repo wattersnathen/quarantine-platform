@@ -439,7 +439,10 @@ export function ArtifactLinkList({
 
   artifacts.forEach((art, idx) => {
     const label = artifactLabel(art, idx);
-    if (inlinePreview && isImageArtifact(art, label)) {
+    const hasUsableImageSource =
+      Boolean(typeof art.artifact_id === 'string' && art.artifact_id.trim()) ||
+      Boolean(safeExternalUrl(art.url ?? art.path, false));
+    if (inlinePreview && isImageArtifact(art, label) && hasUsableImageSource) {
       images.push({ art, idx, label });
     } else if (inlinePreview && isTextPreviewArtifact(art, label) && art.artifact_id) {
       texts.push({ art, idx, label });

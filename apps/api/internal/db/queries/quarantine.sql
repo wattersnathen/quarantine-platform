@@ -614,11 +614,11 @@ SELECT
     ts.repropose_cooldown_until,
     ts.last_seen_at,
     COUNT(trr.id)::int AS total_runs,
-    COUNT(trr.id) FILTER (WHERE trr.raw_outcome IN ('failed', 'timed_out'))::int AS failed_runs,
+    COUNT(trr.id) FILTER (WHERE trr.raw_outcome IN ('failed', 'timed_out', 'interrupted'))::int AS failed_runs,
     COUNT(trr.id) FILTER (WHERE trr.raw_outcome = 'flaky' OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))::int AS flaky_passes,
-    COALESCE(SUM(trr.retry_count), 0)::int AS total_retries,
+    COALESCE(SUM(trr.retry_count), 0)::bigint AS total_retries,
     COUNT(DISTINCT tr.pr_number) FILTER (
-        WHERE (trr.raw_outcome IN ('failed', 'timed_out', 'flaky') OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))
+        WHERE (trr.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky') OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))
           AND tr.pr_number IS NOT NULL
           AND tr.pr_number > 0
     )::int AS distinct_failing_prs,
@@ -643,7 +643,7 @@ LEFT JOIN LATERAL (
       AND tr2.run_type = 'ci'
       AND tr2.rerun_job_id IS NULL
       AND trr2.effective_outcome NOT IN ('QUARANTINED_KNOWN', 'QUARANTINED_DRIFT', 'SKIPPED_BY_MANIFEST')
-      AND (trr2.raw_outcome IN ('failed', 'timed_out', 'flaky') OR (trr2.raw_outcome = 'passed' AND trr2.retry_count > 0))
+      AND (trr2.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky') OR (trr2.raw_outcome = 'passed' AND trr2.retry_count > 0))
     ORDER BY trr2.created_at DESC
     LIMIT 1
 ) lt ON true
@@ -682,12 +682,12 @@ WHERE ts.org_id = $1
   AND (sqlc.narg('repo_id')::uuid IS NULL OR ts.repo_id = sqlc.narg('repo_id'))
 GROUP BY ts.id, r.github_full_name, lf.error_type, lf.error_message, lt.created_at
 HAVING COUNT(trr.id) FILTER (
-    WHERE trr.raw_outcome IN ('failed', 'timed_out', 'flaky')
+    WHERE trr.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky')
        OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0)
 ) > 0
 ORDER BY
     distinct_failing_prs DESC,
-    (COUNT(trr.id) FILTER (WHERE trr.raw_outcome IN ('failed', 'timed_out', 'flaky') OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))) DESC,
+    (COUNT(trr.id) FILTER (WHERE trr.raw_outcome IN ('failed', 'timed_out', 'interrupted', 'flaky') OR (trr.raw_outcome = 'passed' AND trr.retry_count > 0))) DESC,
     total_retries DESC,
     last_failed_at DESC NULLS LAST,
     ts.id DESC
