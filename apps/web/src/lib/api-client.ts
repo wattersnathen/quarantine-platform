@@ -1,5 +1,8 @@
 import type {
+  AgentWebhook,
   AgentWebhookDelivery,
+  AITelemetrySummaryResponse,
+  AIWasteAlert,
   AnalyticsOverviewResponse,
   APIErrorPayload,
   APIKey,
@@ -8,22 +11,31 @@ import type {
   ApprovalRequestType,
   AssistantQueryRequest,
   AssistantQueryResponse,
+  CreateAgentWebhookResponse,
   CreateAPIKeyResponse,
   DecideApprovalResponse,
+  DispatchAgentResponse,
   DriftDiagnosisStatus,
   DriftIncidentDetail,
   DriftIncidentSummary,
   DriftResolutionAction,
+  EffectivePolicyWithBudget,
   EnforcementMode,
+  GitHubInstallation,
+  IntegrationConfig,
+  IntegrationProvider,
+  ListAIWasteAlertsResponse,
   Organization,
   PresignArtifactDownloadResponse,
   QuarantineDetail,
   Repository,
   ResolveDriftIncidentResponse,
   ResolvedPolicySnapshot,
+  ShadowROISummaryResponse,
   SpecState,
   TestSpecDetail,
   TestSpecSummary,
+  UpdateAgentWebhookResponse,
 } from './types';
 
 export class PlatformAPIError extends Error {
@@ -58,6 +70,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new PlatformAPIError(res.status, payload.error || res.statusText, payload.code);
   }
 
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
   return (await res.json()) as T;
 }
 
@@ -66,14 +82,45 @@ export const platformAPI = {
 
   listRepos: (signal?: AbortSignal) => request<{ items: Repository[] }>('v1/repos', { signal }),
 
-  createRepo: (body: { github_full_name: string; policy_config?: Record<string, unknown> }) =>
+  createRepo: (body: {
+    github_full_name: string;
+    github_installation_id?: number | null;
+    policy_config?: Record<string, unknown>;
+  }) =>
     request<Repository>('v1/repos', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
   getEffectivePolicy: (repoId: string) =>
-    request<ResolvedPolicySnapshot>(`v1/repos/${repoId}/effective-policy`),
+    request<EffectivePolicyWithBudget>(`v1/repos/${encodeURIComponent(repoId)}/effective-policy`),
+
+  syncRepoPolicyYAML: (repoId: string, body: { yaml: string; commit_sha: string }) =>
+    request<EffectivePolicyWithBudget>(
+      `v1/repos/${encodeURIComponent(repoId)}/policy/sync-yaml`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  pauseOrgAutonomy: (body: { paused: boolean; reason?: string }) =>
+    request<{ organization: Organization; resolved_policy: ResolvedPolicySnapshot }>(
+      'v1/orgs/current/autonomy/pause',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  pauseRepoAutonomy: (repoId: string, body: { paused: boolean; reason?: string }) =>
+    request<EffectivePolicyWithBudget>(
+      `v1/repos/${encodeURIComponent(repoId)}/autonomy/pause`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
 
   listAPIKeys: () => request<{ items: APIKey[] }>('v1/api-keys'),
 
@@ -89,7 +136,7 @@ export const platformAPI = {
     }),
 
   revokeAPIKey: (id: string) =>
-    request<APIKey>(`v1/api-keys/${id}`, {
+    request<APIKey>(`v1/api-keys/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
 
@@ -311,12 +358,146 @@ export const platformAPI = {
     const headers: Record<string, string> = {};
     if (opts?.expectedRevision) headers['If-Match'] = opts.expectedRevision;
     if (opts?.expectedOrgId) headers['X-Expected-Org-ID'] = opts.expectedOrgId;
-    return request<ResolvedPolicySnapshot>(`v1/repos/${encodeURIComponent(repoId)}/policy`, {
+    return request<EffectivePolicyWithBudget>(`v1/repos/${encodeURIComponent(repoId)}/policy`, {
       method: 'PUT',
       headers,
       body: JSON.stringify(overrides),
       signal: opts?.signal,
     });
+  },
+
+  // Integrations Manager (GitHub Mode B + Mode A, Slack, Jira)
+  listGitHubInstallations: () =>
+    request<{ items: GitHubInstallation[] }>('v1/integrations/github/installations'),
+
+  upsertGitHubInstallation: (body: {
+    github_installation_id: number;
+    github_account_login: string;
+    allowed_repositories?: string[];
+  }) =>
+    request<GitHubInstallation>('v1/integrations/github/installations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getIntegrationConfig: (provider: IntegrationProvider) =>
+    request<IntegrationConfig>(`v1/integrations/${encodeURIComponent(provider)}`),
+
+  upsertIntegrationConfig: (
+    provider: IntegrationProvider,
+    body: {
+      external_tenant_id: string;
+      base_url?: string;
+      credentials?: Record<string, string>;
+      settings?: Record<string, unknown>;
+      field_mappings?: Record<string, unknown>;
+      enabled?: boolean;
+    },
+  ) =>
+    request<IntegrationConfig>(`v1/integrations/${encodeURIComponent(provider)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  deleteIntegrationConfig: (provider: IntegrationProvider) =>
+    request<void>(`v1/integrations/${encodeURIComponent(provider)}`, {
+      method: 'DELETE',
+    }),
+
+  // Outbound Agent Webhooks & Dispatch
+  listAgentWebhooks: (params?: { repo_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ items: AgentWebhook[] }>(`v1/agent-webhooks${suffix}`);
+  },
+
+  createAgentWebhook: (body: {
+    name: string;
+    repo_id?: string | null;
+    endpoint_url: string;
+    signing_secret?: string;
+    subscribed_events?: string[];
+    token_ttl_minutes?: number;
+    enabled?: boolean;
+  }) =>
+    request<CreateAgentWebhookResponse>('v1/agent-webhooks', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateAgentWebhook: (
+    id: string,
+    body: {
+      name?: string;
+      repo_id?: string | null;
+      endpoint_url?: string;
+      signing_secret?: string;
+      rotate_signing_secret?: boolean;
+      subscribed_events?: string[];
+      token_ttl_minutes?: number;
+      enabled?: boolean;
+    },
+  ) =>
+    request<UpdateAgentWebhookResponse>(`v1/agent-webhooks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  deleteAgentWebhook: (id: string) =>
+    request<void>(`v1/agent-webhooks/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  dispatchAgent: (
+    recordId: string,
+    body?: { webhook_id?: string; drift_incident_id?: string; reason?: string },
+  ) =>
+    request<DispatchAgentResponse>(
+      `v1/quarantines/${encodeURIComponent(recordId)}/dispatch-agent`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      },
+    ),
+
+  // AI/MCP FinOps Telemetry & Shadow Mode ROI
+  getAITelemetry: (params?: { days?: number; repo_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<AITelemetrySummaryResponse>(`v1/analytics/ai-telemetry${suffix}`);
+  },
+
+  listAIWasteAlerts: (params?: {
+    repo_id?: string;
+    status?: string;
+    detector_type?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.detector_type) qs.set('detector_type', params.detector_type);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<ListAIWasteAlertsResponse>(`v1/analytics/ai-waste-alerts${suffix}`);
+  },
+
+  acknowledgeAIWasteAlert: (alertId: string) =>
+    request<AIWasteAlert>(`v1/analytics/ai-waste-alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+      method: 'POST',
+    }),
+
+  getShadowROI: (params?: { days?: number; repo_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.days) qs.set('days', String(params.days));
+    if (params?.repo_id) qs.set('repo_id', params.repo_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<ShadowROISummaryResponse>(`v1/analytics/shadow-roi${suffix}`);
   },
 
   queryAssistant: (body: AssistantQueryRequest, signal?: AbortSignal) =>

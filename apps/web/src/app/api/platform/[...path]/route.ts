@@ -140,6 +140,10 @@ async function handleProxy(
       cache: 'no-store',
     });
 
+    if (upstream.status === 204 || upstream.status === 304) {
+      return new NextResponse(null, { status: upstream.status });
+    }
+
     const respText = await upstream.text();
     const respHeaders = new Headers();
     respHeaders.set('Content-Type', upstream.headers.get('content-type') ?? 'application/json');
