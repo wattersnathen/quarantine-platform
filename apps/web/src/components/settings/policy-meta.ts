@@ -561,13 +561,18 @@ export function generateRandomHexSecret(bytes = 32): string {
   return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export function buildPlatformWebhookBaseURL(): string {
-  const configured = process.env.NEXT_PUBLIC_QUARANTINE_API_URL?.trim();
-  if (configured) {
-    return configured.replace(/\/+$/, '');
+/**
+ * Resolves the Go API base URL for copyable webhook URLs, `/mcp` configs, and CI snippets.
+ * Never falls back to `window.location.origin` (Next.js web origin does not host `/api/v1/webhooks/*` or `/mcp`).
+ */
+export function buildPlatformWebhookBaseURL(serverProvidedBaseURL?: string): string {
+  const fromClientEnv = process.env.NEXT_PUBLIC_QUARANTINE_API_URL?.trim();
+  if (fromClientEnv) {
+    return fromClientEnv.replace(/\/+$/, '');
   }
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    return window.location.origin;
+  const fromServer = serverProvidedBaseURL?.trim();
+  if (fromServer) {
+    return fromServer.replace(/\/+$/, '');
   }
   return 'https://api.quarantine.example.com';
 }

@@ -13,7 +13,8 @@ import {
   ShieldCheck,
   TrendingUp,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { useMemo, useState } from 'react';
 
 import { AIFinOpsTelemetryTab } from '@/components/analytics/AIFinOpsTelemetryTab';
 import { ShadowROITab } from '@/components/analytics/ShadowROITab';
@@ -97,22 +98,17 @@ function shortDateLabel(isoDate: string): string {
 }
 
 export function AnalyticsDashboardView({ initialTab = 'overview' }: { initialTab?: string }) {
-  const normalizedInitial: AnalyticsTab = VALID_ANALYTICS_TABS.has(initialTab as AnalyticsTab)
-    ? (initialTab as AnalyticsTab)
+  const queryClient = useQueryClient();
+  const searchParams = useSearchParams();
+  const resolvedTabParam = searchParams.get('tab') ?? initialTab;
+  const activeTab: AnalyticsTab = VALID_ANALYTICS_TABS.has(resolvedTabParam as AnalyticsTab)
+    ? (resolvedTabParam as AnalyticsTab)
     : 'overview';
 
-  const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<AnalyticsTab>(normalizedInitial);
   const [days, setDays] = useState<number>(30);
   const [selectedRepo, setSelectedRepo] = useState<string>('');
   const [chartMode, setChartMode] = useState<ChartMode>('noise');
   const [activeDayDate, setActiveDayDate] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (VALID_ANALYTICS_TABS.has(initialTab as AnalyticsTab)) {
-      setActiveTab(initialTab as AnalyticsTab);
-    }
-  }, [initialTab]);
 
   const { data: org } = useQuery({
     queryKey: ['current-org'],
@@ -178,7 +174,6 @@ export function AnalyticsDashboardView({ initialTab = 'overview' }: { initialTab
   };
 
   const handleTabChange = (nextTab: AnalyticsTab) => {
-    setActiveTab(nextTab);
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       if (nextTab === 'overview') {

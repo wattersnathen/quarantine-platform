@@ -22,6 +22,7 @@ export interface Organization {
   name: string;
   external_auth_org_id: string | null;
   plan_limits: Record<string, unknown>;
+  policy_revision?: string;
   created_at: string;
 }
 
@@ -31,6 +32,7 @@ export interface Repository {
   github_full_name: string;
   github_installation_id: number | null;
   policy_config: Record<string, unknown>;
+  policy_revision?: string;
   created_at: string;
 }
 
@@ -143,6 +145,7 @@ export interface ResolvedPolicySnapshot {
 
 export interface EffectivePolicyWithBudget extends ResolvedPolicySnapshot {
   budget: BudgetUtilization;
+  policy_revision?: string;
   quarantine_yaml_sha?: string;
   quarantine_yaml_synced_at?: string | null;
   quarantine_yaml_error?: string;

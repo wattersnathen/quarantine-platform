@@ -100,13 +100,20 @@ export function AIFinOpsTelemetryTab({
     queryFn: () =>
       platformAPI.listAIWasteAlerts({
         repo_id: repoId,
-        status: alertStatusFilter || undefined,
+        status: alertStatusFilter || 'all',
         limit: ALERTS_PAGE_SIZE,
         offset: alertsOffset,
       }),
     enabled: Boolean(orgId),
   });
   const alerts = alertsData?.items ?? [];
+
+  // Recover cleanly if acknowledging the last alert on page N leaves a nonzero-offset page empty.
+  useEffect(() => {
+    if (!alertsLoading && !alertsError && alertsOffset > 0 && alerts.length === 0) {
+      setAlertsOffset((cur) => Math.max(0, cur - ALERTS_PAGE_SIZE));
+    }
+  }, [alertsLoading, alertsError, alertsOffset, alerts.length]);
 
   const ackMutation = useMutation({
     mutationFn: (vars: { orgId: string; alertId: string }) =>
@@ -197,6 +204,11 @@ export function AIFinOpsTelemetryTab({
           telemetry.budget_status.daily_mcp_response_token_ceiling) *
         100
       : 0;
+  const mcpCeilingReached =
+    telemetry.budget_status.daily_mcp_response_token_ceiling > 0 &&
+    telemetry.budget_status.daily_mcp_response_tokens >=
+      telemetry.budget_status.daily_mcp_response_token_ceiling;
+  const anyGuardrailBreached = telemetry.budget_status.budget_cap_reached || mcpCeilingReached;
   const labelStep = days <= 14 ? 1 : days <= 30 ? 5 : 15;
 
   return (
@@ -250,9 +262,13 @@ export function AIFinOpsTelemetryTab({
             <div className="flex items-center gap-2">
               <Gauge className="h-4 w-4 text-brand" />
               <span>Pre-Call Budget &amp; Egress Guardrails</span>
-              {telemetry.budget_status.budget_cap_reached ? (
+              {anyGuardrailBreached ? (
                 <Badge tone="danger" dot>
-                  Circuit Breaker Active
+                  {telemetry.budget_status.budget_cap_reached && mcpCeilingReached
+                    ? 'LLM & MCP Caps Reached'
+                    : mcpCeilingReached
+                      ? 'MCP Egress Ceiling Reached'
+                      : 'LLM Circuit Breaker Active'}
                 </Badge>
               ) : (
                 <Badge tone="success" dot>
@@ -381,15 +397,34 @@ export function AIFinOpsTelemetryTab({
           ) : alertsLoading ? (
             <div className="p-6 text-center text-xs text-ink-muted">Loading waste alerts...</div>
           ) : alerts.length === 0 ? (
-            <EmptyState
-              icon={<CheckCircle2 className="h-5 w-5" />}
-              title={
-                alertStatusFilter === 'OPEN'
-                  ? 'Zero open AI waste alerts'
-                  : 'No waste alerts match this filter'
-              }
-              description="LLM token ratios, retry rates, and MCP agent loops are operating within healthy efficiency thresholds."
-            />
+            <div className="space-y-3">
+              <EmptyState
+                icon={<CheckCircle2 className="h-5 w-5" />}
+                title={
+                  alertsOffset > 0
+                    ? 'Page is now empty'
+                    : alertStatusFilter === 'OPEN'
+                      ? 'Zero open AI waste alerts'
+                      : 'No waste alerts match this filter'
+                }
+                description={
+                  alertsOffset > 0
+                    ? 'Return to the previous page to view remaining alerts.'
+                    : 'LLM token ratios, retry rates, and MCP agent loops are operating within healthy efficiency thresholds.'
+                }
+              />
+              {alertsOffset > 0 && (
+                <div className="flex justify-end">
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => setAlertsOffset((cur) => Math.max(0, cur - ALERTS_PAGE_SIZE))}
+                  >
+                    Previous
+                  </Button>
+                </div>
+              )}
+            </div>
           ) : (
             <div className="space-y-3">
               <div className="divide-y divide-hairline rounded-xl border border-hairline">

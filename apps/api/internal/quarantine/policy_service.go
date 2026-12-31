@@ -32,6 +32,7 @@ type BudgetUtilization struct {
 type EffectivePolicyWithBudget struct {
 	policy.ResolvedPolicySnapshot
 	Budget                 BudgetUtilization `json:"budget"`
+	PolicyRevision         string            `json:"policy_revision,omitempty"`
 	QuarantineYAMLSHA      string            `json:"quarantine_yaml_sha,omitempty"`
 	QuarantineYAMLSyncedAt *time.Time        `json:"quarantine_yaml_synced_at,omitempty"`
 	QuarantineYAMLError    string            `json:"quarantine_yaml_error,omitempty"`
@@ -79,9 +80,11 @@ func (s *Service) GetEffectivePolicyWithBudget(ctx context.Context, repoID uuid.
 		if err != nil {
 			return err
 		}
+		rid := repoRow.ID
 		out = EffectivePolicyWithBudget{
 			ResolvedPolicySnapshot: snap,
 			Budget:                 budget,
+			PolicyRevision:         ComputePolicyRevision(tc.OrgID, "repo", &rid, repoRow.PolicyConfig),
 			QuarantineYAMLSHA:      repoRow.QuarantineYamlSha,
 			QuarantineYAMLSyncedAt: repoRow.QuarantineYamlSyncedAt,
 			QuarantineYAMLError:    repoRow.QuarantineYamlError,
@@ -369,9 +372,11 @@ func (s *Service) UpdateRepositoryPolicyWithPreconditions(ctx context.Context, r
 			return err
 		}
 
+		rid := repoRow.ID
 		out = EffectivePolicyWithBudget{
 			ResolvedPolicySnapshot: snap,
 			Budget:                 budget,
+			PolicyRevision:         ComputePolicyRevision(tc.OrgID, "repo", &rid, repoRow.PolicyConfig),
 			QuarantineYAMLSHA:      repoRow.QuarantineYamlSha,
 			QuarantineYAMLSyncedAt: repoRow.QuarantineYamlSyncedAt,
 			QuarantineYAMLError:    repoRow.QuarantineYamlError,
@@ -419,20 +424,49 @@ func (s *Service) SyncRepositoryPolicyYAML(ctx context.Context, repoID uuid.UUID
 		return EffectivePolicyWithBudget{}, fmt.Errorf("%w: %v", ErrValidation, parseErr)
 	}
 
-	encoded, err := json.Marshal(ov)
-	if err != nil {
-		return EffectivePolicyWithBudget{}, err
-	}
 	sha := strings.TrimSpace(commitSHA)
 	now := time.Now().UTC()
 
 	var out EffectivePolicyWithBudget
-	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
 		org, err := q.GetOrganizationByID(ctx, tc.OrgID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
+			return err
+		}
+		existingRepo, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		// Preserve stored repo-level Pause Autonomy kill-switch when quarantine.yaml omits autonomy_paused.
+		mergedOv := ov
+		if mergedOv.AutonomyPaused == nil && len(existingRepo.PolicyConfig) > 0 {
+			var stored struct {
+				AutonomyPaused *bool `json:"autonomy_paused"`
+			}
+			if err := json.Unmarshal(existingRepo.PolicyConfig, &stored); err == nil && stored.AutonomyPaused != nil {
+				mergedOv.AutonomyPaused = stored.AutonomyPaused
+			}
+		}
+		encoded, err := json.Marshal(mergedOv)
+		if err != nil {
 			return err
 		}
 		repoRow, err := q.UpdateRepositoryPolicy(ctx, sqlcdb.UpdateRepositoryPolicyParams{
@@ -476,9 +510,11 @@ func (s *Service) SyncRepositoryPolicyYAML(ctx context.Context, repoID uuid.UUID
 			return err
 		}
 
+		rid := repoRow.ID
 		out = EffectivePolicyWithBudget{
 			ResolvedPolicySnapshot: snap,
 			Budget:                 budget,
+			PolicyRevision:         ComputePolicyRevision(tc.OrgID, "repo", &rid, repoRow.PolicyConfig),
 			QuarantineYAMLSHA:      repoRow.QuarantineYamlSha,
 			QuarantineYAMLSyncedAt: repoRow.QuarantineYamlSyncedAt,
 			QuarantineYAMLError:    repoRow.QuarantineYamlError,

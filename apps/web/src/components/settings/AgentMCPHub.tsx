@@ -28,6 +28,7 @@ import {
 interface AgentMCPHubProps {
   org: Organization;
   repos: Repository[];
+  publicApiBaseURL?: string;
   onGoToAPIKeys?: () => void;
 }
 
@@ -39,7 +40,12 @@ const AGENT_WEBHOOK_EVENTS = [
 
 type MCPClientId = 'claude' | 'cursor' | 'antigravity' | 'http';
 
-export function AgentMCPHub({ org, repos, onGoToAPIKeys }: AgentMCPHubProps) {
+export function AgentMCPHub({
+  org,
+  repos,
+  publicApiBaseURL = '',
+  onGoToAPIKeys,
+}: AgentMCPHubProps) {
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string } | null>(null);
   const [revealedSecret, setRevealedSecret] = useState<{
@@ -91,6 +97,7 @@ export function AgentMCPHub({ org, repos, onGoToAPIKeys }: AgentMCPHubProps) {
 
   const activeOrgIdRef = useRef(org.id);
   const activeRecordIdRef = useRef(effectiveRecordId);
+  const rotateSeqRef = useRef(0);
   useEffect(() => {
     activeOrgIdRef.current = org.id;
   }, [org.id]);
@@ -171,11 +178,11 @@ export function AgentMCPHub({ org, repos, onGoToAPIKeys }: AgentMCPHubProps) {
   });
 
   const rotateSecretMutation = useMutation({
-    mutationFn: (vars: { orgId: string; id: string }) =>
+    mutationFn: (vars: { orgId: string; id: string; seq: number }) =>
       platformAPI.updateAgentWebhook(vars.id, { rotate_signing_secret: true }),
     onSuccess: async (res, vars) => {
       await queryClient.invalidateQueries({ queryKey: ['agent-webhooks', vars.orgId] });
-      if (activeOrgIdRef.current !== vars.orgId) return;
+      if (activeOrgIdRef.current !== vars.orgId || rotateSeqRef.current !== vars.seq) return;
       if (res.signing_secret) {
         setRevealedSecret({
           webhookId: res.webhook.id,
@@ -271,7 +278,7 @@ export function AgentMCPHub({ org, repos, onGoToAPIKeys }: AgentMCPHubProps) {
     }
   };
 
-  const apiBase = buildPlatformWebhookBaseURL();
+  const apiBase = buildPlatformWebhookBaseURL(publicApiBaseURL);
   const mcpEndpoint = `${apiBase}/mcp`;
 
   const snippets: Record<MCPClientId, { label: string; content: string }> = {
@@ -321,7 +328,7 @@ claude mcp add --transport http quarantine-guard ${mcpEndpoint} \\
   -H "Authorization: Bearer \${QUARANTINE_AGENT_KEY}" \\
   -H "Content-Type: application/json" \\
   -H "Accept: application/json, text/event-stream" \\
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diagnose_repo_setup","arguments":{"repo_id":"<repo-uuid>"}}}'`,
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diagnose_repo_setup","arguments":{"repo":"<repo-uuid>"}}}'`,
     },
   };
 
@@ -593,7 +600,11 @@ claude mcp add --transport http quarantine-guard ${mcpEndpoint} \\
                             size="xs"
                             variant="secondary"
                             data-testid={`rotate-agent-webhook-${wh.id}`}
-                            onClick={() => rotateSecretMutation.mutate({ orgId: org.id, id: wh.id })}
+                            disabled={rotateSecretMutation.isPending}
+                            onClick={() => {
+                              const nextSeq = ++rotateSeqRef.current;
+                              rotateSecretMutation.mutate({ orgId: org.id, id: wh.id, seq: nextSeq });
+                            }}
                           >
                             <RefreshCw className="h-3 w-3" />
                             Rotate

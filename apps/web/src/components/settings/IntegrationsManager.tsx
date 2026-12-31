@@ -27,6 +27,7 @@ import {
 
 interface IntegrationsManagerProps {
   org: Organization;
+  publicApiBaseURL?: string;
 }
 
 function useIntegrationQuery(orgId: string, provider: IntegrationProvider) {
@@ -52,7 +53,10 @@ function parseCSV(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function IntegrationsManager({ org }: IntegrationsManagerProps) {
+export function IntegrationsManager({
+  org,
+  publicApiBaseURL = '',
+}: IntegrationsManagerProps) {
   const queryClient = useQueryClient();
   const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -62,7 +66,7 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
     activeOrgIdRef.current = org.id;
   }, [org.id]);
 
-  const apiBase = buildPlatformWebhookBaseURL();
+  const apiBase = buildPlatformWebhookBaseURL(publicApiBaseURL);
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -185,16 +189,19 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
       }
       const credentials: Record<string, string> = {};
       if (ghWebhookSecret.trim()) credentials.webhook_secret = ghWebhookSecret.trim();
+      const existingSettings = (ghQuery.data?.settings ?? {}) as Record<string, unknown>;
       return platformAPI.upsertIntegrationConfig('github', {
         external_tenant_id: ghTenantId.trim(),
         base_url: ghBaseURL.trim() || undefined,
         credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
         settings: {
+          ...existingSettings,
           auto_migrate_renames: ghAutoRenames,
           auto_burn_in_on_pr_merge: ghAutoBurnIn,
           trigger_burn_in_on_spec_touch: ghBurnInOnTouch,
           path_prefixes: parseCSV(ghPathPrefixes),
         },
+        field_mappings: ghQuery.data?.field_mappings,
         enabled: ghEnabled,
       });
     },
@@ -296,17 +303,20 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
       const credentials: Record<string, string> = {};
       if (slackBotToken.trim()) credentials.bot_token = slackBotToken.trim();
       if (slackSigningSecret.trim()) credentials.signing_secret = slackSigningSecret.trim();
+      const existingSettings = (slackQuery.data?.settings ?? {}) as Record<string, unknown>;
       return platformAPI.upsertIntegrationConfig('slack', {
         external_tenant_id: slackTeamId.trim(),
         base_url: slackBaseURL.trim() || 'https://slack.com/api',
         credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
         settings: {
+          ...existingSettings,
           default_channel: slackChannel.trim(),
           escalation_team_channel: slackTeamChannel.trim() || undefined,
           escalation_em_channel: slackEMChannel.trim() || undefined,
           app_base_url: slackAppBaseURL.trim() || undefined,
           allowed_approver_user_ids: parseCSV(slackApprovers),
         },
+        field_mappings: slackQuery.data?.field_mappings,
         enabled: slackEnabled,
       });
     },
@@ -403,15 +413,19 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
       }
       if (jiraAPIToken.trim()) credentials.api_token = jiraAPIToken.trim();
       if (jiraWebhookSecret.trim()) credentials.webhook_secret = jiraWebhookSecret.trim();
+      // Preserve stored field_mappings and unedited settings (e.g., done_status_categories).
+      const existingSettings = (jiraQuery.data?.settings ?? {}) as Record<string, unknown>;
       return platformAPI.upsertIntegrationConfig('jira', {
         external_tenant_id: jiraCloudId.trim(),
         base_url: jiraBaseURL.trim(),
         credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
         settings: {
+          ...existingSettings,
           project_key: jiraProjectKey.trim(),
           issue_type: jiraIssueType.trim() || 'Bug',
           done_statuses: parseCSV(jiraDoneStatuses),
         },
+        field_mappings: jiraQuery.data?.field_mappings,
         enabled: jiraEnabled,
       });
     },
@@ -881,7 +895,7 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
               size="sm"
               variant="brand"
               data-testid="save-gh-integration-btn"
-              disabled={saveGitHubMutation.isPending || !ghTenantId.trim()}
+              disabled={!ghQuery.isSuccess || saveGitHubMutation.isPending || !ghTenantId.trim()}
             >
               {saveGitHubMutation.isPending ? 'Saving...' : 'Save GitHub Webhook'}
             </Button>
@@ -1112,7 +1126,10 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
                   size="sm"
                   variant="primary"
                   disabled={
-                    saveSlackMutation.isPending || !slackTeamId.trim() || !slackChannel.trim()
+                    !slackQuery.isSuccess ||
+                    saveSlackMutation.isPending ||
+                    !slackTeamId.trim() ||
+                    !slackChannel.trim()
                   }
                 >
                   {saveSlackMutation.isPending ? 'Verifying...' : 'Verify & Save Slack'}
@@ -1382,6 +1399,7 @@ export function IntegrationsManager({ org }: IntegrationsManagerProps) {
                   size="sm"
                   variant="primary"
                   disabled={
+                    !jiraQuery.isSuccess ||
                     saveJiraMutation.isPending ||
                     !jiraCloudId.trim() ||
                     !jiraBaseURL.trim() ||

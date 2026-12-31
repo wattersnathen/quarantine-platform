@@ -43,6 +43,7 @@ interface OnboardingWizardProps {
   org: Organization;
   repos: Repository[];
   initialRepoId?: string;
+  publicApiBaseURL?: string;
   onRepoSelected?: (repoId: string) => void;
   onComplete?: () => void;
 }
@@ -58,6 +59,7 @@ export function OnboardingWizard({
   org,
   repos,
   initialRepoId = '',
+  publicApiBaseURL = '',
   onRepoSelected,
   onComplete,
 }: OnboardingWizardProps) {
@@ -91,6 +93,9 @@ export function OnboardingWizard({
       : '25',
   );
   const [step1Dirty, setStep1Dirty] = useState(false);
+  const [step1BaseRevision, setStep1BaseRevision] = useState<string | undefined>(
+    org.policy_revision,
+  );
 
   // Sync Step 1 defaults from server ONLY when Step 1 has no unsaved edits (window-focus safe).
   useEffect(() => {
@@ -102,7 +107,8 @@ export function OnboardingWizard({
     setHardMinBurnIn(p.hard_min_burn_in_runs != null ? String(p.hard_min_burn_in_runs) : '');
     setHardMaxSLA(p.hard_max_sla_days != null ? String(p.hard_max_sla_days) : '');
     setDailyCostCap(p.ai_daily_cost_cap_usd != null ? String(p.ai_daily_cost_cap_usd) : '25');
-  }, [org.id, org.plan_limits, step1Dirty]);
+    setStep1BaseRevision(org.policy_revision);
+  }, [org.id, org.plan_limits, org.policy_revision, step1Dirty]);
 
   // Step 2: Connect repo & GitHub mode
   const [selectedRepoId, setSelectedRepoId] = useState<string>(
@@ -141,7 +147,7 @@ export function OnboardingWizard({
   });
   const installations = ghInstallationsData?.items ?? [];
 
-  const { data: ghIntegration } = useQuery({
+  const { data: ghIntegration, isSuccess: ghIntegrationLoaded } = useQuery({
     queryKey: ['integration-config', org.id, 'github'],
     queryFn: async () => {
       try {
@@ -185,6 +191,7 @@ export function OnboardingWizard({
   const [criticalGlob, setCriticalGlob] = useState<string>('tests/payments/**');
   const [addCriticalLock, setAddCriticalLock] = useState<boolean>(false);
   const [step3DirtyRepoId, setStep3DirtyRepoId] = useState<string | null>(null);
+  const [step3BaseRevision, setStep3BaseRevision] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     if (!effectivePolicy || !activeRepo) return;
@@ -204,6 +211,7 @@ export function OnboardingWizard({
     } else {
       setRepoShadowOverride('inherit');
     }
+    setStep3BaseRevision(activeRepo.policy_revision ?? effectivePolicy.policy_revision);
   }, [effectivePolicy, activeRepo, step3DirtyRepoId]);
 
   // Step 4: CI Snippet + Inline Key Minter + Live Verification Poll
@@ -216,22 +224,30 @@ export function OnboardingWizard({
   useEffect(() => {
     setMintedCIKey(null);
     setStep3DirtyRepoId(null);
+    setStep3BaseRevision(undefined);
   }, [activeRepoId]);
 
+  // Verify actual ingested CI or Shadow Mode test runs (never false-positive on manually created specs with 0 runs).
   const {
-    data: verifySpecsData,
+    data: verifyRunsCount,
     isFetching: verifyPolling,
     refetch: refetchVerify,
   } = useQuery({
     queryKey: ['wizard-verify-first-run', org.id, activeRepoId],
-    queryFn: () => platformAPI.listSpecs({ repo_id: activeRepoId, limit: 1 }),
+    queryFn: async () => {
+      const [overview, shadow] = await Promise.all([
+        platformAPI.getAnalyticsOverview({ days: 90, repo_id: activeRepoId }),
+        platformAPI.getShadowROI({ days: 90, repo_id: activeRepoId }),
+      ]);
+      return overview.summary.ci_runs_total + shadow.summary.shadow_runs_total;
+    },
     enabled: step === 4 && Boolean(activeRepoId),
     refetchInterval: (query) => {
-      const count = query.state.data?.items?.length ?? 0;
-      return count > 0 ? false : 5000;
+      const runs = query.state.data ?? 0;
+      return runs > 0 ? false : 5000;
     },
   });
-  const firstRunDetected = (verifySpecsData?.items?.length ?? 0) > 0;
+  const firstRunDetected = (verifyRunsCount ?? 0) > 0;
 
   // Mutations with strict validation & stale-selection guards
   const saveOrgPostureMutation = useMutation({
@@ -270,12 +286,16 @@ export function OnboardingWizard({
         delete next.ai_daily_cost_cap_usd;
       }
       const payload = sanitizePolicyOverridesPayload(next, { allowOrgHardLimits: true });
-      return platformAPI.updateOrgPolicy(payload, { expectedOrgId: vars.orgId });
+      return platformAPI.updateOrgPolicy(payload, {
+        expectedOrgId: vars.orgId,
+        expectedRevision: step1BaseRevision,
+      });
     },
-    onSuccess: async (_res, vars) => {
+    onSuccess: async (res, vars) => {
       await queryClient.invalidateQueries({ queryKey: ['current-org'] });
       await queryClient.invalidateQueries({ queryKey: ['effective-policy', vars.orgId] });
       if (activeOrgIdRef.current !== vars.orgId) return;
+      setStep1BaseRevision(res.organization.policy_revision);
       setStep1Dirty(false);
       setBannerError(null);
       setBannerSuccess('Organization posture & safety ceilings saved.');
@@ -326,16 +346,21 @@ export function OnboardingWizard({
       if (ghWebhookSecret.trim()) {
         credentials.webhook_secret = ghWebhookSecret.trim();
       }
+      // Preserve existing GitHub base_url, automation toggles, field_mappings, and enabled state.
+      const existingSettings = (ghIntegration?.settings ?? {}) as Record<string, unknown>;
       return platformAPI.upsertIntegrationConfig('github', {
         external_tenant_id: ghExternalTenantId.trim(),
+        base_url: ghIntegration?.base_url || undefined,
         credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
         settings: {
           auto_migrate_renames: true,
           auto_burn_in_on_pr_merge: true,
           trigger_burn_in_on_spec_touch: true,
+          ...existingSettings,
           path_prefixes: prefixes,
         },
-        enabled: true,
+        field_mappings: ghIntegration?.field_mappings,
+        enabled: ghIntegration ? ghIntegration.enabled : true,
       });
     },
     onSuccess: async (_res, vars) => {
@@ -387,23 +412,35 @@ export function OnboardingWizard({
         next.shadow_mode = repoShadowOverride === 'true';
       }
       if (addCriticalLock && criticalGlob.trim()) {
+        const trimmedGlob = criticalGlob.trim();
         const prevRules = Array.isArray(existing.spec_overrides)
           ? (existing.spec_overrides as SpecOverrideRule[])
           : [];
-        const hasRule = prevRules.some((r) => r.file_pattern === criticalGlob.trim());
-        next.spec_overrides = hasRule
-          ? prevRules
-          : [
-              ...prevRules,
-              {
-                file_pattern: criticalGlob.trim(),
-                require_human_approval: true,
-                allow_auto_quarantine: false,
-              },
-            ];
+        const pathWideIdx = prevRules.findIndex(
+          (r) => r.file_pattern === trimmedGlob && !r.suite && !r.variant,
+        );
+        if (pathWideIdx >= 0) {
+          next.spec_overrides = prevRules.map((r, idx) =>
+            idx === pathWideIdx
+              ? { ...r, require_human_approval: true, allow_auto_quarantine: false }
+              : r,
+          );
+        } else {
+          next.spec_overrides = [
+            ...prevRules,
+            {
+              file_pattern: trimmedGlob,
+              require_human_approval: true,
+              allow_auto_quarantine: false,
+            },
+          ];
+        }
       }
       const payload = sanitizePolicyOverridesPayload(next, { allowOrgHardLimits: false });
-      return platformAPI.updateRepoPolicy(vars.repo.id, payload, { expectedOrgId: vars.orgId });
+      return platformAPI.updateRepoPolicy(vars.repo.id, payload, {
+        expectedOrgId: vars.orgId,
+        expectedRevision: step3BaseRevision ?? vars.repo.policy_revision,
+      });
     },
     onSuccess: async (snap, vars) => {
       await queryClient.invalidateQueries({ queryKey: ['repos', vars.orgId] });
@@ -412,6 +449,9 @@ export function OnboardingWizard({
       });
       await refetchEffectivePolicy();
       if (activeOrgIdRef.current !== vars.orgId || activeRepoIdRef.current !== vars.repo.id) return;
+      if (snap.policy_revision) {
+        setStep3BaseRevision(snap.policy_revision);
+      }
       setStep3DirtyRepoId(null);
       setBannerError(null);
       const clampNote =
@@ -458,7 +498,7 @@ export function OnboardingWizard({
     }
   };
 
-  const apiBaseURL = buildPlatformWebhookBaseURL();
+  const apiBaseURL = buildPlatformWebhookBaseURL(publicApiBaseURL);
   const webhookURL = `${apiBaseURL}/api/v1/webhooks/github/${encodeURIComponent(
     ghExternalTenantId.trim() || '<external-tenant-id>',
   )}`;
@@ -498,6 +538,7 @@ export default defineConfig(
       apiUrl: process.env.QUARANTINE_API_URL,
       apiKey: process.env.QUARANTINE_API_KEY,
       repoId: '${activeRepoId || '<your-repo-uuid>'}',
+      suite: 'web-e2e',
     },
   ),
 );`;
@@ -1037,7 +1078,11 @@ export default defineConfig(
                   <Button
                     size="xs"
                     variant="secondary"
-                    disabled={saveGitHubWebhookMutation.isPending || !ghExternalTenantId.trim()}
+                    disabled={
+                      !ghIntegrationLoaded ||
+                      saveGitHubWebhookMutation.isPending ||
+                      !ghExternalTenantId.trim()
+                    }
                     onClick={() => saveGitHubWebhookMutation.mutate({ orgId: org.id })}
                   >
                     {saveGitHubWebhookMutation.isPending ? 'Saving...' : 'Save Webhook Settings'}
@@ -1104,6 +1149,7 @@ export default defineConfig(
                         </td>
                         <td className="px-4 py-3">
                           <select
+                            aria-label="Default Enforcement Mode"
                             data-testid="wizard-repo-enforcement"
                             value={repoEnforcement}
                             onChange={(e) => {
@@ -1134,6 +1180,7 @@ export default defineConfig(
                         <td className="px-4 py-3">
                           <input
                             type="number"
+                            aria-label="Burn-In Runs Required"
                             min={1}
                             max={50}
                             data-testid="wizard-repo-burnin"
@@ -1163,6 +1210,7 @@ export default defineConfig(
                         <td className="px-4 py-3">
                           <input
                             type="number"
+                            aria-label="Quarantine SLA Window (Days)"
                             min={1}
                             max={90}
                             data-testid="wizard-repo-sla"
@@ -1192,6 +1240,7 @@ export default defineConfig(
                         <td className="px-4 py-3">
                           <input
                             type="number"
+                            aria-label="Max Active Quarantines"
                             min={1}
                             max={500}
                             data-testid="wizard-repo-max-specs"
@@ -1220,6 +1269,7 @@ export default defineConfig(
                         </td>
                         <td className="px-4 py-3">
                           <select
+                            aria-label="Repository Shadow Mode"
                             data-testid="wizard-repo-shadow-override"
                             value={repoShadowOverride}
                             onChange={(e) => {

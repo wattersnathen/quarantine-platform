@@ -36,6 +36,7 @@ type organizationDTO struct {
 	Name              string          `json:"name"`
 	ExternalAuthOrgID *string         `json:"external_auth_org_id"`
 	PlanLimits        json.RawMessage `json:"plan_limits"`
+	PolicyRevision    string          `json:"policy_revision,omitempty"`
 	CreatedAt         time.Time       `json:"created_at"`
 }
 
@@ -45,6 +46,7 @@ type repositoryDTO struct {
 	GithubFullName       string          `json:"github_full_name"`
 	GithubInstallationID *int64          `json:"github_installation_id"`
 	PolicyConfig         json.RawMessage `json:"policy_config"`
+	PolicyRevision       string          `json:"policy_revision,omitempty"`
 	CreatedAt            time.Time       `json:"created_at"`
 }
 
@@ -552,6 +554,7 @@ func toOrganizationDTO(o sqlcdb.Organization) organizationDTO {
 		Name:              o.Name,
 		ExternalAuthOrgID: extID,
 		PlanLimits:        limits,
+		PolicyRevision:    quarantine.ComputePolicyRevision(o.ID, "org", nil, limits),
 		CreatedAt:         o.CreatedAt,
 	}
 }
@@ -566,12 +569,14 @@ func toRepositoryDTO(r sqlcdb.Repository) repositoryDTO {
 	if len(r.PolicyConfig) > 0 {
 		policy = json.RawMessage(r.PolicyConfig)
 	}
+	rid := r.ID
 	return repositoryDTO{
 		ID:                   r.ID,
 		OrgID:                r.OrgID,
 		GithubFullName:       r.GithubFullName,
 		GithubInstallationID: instID,
 		PolicyConfig:         policy,
+		PolicyRevision:       quarantine.ComputePolicyRevision(r.OrgID, "repo", &rid, policy),
 		CreatedAt:            r.CreatedAt,
 	}
 }

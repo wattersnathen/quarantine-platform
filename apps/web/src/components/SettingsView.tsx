@@ -2,6 +2,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import { Bot, KeyRound, Plug, SlidersHorizontal, Wand2 } from 'lucide-react';
+import { useSearchParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 
 import { AgentMCPHub } from '@/components/settings/AgentMCPHub';
@@ -31,28 +32,30 @@ const TAB_ITEMS: Array<{
 export function SettingsView({
   initialRepoId = '',
   initialTab = 'policy',
+  publicApiBaseURL = '',
 }: {
   initialRepoId?: string;
   initialTab?: string;
+  publicApiBaseURL?: string;
 }) {
-  const normalizedInitialTab: SettingsTab = VALID_TABS.has(initialTab as SettingsTab)
-    ? (initialTab as SettingsTab)
+  const searchParams = useSearchParams();
+  const urlTab = searchParams.get('tab');
+  const urlRepoId = searchParams.get('repo_id');
+
+  const resolvedTabParam = urlTab ?? initialTab;
+  const activeTab: SettingsTab = VALID_TABS.has(resolvedTabParam as SettingsTab)
+    ? (resolvedTabParam as SettingsTab)
     : 'policy';
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>(normalizedInitialTab);
-  const [selectedRepoId, setSelectedRepoId] = useState(initialRepoId);
+  const [selectedRepoId, setSelectedRepoId] = useState(urlRepoId || initialRepoId);
 
   useEffect(() => {
-    if (initialRepoId) {
+    if (urlRepoId) {
+      setSelectedRepoId(urlRepoId);
+    } else if (initialRepoId) {
       setSelectedRepoId(initialRepoId);
     }
-  }, [initialRepoId]);
-
-  useEffect(() => {
-    if (VALID_TABS.has(initialTab as SettingsTab)) {
-      setActiveTab(initialTab as SettingsTab);
-    }
-  }, [initialTab]);
+  }, [urlRepoId, initialRepoId]);
 
   const {
     data: org,
@@ -76,7 +79,6 @@ export function SettingsView({
     '';
 
   const handleTabChange = (nextTab: SettingsTab) => {
-    setActiveTab(nextTab);
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       if (nextTab === 'policy') {
@@ -216,18 +218,22 @@ export function SettingsView({
               org={org}
               repos={repos}
               initialRepoId={activePolicyRepoId}
+              publicApiBaseURL={publicApiBaseURL}
               onRepoSelected={setSelectedRepoId}
               onComplete={() => handleTabChange('policy')}
             />
           )}
 
-          {activeTab === 'integrations' && <IntegrationsManager key={org.id} org={org} />}
+          {activeTab === 'integrations' && (
+            <IntegrationsManager key={org.id} org={org} publicApiBaseURL={publicApiBaseURL} />
+          )}
 
           {activeTab === 'agents' && (
             <AgentMCPHub
               key={org.id}
               org={org}
               repos={repos}
+              publicApiBaseURL={publicApiBaseURL}
               onGoToAPIKeys={() => handleTabChange('keys')}
             />
           )}

@@ -531,6 +531,13 @@ test.describe('Phase 1D Web UI E2E Smoke (Live Go API + Postgres RLS)', () => {
     );
     await expect(page.getByTestId('mcp-client-hub')).toContainText('/mcp');
 
+    // Verify Cmd+K navigation back to the initial default tab ('policy') updates the visible tab cleanly
+    await page.getByTestId('cmd-palette-trigger').click();
+    await expect(page.getByTestId('command-palette')).toBeVisible();
+    await page.getByTestId('cmd-palette-input').fill('Rules & Setup');
+    await page.getByTestId('command-palette').getByRole('option', { name: /Rules & Setup/ }).click();
+    await expect(page.getByTestId('policy-provenance-editor')).toBeVisible();
+
     // 5) Analytics: inspect AI & MCP FinOps Telemetry (verifying live /mcp calls from Step 8d/8e!)
     //    and Shadow Mode & Autonomy ROI tab (verifying repo Shadow Mode active).
     await page.getByTestId('nav-item-analytics').click();

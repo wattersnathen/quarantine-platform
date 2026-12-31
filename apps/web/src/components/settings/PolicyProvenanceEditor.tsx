@@ -64,8 +64,17 @@ export function PolicyProvenanceEditor({
     }),
   );
   const [orgDirty, setOrgDirty] = useState(false);
+  const [orgBaseRevision, setOrgBaseRevision] = useState<string | undefined>(org.policy_revision);
   const [repoDrafts, setRepoDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const [repoDirtyMap, setRepoDirtyMap] = useState<Record<string, boolean>>({});
+  const [repoBaseRevisions, setRepoBaseRevisions] = useState<Record<string, string | undefined>>(
+    {},
+  );
+
+  // Edit generation counters prevent an in-flight save from clearing dirty state if the user
+  // makes another edit before the response returns.
+  const orgEditVersionRef = useRef(0);
+  const repoEditVersionRef = useRef<Record<string, number>>({});
 
   // Spec override inline builder (reset on repo switch)
   const [newRulePattern, setNewRulePattern] = useState('');
@@ -104,7 +113,7 @@ export function PolicyProvenanceEditor({
     enabled: Boolean(activeRepoId),
   });
 
-  // Hydrate org draft from server ONLY when not dirty (window-focus refetch hygiene).
+  // Hydrate org draft & base revision from server ONLY when not dirty (window-focus refetch hygiene).
   useEffect(() => {
     if (orgDirty) return;
     setOrgDraft(
@@ -112,9 +121,10 @@ export function PolicyProvenanceEditor({
         allowOrgHardLimits: true,
       }),
     );
-  }, [org.id, org.plan_limits, orgDirty]);
+    setOrgBaseRevision(org.policy_revision);
+  }, [org.id, org.plan_limits, org.policy_revision, orgDirty]);
 
-  // Hydrate active repo draft from server ONLY when that repo has no unsaved edits.
+  // Hydrate active repo draft & base revision from server ONLY when that repo has no unsaved edits.
   const activeRepoDirty = Boolean(activeRepoId && repoDirtyMap[activeRepoId]);
   useEffect(() => {
     if (!activeRepo) return;
@@ -126,7 +136,17 @@ export function PolicyProvenanceEditor({
         { allowOrgHardLimits: false },
       ),
     }));
-  }, [activeRepo?.id, activeRepo?.policy_config, repoDirtyMap]);
+    setRepoBaseRevisions((prev) => ({
+      ...prev,
+      [activeRepo.id]: activeRepo.policy_revision ?? effectivePolicy?.policy_revision,
+    }));
+  }, [
+    activeRepo?.id,
+    activeRepo?.policy_config,
+    activeRepo?.policy_revision,
+    effectivePolicy?.policy_revision,
+    repoDirtyMap,
+  ]);
 
   // Reset transient repo-scoped composer drawers when switching repositories.
   useEffect(() => {
@@ -182,8 +202,16 @@ export function PolicyProvenanceEditor({
   });
 
   const saveOrgPolicyMutation = useMutation({
-    mutationFn: (vars: { orgId: string; payload: Record<string, unknown> }) =>
-      platformAPI.updateOrgPolicy(vars.payload, { expectedOrgId: vars.orgId }),
+    mutationFn: (vars: {
+      orgId: string;
+      payload: Record<string, unknown>;
+      expectedRevision?: string;
+      editVersion: number;
+    }) =>
+      platformAPI.updateOrgPolicy(vars.payload, {
+        expectedOrgId: vars.orgId,
+        expectedRevision: vars.expectedRevision,
+      }),
     onSuccess: async (res, vars) => {
       await queryClient.invalidateQueries({ queryKey: ['current-org'] });
       await queryClient.invalidateQueries({ queryKey: ['effective-policy', vars.orgId] });
@@ -192,8 +220,11 @@ export function PolicyProvenanceEditor({
         res.resolved_policy.clamped.length > 0
           ? ` (${res.resolved_policy.clamped.length} clamped by platform limits)`
           : '';
+      setOrgBaseRevision(res.organization.policy_revision);
       setNotice({ tone: 'success', text: `Organization policy & hard ceilings saved${clampMsg}.` });
-      setOrgDirty(false);
+      if (orgEditVersionRef.current === vars.editVersion) {
+        setOrgDirty(false);
+      }
     },
     onError: (err, vars) => {
       if (err instanceof PlatformAPIError && (err.status === 404 || err.status === 409)) {
@@ -214,11 +245,22 @@ export function PolicyProvenanceEditor({
       repoId: string;
       repoName: string;
       payload: Record<string, unknown>;
-    }) => platformAPI.updateRepoPolicy(vars.repoId, vars.payload, { expectedOrgId: vars.orgId }),
+      expectedRevision?: string;
+      editVersion: number;
+    }) =>
+      platformAPI.updateRepoPolicy(vars.repoId, vars.payload, {
+        expectedOrgId: vars.orgId,
+        expectedRevision: vars.expectedRevision,
+      }),
     onSuccess: async (snap, vars) => {
       await queryClient.invalidateQueries({ queryKey: ['repos', vars.orgId] });
       await queryClient.invalidateQueries({ queryKey: ['effective-policy', vars.orgId, vars.repoId] });
-      setRepoDirtyMap((prev) => ({ ...prev, [vars.repoId]: false }));
+      if (snap.policy_revision) {
+        setRepoBaseRevisions((prev) => ({ ...prev, [vars.repoId]: snap.policy_revision }));
+      }
+      if ((repoEditVersionRef.current[vars.repoId] ?? 0) === vars.editVersion) {
+        setRepoDirtyMap((prev) => ({ ...prev, [vars.repoId]: false }));
+      }
       if (activeOrgIdRef.current !== vars.orgId || activeRepoIdRef.current !== vars.repoId) return;
       const clampMsg =
         snap.clamped.length > 0
@@ -334,9 +376,11 @@ export function PolicyProvenanceEditor({
   const activeDraft = editScope === 'org' ? orgDraft : repoDraft;
   const setActiveDraftField = (key: string, value: unknown) => {
     if (editScope === 'org') {
+      orgEditVersionRef.current += 1;
       setOrgDraft((prev) => ({ ...prev, [key]: value }));
       setOrgDirty(true);
     } else if (activeRepoId) {
+      repoEditVersionRef.current[activeRepoId] = (repoEditVersionRef.current[activeRepoId] ?? 0) + 1;
       setRepoDrafts((prev) => ({
         ...prev,
         [activeRepoId]: { ...(prev[activeRepoId] ?? repoDraft), [key]: value },
@@ -346,6 +390,7 @@ export function PolicyProvenanceEditor({
   };
   const resetActiveDraftField = (key: string) => {
     if (editScope === 'org') {
+      orgEditVersionRef.current += 1;
       setOrgDraft((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -353,6 +398,7 @@ export function PolicyProvenanceEditor({
       });
       setOrgDirty(true);
     } else if (activeRepoId) {
+      repoEditVersionRef.current[activeRepoId] = (repoEditVersionRef.current[activeRepoId] ?? 0) + 1;
       setRepoDrafts((prev) => {
         const next = { ...(prev[activeRepoId] ?? repoDraft) };
         delete next[key];
@@ -421,6 +467,7 @@ export function PolicyProvenanceEditor({
           <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-ink">
             <input
               type="checkbox"
+              aria-label={`${field.label} (${editScope} override)`}
               data-testid={`policy-input-${editScope}-${field.key}`}
               checked={checked}
               onChange={(e) => setActiveDraftField(field.key, e.target.checked)}
@@ -447,6 +494,7 @@ export function PolicyProvenanceEditor({
       return (
         <div className="flex items-center gap-2">
           <select
+            aria-label={`${field.label} (${editScope} override)`}
             data-testid={`policy-input-${editScope}-${field.key}`}
             value={String(currentVal ?? '')}
             onChange={(e) => setActiveDraftField(field.key, e.target.value)}
@@ -477,6 +525,7 @@ export function PolicyProvenanceEditor({
       <div className="flex items-center gap-2">
         <input
           type="number"
+          aria-label={`${field.label} (${editScope} override)`}
           min={field.min}
           max={field.max}
           step={field.step ?? 1}
@@ -762,6 +811,8 @@ export function PolicyProvenanceEditor({
                       payload: sanitizePolicyOverridesPayload(orgDraft, {
                         allowOrgHardLimits: true,
                       }),
+                      expectedRevision: orgBaseRevision,
+                      editVersion: orgEditVersionRef.current,
                     })
                   }
                 >
@@ -783,6 +834,11 @@ export function PolicyProvenanceEditor({
                       payload: sanitizePolicyOverridesPayload(repoDraft, {
                         allowOrgHardLimits: false,
                       }),
+                      expectedRevision:
+                        repoBaseRevisions[activeRepo.id] ??
+                        activeRepo.policy_revision ??
+                        effectivePolicy?.policy_revision,
+                      editVersion: repoEditVersionRef.current[activeRepo.id] ?? 0,
                     });
                   }}
                 >
@@ -927,6 +983,7 @@ export function PolicyProvenanceEditor({
                       ) : (
                         <input
                           type="number"
+                          aria-label={ceiling.label}
                           min={ceiling.min}
                           max={ceiling.max}
                           step={ceiling.step ?? 1}
