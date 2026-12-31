@@ -295,6 +295,7 @@ type IngestRunResponse struct {
 	CIVerdict             string                        `json:"ci_verdict"`
 	ShadowMode            bool                          `json:"shadow_mode"`
 	ShadowVerdict         *string                       `json:"shadow_verdict,omitempty"`
+	PendingApprovalsCount int                           `json:"pending_approvals_count"`
 	ManifestVersion       *string                       `json:"manifest_version"`
 	RerunJobID            *uuid.UUID                    `json:"rerun_job_id,omitempty"`
 	PolicyOverridesActive PolicyOverridesSummary        `json:"policy_overrides_active"`
@@ -2204,15 +2205,24 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 			}
 		}
 
+		pendingApprovalsCount, err := q.CountPendingApprovalsByRepo(ctx, sqlcdb.CountPendingApprovalsByRepoParams{
+			OrgID:  tc.OrgID,
+			RepoID: in.RepoID,
+		})
+		if err != nil {
+			return err
+		}
+
 		resp = IngestRunResponse{
-			RunID:              run.ID,
-			RepoID:             in.RepoID,
-			RepoGithubFullName: repoRow.GithubFullName,
-			CIVerdict:          ciVerdict,
-			ShadowMode:         isShadowRun,
-			ShadowVerdict:      shadowVerdictPtr,
-			ManifestVersion:    manifestVerPtr,
-			RerunJobID:         in.RerunJobID,
+			RunID:                 run.ID,
+			RepoID:                in.RepoID,
+			RepoGithubFullName:    repoRow.GithubFullName,
+			CIVerdict:             ciVerdict,
+			ShadowMode:            isShadowRun,
+			ShadowVerdict:         shadowVerdictPtr,
+			PendingApprovalsCount: int(pendingApprovalsCount),
+			ManifestVersion:       manifestVerPtr,
+			RerunJobID:            in.RerunJobID,
 			PolicyOverridesActive: PolicyOverridesSummary{
 				NonDefaultKeys: resolvedPolicy.NonDefaultKeys,
 				ConfigRevision: resolvedPolicy.ConfigRevision,

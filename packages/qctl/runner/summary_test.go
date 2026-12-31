@@ -65,3 +65,94 @@ func TestFormatTerminalSummary_SeparatesBlockingMaskedDriftAndOverrides(t *testi
 		}
 	}
 }
+
+func TestSummaryAndCheckRun_StripANSIAndLinkPendingApprovals(t *testing.T) {
+	mv := "mv1_ansi99"
+	resp := &IngestRunResponse{
+		RunID:                 uuid.New(),
+		RepoID:                uuid.New(),
+		CIVerdict:             VerdictFail,
+		ShadowMode:            true,
+		PendingApprovalsCount: 2,
+		ManifestVersion:       &mv,
+		Summary: IngestRunSummary{
+			Total:                 2,
+			UnquarantinedFailures: 1,
+			SkippedByManifest:     1,
+			RunErrors:             1,
+		},
+		Results: []IngestResultItem{
+			{
+				TestSpecID:       uuid.New(),
+				FilePath:         "tests/checkout.spec.ts",
+				CanonicalName:    "Checkout > pays",
+				EffectiveOutcome: EffectiveUnquarFail,
+			},
+			{
+				TestSpecID:       uuid.New(),
+				FilePath:         "tests/skip.spec.ts",
+				CanonicalName:    "Skip > excluded",
+				EffectiveOutcome: EffectiveSkippedMan,
+			},
+		},
+		RunErrors: []report.RunError{
+			{Message: "\x1b[38:2::255:0:0mGlobalSetupError:\x1b[39m database `unreachable`\nline2"},
+		},
+	}
+	obs := []report.TestObservation{
+		{
+			FilePath:     "tests/checkout.spec.ts",
+			TestTitle:    "pays",
+			RawOutcome:   report.OutcomeFailed,
+			ErrorMessage: "\x1b[2mexpect(\x1b[22m\x1b[31mreceived\x1b[39m\x1b[2m).toBe(\x1b[22m\x1b[32mexpected\x1b[39m\x1b[2m)\x1b[22m\nExpected: 200\nReceived: 500",
+		},
+		{
+			FilePath:   "tests/skip.spec.ts",
+			TestTitle:  "excluded",
+			RawOutcome: report.OutcomeSkippedByManifest,
+		},
+	}
+
+	term := FormatTerminalSummary(resp, obs)
+	if strings.Contains(term, "\x1b[") {
+		t.Fatalf("terminal summary still contains ANSI escape codes:\n%q", term)
+	}
+	if !strings.Contains(term, "expect(received).toBe(expected)") {
+		t.Fatalf("terminal summary missing cleaned error text:\n%s", term)
+	}
+	if !strings.Contains(term, "GlobalSetupError: database `unreachable`") {
+		t.Fatalf("terminal summary missing cleaned run error:\n%s", term)
+	}
+
+	payload := BuildCheckRunPayload(GitHubChecksConfig{
+		Enabled:      true,
+		Repository:   "acme/web",
+		HeadSHA:      "abc123",
+		DashboardURL: "https://app.quarantine.dev",
+	}, resp, obs)
+
+	if strings.Contains(payload.Output.Summary, "\x1b[") || strings.Contains(payload.Output.Text, "\x1b[") {
+		t.Fatalf("check run markdown still contains ANSI escape codes")
+	}
+	if !strings.Contains(payload.Output.Summary, "- `GlobalSetupError: database 'unreachable' line2`") {
+		t.Fatalf("check run summary did not sanitize backticks/newlines in run error:\n%s", payload.Output.Summary)
+	}
+	if !strings.Contains(payload.Output.Summary, "[2 proposals awaiting human review](https://app.quarantine.dev/approvals)") {
+		t.Fatalf("check run summary missing /approvals pending link:\n%s", payload.Output.Summary)
+	}
+	if !strings.Contains(payload.Output.Summary, "Shadow Mode Active") {
+		t.Fatalf("check run summary missing Shadow Mode note:\n%s", payload.Output.Summary)
+	}
+	if !strings.Contains(payload.Output.Text, "<details>\n<summary>Skipped by Quarantine Manifest (1) (`mv1_ansi99`)</summary>") {
+		t.Fatalf("check run text missing collapsed skipped-by-manifest section:\n%s", payload.Output.Text)
+	}
+	if len(payload.Output.Annotations) != 1 {
+		t.Fatalf("expected 1 annotation, got %d", len(payload.Output.Annotations))
+	}
+	if strings.Contains(payload.Output.Annotations[0].Message, "\x1b[") {
+		t.Fatalf("annotation message still contains ANSI escape codes: %q", payload.Output.Annotations[0].Message)
+	}
+	if !strings.Contains(payload.Output.Annotations[0].Message, "expect(received).toBe(expected)") {
+		t.Fatalf("annotation message missing cleaned error text: %q", payload.Output.Annotations[0].Message)
+	}
+}

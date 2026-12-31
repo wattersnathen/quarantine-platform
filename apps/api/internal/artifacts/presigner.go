@@ -60,6 +60,13 @@ type Presigner interface {
 	Bucket() string
 }
 
+// InternalGetPresigner is optionally implemented by presigners with distinct internal
+// vs. public endpoints (e.g., Docker/MinIO or reverse-proxied S3) so server-side text
+// previews fetch directly from the internal object store endpoint.
+type InternalGetPresigner interface {
+	PresignInternalGet(ctx context.Context, in GetObjectInput) (PresignedRequest, error)
+}
+
 // UnconfiguredPresigner fails closed with ErrStorageUnconfigured whenever storage is not configured.
 type UnconfiguredPresigner struct{}
 
@@ -278,6 +285,16 @@ func (p *S3Presigner) PresignPut(_ context.Context, in PutObjectInput) (Presigne
 
 // PresignGet signs a short-lived HTTP GET URL with safe response header overrides.
 func (p *S3Presigner) PresignGet(_ context.Context, in GetObjectInput) (PresignedRequest, error) {
+	return p.presignGetForBase(p.publicEndpoint, in)
+}
+
+// PresignInternalGet signs a short-lived HTTP GET URL against the internal storage endpoint
+// for server-side bounded artifact previews.
+func (p *S3Presigner) PresignInternalGet(_ context.Context, in GetObjectInput) (PresignedRequest, error) {
+	return p.presignGetForBase(p.endpoint, in)
+}
+
+func (p *S3Presigner) presignGetForBase(base *url.URL, in GetObjectInput) (PresignedRequest, error) {
 	if err := validateTenantObjectKey(in.ObjectKey); err != nil {
 		return PresignedRequest{}, err
 	}
@@ -291,7 +308,7 @@ func (p *S3Presigner) PresignGet(_ context.Context, in GetObjectInput) (Presigne
 		extraQuery["response-content-disposition"] = disp
 	}
 
-	signedURL, err := p.presign(p.publicEndpoint, http.MethodGet, in.ObjectKey, nil, extraQuery, p.getTTL, now)
+	signedURL, err := p.presign(base, http.MethodGet, in.ObjectKey, nil, extraQuery, p.getTTL, now)
 	if err != nil {
 		return PresignedRequest{}, err
 	}

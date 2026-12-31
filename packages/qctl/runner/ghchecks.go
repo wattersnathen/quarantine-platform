@@ -246,8 +246,10 @@ func boundGitHubText(s string, maxChars int, detailsURL string) string {
 }
 
 func buildAnnotationMessage(item IngestResultItem, obs *report.TestObservation, fallback string) string {
-	if obs != nil && strings.TrimSpace(obs.ErrorMessage) != "" {
-		return truncateSnippet(obs.ErrorMessage, 1000)
+	if obs != nil {
+		if cleaned := strings.TrimSpace(stripANSI(obs.ErrorMessage)); cleaned != "" {
+			return truncateSnippet(cleaned, 1000)
+		}
 	}
 	if item.EffectiveOutcome == EffectiveRegEscFail {
 		return "Confirmed regression escalated failure (" + item.CanonicalName + ")"

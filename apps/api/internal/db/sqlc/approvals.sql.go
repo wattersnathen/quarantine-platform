@@ -48,6 +48,27 @@ func (q *Queries) CountDistinctFailingPRsForSpecHash(ctx context.Context, arg Co
 	return distinct_prs, err
 }
 
+const countPendingApprovalsByRepo = `-- name: CountPendingApprovalsByRepo :one
+SELECT COUNT(*)::int AS pending_count
+FROM approval_requests
+WHERE org_id = $1
+  AND repo_id = $2
+  AND decision = 'PENDING'
+  AND (expires_at IS NULL OR expires_at > now())
+`
+
+type CountPendingApprovalsByRepoParams struct {
+	OrgID  uuid.UUID `json:"org_id"`
+	RepoID uuid.UUID `json:"repo_id"`
+}
+
+func (q *Queries) CountPendingApprovalsByRepo(ctx context.Context, arg CountPendingApprovalsByRepoParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countPendingApprovalsByRepo, arg.OrgID, arg.RepoID)
+	var pending_count int32
+	err := row.Scan(&pending_count)
+	return pending_count, err
+}
+
 const createApprovalRequest = `-- name: CreateApprovalRequest :one
 INSERT INTO approval_requests (
     org_id,
