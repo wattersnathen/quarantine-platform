@@ -198,7 +198,7 @@ async function main() {
     await waitForHTTP(`http://localhost:${WEB_PORT}/settings`, 60_000);
 
     // 4. Run Playwright smoke test
-    const pwProc = spawn('pnpm', ['exec', 'playwright', 'test'], {
+    const pwProc = spawn('pnpm', ['exec', 'playwright', 'test', 'e2e/smoke.spec.ts'], {
       cwd: WEB_DIR,
       stdio: 'inherit',
       env: {

@@ -68,6 +68,33 @@ type DriftClassifyWorker struct {
 	logger             *slog.Logger
 }
 
+// NewDriftClassifyWorker constructs a DriftClassifyWorker for River registration or
+// deterministic in-process execution (e.g., local dev seeding).
+func NewDriftClassifyWorker(
+	pool *pgxpool.Pool,
+	svc *Service,
+	embedder drift.Embedder,
+	judge drift.DriftJudge,
+	logger *slog.Logger,
+) *DriftClassifyWorker {
+	if embedder == nil {
+		embedder = drift.UnconfiguredEmbedder{}
+	}
+	if judge == nil {
+		judge = drift.UnconfiguredDriftJudge{}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &DriftClassifyWorker{
+		pool:     pool,
+		svc:      svc,
+		embedder: embedder,
+		judge:    judge,
+		logger:   logger,
+	}
+}
+
 func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClassifyArgs]) error {
 	if job.Args.OrgID == uuid.Nil || job.Args.QuarantineRecordID == uuid.Nil || job.Args.TestRunResultID == uuid.Nil {
 		return river.JobCancel(errors.New("drift.classify requires non-nil org_id, quarantine_record_id, and test_run_result_id"))

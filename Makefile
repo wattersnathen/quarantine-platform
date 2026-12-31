@@ -1,4 +1,7 @@
-.PHONY: up up-storage down sqlc build-qctl build-qctl-linux pack-reporter web-build test test-unit test-integration test-web-e2e test-reporter
+.PHONY: up up-storage down sqlc build-qctl build-qctl-linux pack-reporter web-build test test-unit test-integration test-web-e2e test-web-scenarios test-reporter seed seed-reset
+
+PROFILE ?= full
+CLERK_ORG_ID ?= org_local_acme
 
 up:
 	docker compose -f infra/docker-compose.yml up -d
@@ -8,6 +11,15 @@ up-storage:
 
 down:
 	docker compose -f infra/docker-compose.yml --profile storage down
+
+seed seed-reset: export PROFILE
+seed seed-reset: export CLERK_ORG_ID
+
+seed:
+	go run ./apps/api/cmd/seed --profile "$$PROFILE" --clerk-org-id "$$CLERK_ORG_ID"
+
+seed-reset:
+	go run ./apps/api/cmd/seed --reset --profile "$$PROFILE" --clerk-org-id "$$CLERK_ORG_ID"
 
 sqlc:
 	go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
@@ -39,6 +51,9 @@ test-integration:
 
 test-web-e2e:
 	node apps/web/e2e/run-e2e.mjs
+
+test-web-scenarios:
+	node apps/web/e2e/run-scenarios.mjs
 
 test-reporter:
 	pnpm --dir packages/playwright-reporter run typecheck && pnpm --dir packages/playwright-reporter run build && pnpm --dir packages/playwright-reporter run test:unit && pnpm --dir packages/playwright-reporter run test:e2e
