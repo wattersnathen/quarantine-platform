@@ -185,7 +185,7 @@ Use this mode to validate full multi-tenant per-installation authority (CWE-862)
        -H "Content-Type: application/json" \
        -d '{"github_installation_id": 12345678}'
      ```
-     *(Requires human approval authority: `actor_type = user`, `repos:write` + `quarantine:approve`; pass `null` to unbind back to Mode A.)*
+     *(Requires human approval authority: `actor_type = user`, `repos:write` + `quarantine:approve`. Passing `null` only removes the repository's installation binding—it does **not** fall back to PAT-based Mode A while `GITHUB_APP_ID` is configured; new dispatches fail closed until rebound or until the server is switched to [Mode A](#mode-a--pilot-quickstart-single-org-pinned-fine-grained-pat--repo-webhook).)*
    - Configure `PUT /api/v1/integrations/github` (or `/settings?tab=integrations`) with `"external_tenant_id": "12345678"` (matching the numeric installation ID) and the App's `webhook_secret`.
 6. **Verify CWE-862 isolation**: Attempting to register a repository owned by a different GitHub account/org under that installation ID returns `403 github_installation_unauthorized`, and `DispatchRerunWorker` / `ProposalEvaluateWorker` mint short-lived tokens scoped strictly to that single repository.
 

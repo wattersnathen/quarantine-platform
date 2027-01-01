@@ -753,7 +753,9 @@ export function IntegrationsManager({
               <div>
                 <h4 className="text-xs font-semibold text-ink">Repository Installation Bindings</h4>
                 <p className="mt-0.5 text-[11px] text-ink-muted">
-                  Attach or detach a bound Mode B installation on any registered repository.
+                  Attach or detach a bound Mode B installation on any registered repository. In
+                  GitHub App deployments, a binding is required for workflow reruns, PR-diff checks,
+                  and CODEOWNERS lookup.
                 </p>
               </div>
               {reposError ? (
@@ -795,7 +797,7 @@ export function IntegrationsManager({
                           <div className="mt-0.5 text-[10px] text-ink-muted">
                             {repo.github_installation_id
                               ? `Bound to installation #${repo.github_installation_id}`
-                              : 'Unbound (Mode A / PAT)'}
+                              : 'Unbound'}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -812,7 +814,7 @@ export function IntegrationsManager({
                             }
                             className="rounded-md border border-hairline bg-surface px-2 py-1 font-mono text-[11px] text-ink disabled:opacity-50"
                           >
-                            <option value="">Unbound (Mode A)</option>
+                            <option value="">Unbound</option>
                             {installations.map((inst) => (
                               <option
                                 key={inst.github_installation_id}
