@@ -18,8 +18,10 @@ import (
 )
 
 var (
-	version = "dev"
-	prRefRe = regexp.MustCompile(`^refs/pull/(\d+)/`)
+	version   = "dev"
+	commit    = ""
+	buildDate = ""
+	prRefRe   = regexp.MustCompile(`^refs/pull/(\d+)/`)
 )
 
 func main() {
@@ -34,7 +36,11 @@ func main() {
 	case "migrate-renames":
 		os.Exit(migrateRenamesCmd(os.Args[2:]))
 	case "version", "--version", "-v":
-		fmt.Printf("qctl %s\n", version)
+		if commit != "" || buildDate != "" {
+			fmt.Printf("qctl %s (commit %s, built %s)\n", version, commit, buildDate)
+		} else {
+			fmt.Printf("qctl %s\n", version)
+		}
 		os.Exit(0)
 	case "help", "--help", "-h":
 		printRootUsage()

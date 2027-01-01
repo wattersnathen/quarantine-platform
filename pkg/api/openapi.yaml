@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.18.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Phase 8A GitHub App Check Runs & Interactive requested_action Buttons).
+  version: 0.19.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Phase 8B Production Container, CI/CD & Release Hardening).
 servers:
   - url: http://localhost:8080
 security:
@@ -11,11 +11,16 @@ security:
 paths:
   /healthz:
     get:
-      summary: Liveness probe
+      summary: Liveness probe (process alive; zero database or external dependencies)
       security: []
       responses:
         "200":
-          description: Service is healthy
+          description: Service process is alive
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
           content:
             application/json:
               schema:
@@ -25,6 +30,68 @@ paths:
                   status:
                     type: string
                     example: ok
+
+  /readyz:
+    get:
+      summary: Readiness probe (verifies DB connectivity, non-superuser app_user role, applied migrations, and non-draining state)
+      security: []
+      responses:
+        "200":
+          description: Service is ready to receive traffic
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, checks]
+                properties:
+                  status:
+                    type: string
+                    example: ready
+                  checks:
+                    type: object
+                    required: [database, migrations]
+                    properties:
+                      database:
+                        type: string
+                        example: ok
+                      migrations:
+                        type: string
+                        example: ok
+                      draining:
+                        type: boolean
+                        example: false
+        "503":
+          description: Service is draining, database is unavailable, migrations are pending, or DB role policy is violated
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, checks]
+                properties:
+                  status:
+                    type: string
+                    example: not_ready
+                  checks:
+                    type: object
+                    properties:
+                      database:
+                        type: string
+                        enum: [ok, unavailable, role_policy_violation]
+                      migrations:
+                        type: string
+                        enum: [ok, pending]
+                      draining:
+                        type: boolean
 
   /api/v1/orgs/current:
     get:
@@ -634,7 +701,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Duplicate rerun execution key (`code: duplicate_rerun_execution`) when repeating the same `(rerun_job_id, rerun_execution_key)`
+          description: "Duplicate rerun execution key (`code: duplicate_rerun_execution`) when repeating the same `(rerun_job_id, rerun_execution_key)`"
           content:
             application/json:
               schema:
@@ -3747,7 +3814,7 @@ components:
         settings:
           type: object
           additionalProperties: true
-          description: Non-secret provider settings (slack -> default_channel, escalation_team_channel, escalation_em_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)
+          description: "Non-secret provider settings (slack -> default_channel, escalation_team_channel, escalation_em_channel, app_base_url, allowed_approver_user_ids [fail-closed: Slack users only receive quarantine:approve when explicitly listed]; jira -> project_key, issue_type, done_statuses, done_status_categories)"
         field_mappings:
           type: object
           additionalProperties: true

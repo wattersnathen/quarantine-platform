@@ -6,6 +6,8 @@ import { isClerkConfigured, isLocalE2EAuthEnabled } from '@/lib/auth-mode';
 
 function isPublicPath(pathname: string): boolean {
   return (
+    pathname === '/api/healthz' ||
+    pathname === '/api/readyz' ||
     pathname.startsWith('/sign-in') ||
     pathname.startsWith('/sign-up') ||
     pathname.startsWith('/session-tasks')

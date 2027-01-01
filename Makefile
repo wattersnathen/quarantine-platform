@@ -1,4 +1,4 @@
-.PHONY: up up-storage down sqlc build-qctl build-qctl-linux pack-reporter web-build test test-unit test-integration test-web-e2e test-web-scenarios test-reporter seed seed-reset
+.PHONY: up up-storage down sqlc build-api build-migrate build-qctl build-qctl-linux build-qctl-release docker-build-api docker-build-web pack-reporter web-build test test-unit test-integration test-web-e2e test-web-scenarios test-reporter seed seed-reset
 
 PROFILE ?= full
 CLERK_ORG_ID ?= org_local_acme
@@ -24,6 +24,14 @@ seed-reset:
 sqlc:
 	go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
 
+build-api:
+	mkdir -p bin
+	go build -o bin/quarantine-api ./apps/api/cmd/server
+
+build-migrate:
+	mkdir -p bin
+	go build -o bin/quarantine-migrate ./apps/api/cmd/migrate
+
 build-qctl:
 	go build -o bin/qctl ./packages/qctl/cmd/qctl
 
@@ -31,6 +39,15 @@ build-qctl-linux:
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/qctl-linux-amd64 ./packages/qctl/cmd/qctl
 	sha256sum bin/qctl-linux-amd64 2>/dev/null || shasum -a 256 bin/qctl-linux-amd64
+
+build-qctl-release:
+	bash scripts/build-qctl-release.sh
+
+docker-build-api:
+	docker build -f apps/api/Dockerfile -t quarantine-api:local .
+
+docker-build-web:
+	docker build -f apps/web/Dockerfile -t quarantine-web:local apps/web
 
 pack-reporter:
 	mkdir -p bin

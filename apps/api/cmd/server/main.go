@@ -3,11 +3,16 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -16,6 +21,7 @@ import (
 
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/artifacts"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/assistant"
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/buildinfo"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/drift"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/httpapi"
@@ -28,9 +34,28 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "--version", "-v":
+			fmt.Printf("quarantine-api %s (commit %s, built %s)\n", buildinfo.Version, buildinfo.Commit, buildinfo.BuildDate)
+			os.Exit(0)
+		case "healthcheck":
+			os.Exit(runHealthcheck(os.Args[2:]))
+		}
+	}
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	startupCtx := context.Background()
+
+	logger.Info("starting quarantine-platform API",
+		"version", buildinfo.Version,
+		"commit", buildinfo.Commit,
+		"build_date", buildinfo.BuildDate,
+	)
 
 	if os.Getenv("RUN_MIGRATIONS") == "true" {
 		migrationDSN := os.Getenv("MIGRATION_DATABASE_URL")
@@ -38,7 +63,8 @@ func main() {
 			logger.Error("RUN_MIGRATIONS=true requires MIGRATION_DATABASE_URL (migration/owner role)")
 			os.Exit(1)
 		}
-		if err := db.MigrateUp(ctx, migrationDSN); err != nil {
+		logger.Warn("RUN_MIGRATIONS=true in API process; prefer dedicated quarantine-migrate job in production so the API container never holds migration credentials")
+		if err := db.MigrateUp(startupCtx, migrationDSN); err != nil {
 			logger.Error("failed to run migrations", "error", err)
 			os.Exit(1)
 		}
@@ -51,7 +77,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	pool, err := pgxpool.New(ctx, appDSN)
+	pool, err := pgxpool.New(startupCtx, appDSN)
 	if err != nil {
 		logger.Error("failed to initialize pgxpool", "error", err)
 		os.Exit(1)
@@ -60,7 +86,7 @@ func main() {
 
 	// Hard startup guard (Invariant #2): refuse to boot if connected as superuser or BYPASSRLS.
 	var isSuper, bypassRLS bool
-	if err := pool.QueryRow(ctx, `SELECT r.rolsuper, r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user`).Scan(&isSuper, &bypassRLS); err != nil {
+	if err := pool.QueryRow(startupCtx, `SELECT r.rolsuper, r.rolbypassrls FROM pg_roles r WHERE r.rolname = current_user`).Scan(&isSuper, &bypassRLS); err != nil {
 		logger.Error("failed to verify database role privileges", "error", err)
 		os.Exit(1)
 	}
@@ -320,7 +346,9 @@ func main() {
 	qSvc.SetJobInserter(riverClient)
 
 	if startWorkers {
-		if err := riverClient.Start(ctx); err != nil {
+		// Start River with a non-signal-canceled context so SIGTERM does not abruptly abort
+		// in-flight River jobs before graceful draining via riverClient.Stop completes.
+		if err := riverClient.Start(context.Background()); err != nil {
 			logger.Error("failed to start River workers", "error", err)
 			os.Exit(1)
 		}
@@ -359,6 +387,7 @@ func main() {
 		logger.Warn("ARTIFACT_S3_BUCKET not set; artifact presign/download endpoints will fail closed (503)")
 	}
 
+	draining := &atomic.Bool{}
 	routerCfg := httpapi.Config{
 		JobInserter:               riverClient,
 		ArtifactPresigner:         artifactPresigner,
@@ -373,6 +402,7 @@ func main() {
 		PrometheusMetricsEnabled:  promEnabled,
 		MetricsBearerToken:        strings.TrimSpace(os.Getenv("METRICS_BEARER_TOKEN")),
 		AssistantPlanner:          assistantPlanner,
+		ReadinessDrain:            draining,
 	}
 	if jwksURL := strings.TrimSpace(os.Getenv("CLERK_JWKS_URL")); jwksURL != "" {
 		var azp []string
@@ -402,7 +432,13 @@ func main() {
 		Addr:              ":" + port,
 		Handler:           httpapi.NewRouterWithConfig(pool, routerCfg),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
+
+	drainDelay := parseClampedDurationEnv("SHUTDOWN_DRAIN_DELAY", 0, 0, 60*time.Second)
+	shutdownTimeout := parseClampedDurationEnv("SHUTDOWN_TIMEOUT", 15*time.Second, time.Second, 120*time.Second)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -414,16 +450,39 @@ func main() {
 	}()
 
 	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-		if startWorkers {
-			if err := riverClient.Stop(shutdownCtx); err != nil {
-				logger.Error("river graceful stop error", "error", err)
+	case sig := <-sigCh:
+		draining.Store(true)
+		logger.Info("shutdown signal received; marked /readyz as draining", "signal", sig.String(), "drain_delay", drainDelay.String())
+		if drainDelay > 0 {
+			timer := time.NewTimer(drainDelay)
+			select {
+			case <-timer.C:
+			case secondSig := <-sigCh:
+				timer.Stop()
+				logger.Warn("second shutdown signal received during drain delay; proceeding to immediate shutdown", "signal", secondSig.String())
 			}
 		}
+
+		// Give HTTP shutdown and River graceful stop separate bounded timeout budgets so
+		// long-running HTTP requests cannot starve River workers during draining.
+		httpShutdownCtx, cancelHTTP := context.WithTimeout(context.Background(), shutdownTimeout)
+		if err := srv.Shutdown(httpShutdownCtx); err != nil {
+			logger.Error("http server graceful shutdown error", "error", err)
+		}
+		cancelHTTP()
+
+		if startWorkers {
+			riverStopCtx, cancelRiver := context.WithTimeout(context.Background(), shutdownTimeout)
+			if err := riverClient.Stop(riverStopCtx); err != nil {
+				logger.Error("river graceful stop timed out; forcing job cancellation", "error", err)
+				forceCtx, cancelForce := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = riverClient.StopAndCancel(forceCtx)
+				cancelForce()
+			}
+			cancelRiver()
+		}
 	case err := <-errCh:
+		draining.Store(true)
 		if startWorkers {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = riverClient.Stop(stopCtx)
@@ -434,4 +493,75 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+func parseClampedDurationEnv(key string, fallback, minVal, maxVal time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return fallback
+	}
+	if d < minVal {
+		return minVal
+	}
+	if d > maxVal {
+		return maxVal
+	}
+	return d
+}
+
+// runHealthcheck performs an in-binary loopback HTTP probe for shell-less distroless
+// container HEALTHCHECK directives without bundling curl/wget/sh.
+func runHealthcheck(args []string) int {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	probeURL := fs.String("url", fmt.Sprintf("http://127.0.0.1:%s/healthz", port), "Loopback probe URL (/healthz or /readyz)")
+	timeout := fs.Duration("timeout", 3*time.Second, "Probe request timeout")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintf(os.Stderr, "healthcheck: --timeout must be positive\n")
+		return 2
+	}
+
+	parsed, err := url.Parse(strings.TrimSpace(*probeURL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		fmt.Fprintf(os.Stderr, "healthcheck: invalid probe URL\n")
+		return 1
+	}
+	host := parsed.Hostname()
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			fmt.Fprintf(os.Stderr, "healthcheck: probe host must be loopback\n")
+			return 1
+		}
+	}
+
+	client := &http.Client{
+		Timeout:   *timeout,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(parsed.String())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck: probe failed: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck: unexpected status %d\n", resp.StatusCode)
+		return 1
+	}
+	return 0
 }

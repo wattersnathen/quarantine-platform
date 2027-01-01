@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -30,6 +31,8 @@ type handler struct {
 	assistantSvc              *assistant.Service
 	slackGlobalSigningSecret  string
 	githubGlobalWebhookSecret string
+	readinessDrain            *atomic.Bool
+	readinessTimeout          time.Duration
 }
 
 type organizationDTO struct {
@@ -72,10 +75,6 @@ type apiKeyDTO struct {
 	LastUsedAt *time.Time `json:"last_used_at"`
 	RevokedAt  *time.Time `json:"revoked_at"`
 	CreatedAt  time.Time  `json:"created_at"`
-}
-
-func (h *handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (h *handler) handleGetCurrentOrg(w http.ResponseWriter, r *http.Request) {

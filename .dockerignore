@@ -1,0 +1,21 @@
+# Keep Docker build context minimal and never bake secrets or local state into images.
+.git
+.github
+.agents
+.pnpm-store
+.env
+.env.*
+**/.env
+**/.env.*
+bin/
+docs/
+evals/
+apps/web/
+packages/gha-action/
+packages/playwright-reporter/
+**/node_modules
+**/.next
+**/.next-*
+**/test-results
+*.log
+*.tsbuildinfo
