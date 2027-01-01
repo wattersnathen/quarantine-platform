@@ -126,6 +126,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope("repos:read")).Get("/", h.handleListRepositories)
 			r.With(tenant.RequireScope("repos:write")).Post("/", h.handleCreateRepository)
 			r.With(tenant.RequireScope("repos:read")).Get("/{id}", h.handleGetRepository)
+			r.With(tenant.RequireScope("repos:write")).Patch("/{id}/github-installation", h.handleUpdateRepositoryGitHubInstallation)
 			r.With(tenant.RequireAnyScope(quarantine.ScopeQuarantineRead, "repos:read")).Get("/{id}/quarantine-manifest", h.handleGetQuarantineManifest)
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/effective-policy", h.handleGetEffectivePolicy)
 			r.With(tenant.RequireScope("repos:write")).Put("/{id}/policy", h.handleUpdateRepoPolicy)

@@ -96,6 +96,12 @@ export const platformAPI = {
       body: JSON.stringify(body),
     }),
 
+  updateRepoGitHubInstallation: (repoId: string, githubInstallationId: number | null) =>
+    request<Repository>(`v1/repos/${encodeURIComponent(repoId)}/github-installation`, {
+      method: 'PATCH',
+      body: JSON.stringify({ github_installation_id: githubInstallationId }),
+    }),
+
   getEffectivePolicy: (repoId: string) =>
     request<EffectivePolicyWithBudget>(`v1/repos/${encodeURIComponent(repoId)}/effective-policy`),
 
