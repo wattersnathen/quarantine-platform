@@ -691,6 +691,33 @@ type ProposalEvaluateWorker struct {
 	logger   *slog.Logger
 }
 
+// NewProposalEvaluateWorker constructs a ProposalEvaluateWorker for River registration or
+// deterministic in-process execution (e.g., local dev seeding).
+func NewProposalEvaluateWorker(
+	pool *pgxpool.Pool,
+	svc *Service,
+	prClient github.PullRequestClient,
+	judge relevance.RelevanceJudge,
+	logger *slog.Logger,
+) *ProposalEvaluateWorker {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if prClient == nil {
+		prClient = github.UnconfiguredPullRequestClient{Logger: logger}
+	}
+	if judge == nil {
+		judge = relevance.UnconfiguredRelevanceJudge{}
+	}
+	return &ProposalEvaluateWorker{
+		pool:     pool,
+		svc:      svc,
+		prClient: prClient,
+		judge:    judge,
+		logger:   logger,
+	}
+}
+
 type evaluatedPRDiffEvidence struct {
 	PRNumber              int32    `json:"pr_number"`
 	VerifiedCommitSHA     string   `json:"verified_commit_sha,omitempty"`
