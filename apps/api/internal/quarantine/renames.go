@@ -47,10 +47,18 @@ type GitHubCredentials struct {
 // PathPrefixes optionally strips configured test-root prefixes (e.g. ["tests", "apps/web/e2e"])
 // when mapping repo-relative Git paths to runner-relative spec paths (such as Playwright testDir).
 type GitHubWebhookSettings struct {
-	AutoMigrateRenames       *bool    `json:"auto_migrate_renames,omitempty"`
-	AutoBurnInOnPRMerge      *bool    `json:"auto_burn_in_on_pr_merge,omitempty"`
-	TriggerBurnInOnSpecTouch *bool    `json:"trigger_burn_in_on_spec_touch,omitempty"`
-	PathPrefixes             []string `json:"path_prefixes,omitempty"`
+	AutoMigrateRenames          *bool    `json:"auto_migrate_renames,omitempty"`
+	AutoBurnInOnPRMerge         *bool    `json:"auto_burn_in_on_pr_merge,omitempty"`
+	TriggerBurnInOnSpecTouch    *bool    `json:"trigger_burn_in_on_spec_touch,omitempty"`
+	PathPrefixes                []string `json:"path_prefixes,omitempty"`
+	PublishCheckRuns            *bool    `json:"publish_check_runs,omitempty"`
+	CheckRunName                string   `json:"check_run_name,omitempty"`
+	AppBaseURL                  string   `json:"app_base_url,omitempty"`
+	AllowedApproverGitHubLogins []string `json:"allowed_approver_github_logins,omitempty"`
+}
+
+func (g GitHubWebhookSettings) publishCheckRuns() bool {
+	return g.PublishCheckRuns != nil && *g.PublishCheckRuns
 }
 
 func (g GitHubWebhookSettings) autoMigrateRenames() bool {
@@ -131,14 +139,19 @@ type BurnInEnqueuedDTO struct {
 
 // GitHubWebhookResult is returned by POST /api/v1/webhooks/github[/{external_tenant_id}].
 type GitHubWebhookResult struct {
-	Action          string              `json:"action"` // "processed" | "duplicate_ignored" | "ignored"
-	Reason          string              `json:"reason,omitempty"`
-	RepoID          *uuid.UUID          `json:"repo_id,omitempty"`
-	PRNumber        *int32              `json:"pr_number,omitempty"`
-	MigratedSpecs   int                 `json:"migrated_specs"`
-	RenameSkipped   int                 `json:"rename_skipped,omitempty"`
-	RenameConflicts []ConflictRenameDTO `json:"rename_conflicts,omitempty"`
-	BurnInEnqueued  []BurnInEnqueuedDTO `json:"burn_in_enqueued"`
+	Action             string              `json:"action"` // "processed" | "duplicate_ignored" | "ignored"
+	Reason             string              `json:"reason,omitempty"`
+	RepoID             *uuid.UUID          `json:"repo_id,omitempty"`
+	PRNumber           *int32              `json:"pr_number,omitempty"`
+	MigratedSpecs      int                 `json:"migrated_specs"`
+	RenameSkipped      int                 `json:"rename_skipped,omitempty"`
+	RenameConflicts    []ConflictRenameDTO `json:"rename_conflicts,omitempty"`
+	BurnInEnqueued     []BurnInEnqueuedDTO `json:"burn_in_enqueued"`
+	CheckRunID         *uuid.UUID          `json:"check_run_id,omitempty"`
+	RequestedAction    string              `json:"requested_action,omitempty"`
+	QuarantineRecordID *uuid.UUID          `json:"quarantine_record_id,omitempty"`
+	ApprovalRequestID  *uuid.UUID          `json:"approval_request_id,omitempty"`
+	RerunJobID         *uuid.UUID          `json:"rerun_job_id,omitempty"`
 }
 
 // SetPullRequestClient attaches the GitHub pull-request files client for PR-merge webhooks.
@@ -346,12 +359,60 @@ func (s *Service) HandleGitHubWebhook(
 
 	// Step 2: Now safe to parse verified GitHub webhook JSON.
 	ev := strings.ToLower(strings.TrimSpace(eventType))
-	if ev != "pull_request" {
+	if ev != "pull_request" && ev != "check_run" {
 		return GitHubWebhookResult{
 			Action:         "ignored",
 			Reason:         "unsupported_event_" + ev,
 			BurnInEnqueued: []BurnInEnqueuedDTO{},
 		}, nil
+	}
+
+	if ev == "check_run" {
+		var installEnvelope struct {
+			Installation *struct {
+				ID int64 `json:"id"`
+			} `json:"installation"`
+		}
+		if err := json.Unmarshal(rawBody, &installEnvelope); err != nil {
+			return GitHubWebhookResult{}, fmt.Errorf("%w: invalid github check_run webhook JSON", ErrValidation)
+		}
+		var payloadInstallID int64
+		if installEnvelope.Installation != nil {
+			payloadInstallID = installEnvelope.Installation.ID
+		}
+		if !hasCfg {
+			if payloadInstallID <= 0 {
+				return GitHubWebhookResult{}, ErrWebhookUnauthorized
+			}
+			cipher := s.getIntegrationCipher()
+			if !cipher.Configured() {
+				return GitHubWebhookResult{}, ErrEncryptionNotConfigured
+			}
+			row, err := queries.LookupWebhookIntegrationConfig(ctx, sqlcdb.LookupWebhookIntegrationConfigParams{
+				PProvider:         IntegrationProviderGitHub,
+				PExternalTenantID: strconv.FormatInt(payloadInstallID, 10),
+			})
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return GitHubWebhookResult{}, ErrWebhookUnauthorized
+				}
+				return GitHubWebhookResult{}, err
+			}
+			aad := secrets.CredentialAAD(row.OrgID.String(), IntegrationProviderGitHub)
+			rawCreds, err := cipher.Decrypt(aad, row.EncryptedCredentials, row.KeyVersion)
+			if err != nil {
+				return GitHubWebhookResult{}, ErrWebhookUnauthorized
+			}
+			var creds GitHubCredentials
+			if err := json.Unmarshal(rawCreds, &creds); err != nil {
+				return GitHubWebhookResult{}, ErrWebhookUnauthorized
+			}
+			if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(creds.WebhookSecret)), []byte(globalSecret)) != 1 {
+				return GitHubWebhookResult{}, ErrWebhookUnauthorized
+			}
+			cfgRow = row
+		}
+		return s.handleGitHubCheckRunWebhook(ctx, cfgRow, extTenantParam, hasCfg, deliveryID, rawBody)
 	}
 
 	var payload struct {

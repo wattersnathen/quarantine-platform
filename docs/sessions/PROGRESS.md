@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 7 + Mode B GitHub App Live Validation Complete (`7A`–`7D` + ADR 006 + `5B` Mode B Live Validation)
-- **Next Recommended Slice**: Plan & start **Phase 8** (candidates: GitHub Check Run `requested_action` interactive buttons, production container/release hardening, or multi-runner Tier 1 adapters)
+- **Active Phase**: Phase 8 — Production Readiness, Interactive GitHub Workflows & Ecosystem (`8A` Complete)
+- **Next Recommended Slice**: **`8B` — Production Container, CI/CD & Release Hardening** (or **`8C` — Multi-Runner Tier 1 Adapters**; see Phase 8 Roadmap below)
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`, `docs/adr/005-configurable-autonomy-telemetry-and-embedded-mcp-assistant.md`, `docs/adr/006-frontend-design-system-control-plane-and-triage-workbench.md`
 
 ---
@@ -48,6 +48,11 @@
 - [x] **`7C` — Triage Surfaces Refactor, CI Polish & Phase 7 Checkpoint**: Visual Lifecycle Stepper, Inline Screenshot/`error-context.md` Drift Workbench, streamlined Approvals Inbox with 1-Click Undo, Flake Radar, `qctl` ANSI stripping / Check Run polish, retired `[data-legacy-surface="true"]`, plus `docs/adr/006-frontend-design-system-control-plane-and-triage-workbench.md`.
 - [x] **`7D` — Local Dev Seeder & Scenario Testing Harness**: Idempotent Go CLI (`apps/api/cmd/seed` + `make seed` / `make seed-reset`) connecting as `app_user` (`FORCE RLS`) with `--clerk-org-id` & `--profile` support (`full`, `onboarding-empty`, `shadow-trial`, `high-debt`) seeding all 9 lifecycle states, local MinIO sample artifacts, 30-day CI & AI/MCP FinOps rollups, 30+ paginated waste alerts, Layer 3 feedback, and isolated secondary orgs for interactive exploration & modular Playwright tests.
 
+### Phase 8 — Interactive GitHub Workflows, Production Hardening & Multi-Runner Tier 1
+- [x] **`8A` — GitHub App Check Runs & Interactive `requested_action` Buttons**: Tenant-isolated `github_check_runs` schema (`00016` with `FORCE RLS`, `sync_lease_until` serialization, cycle-scoped `action_targets` JSONB, and `github_check_run` `decision_surface`), SSRF/redirect-hardened Mode B `CheckRunClient` (`checks: write` single-repo tokens, 50-annotation batching, 255-rune titles, sanitized errors), async River `PublishCheckRunWorker` + pre-egress secret redaction + orphaned-`PENDING` repair, `check_run` (`requested_action`) inbound webhook with fail-closed `allowed_approver_github_logins` & bot rejection (Approve/Reject Quarantine & Unquarantine, Trigger Burn-In/Heartbeat, 1-Click Undo Auto-Quarantine, Shadow Mode 0-button guard, and in-place `PATCH` refresh), `GET /api/v1/repos/{id}/check-runs`, Settings UI controls, and runbook updates.
+- [ ] **`8B` — Production Container, CI/CD & Release Hardening**: Multi-stage non-root Dockerfiles for `apps/api` and `apps/web` (`output: 'standalone'`), readiness/liveness probes, migration runner entrypoint, and GitHub Actions CI/CD workflows (`go test -race`, `sqlc`/OpenAPI checks, container builds, multi-arch `qctl` release binaries + SHA-256 checksums).
+- [ ] **`8C` — Multi-Runner Tier 1 Adapters + Phase 8 Checkpoint**: Native Tier 1 plugin for Vitest/Jest or Pytest (discovery-time `skip` via `/quarantine-manifest`, muted output, presigned artifact upload, Invariants #6 & #11) plus `docs/adr/007-*.md`.
+
 ### Post-MVP Captured Roadmap Blueprints (Future Planning — Not Yet Scheduled)
 - **`docs/roadmap/configurable-autonomy-and-mcp.md`**: Phase 6 blueprint (completed across `6A`–`6C`) plus Mode B GitHub App live validation radar item.
 - **`docs/roadmap/frontend-ux-redesign.md`**: Phase 7 formal UI/UX refactor blueprint (`7A`–`7D` complete + ADR 006).
@@ -55,6 +60,31 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2027-01-01
+- **Completed (`8A` — GitHub App Check Runs & Interactive `requested_action` Buttons)**:
+  - **Contract, Schema & `sqlc`** (`apps/api/internal/db/migrations/00016_github_check_runs.sql`, `apps/api/internal/db/queries/github_check_runs.sql`, `apps/api/internal/db/sqlc/github_check_runs.sql.go`, `pkg/api/openapi.yaml` `v0.18.0`, `apps/api/internal/seed/seed.go`):
+    - Added tenant-isolated `github_check_runs` (`FORCE ROW LEVEL SECURITY`, `org_id`-leading indexes, `UNIQUE (org_id, test_run_id)`, `UNIQUE (org_id, repo_id, github_check_run_id) WHERE github_check_run_id > 0`, `revision`/`published_revision` guards, `sync_lease_until` single-flight lease, cycle-scoped `action_targets` JSONB, and no `DELETE` for `app_user` per Invariants #1, #5, #10, #24).
+    - Extended `approval_requests.decision_surface` and `llm_human_feedback.decision_surface` CHECK constraints to allow `'github_check_run'`.
+    - Added wildcard-aware (`variant_key = '*'`) `ListTestRunResultsForCheckRun` returning `active_quarantine_variant_key` so wildcard quarantines never mislabel buttons with a single concrete browser variant.
+    - Added `GET /api/v1/repos/{id}/check-runs` and updated `/api/v1/webhooks/github[/{external_tenant_id}]` schemas (including `409` Conflict documentation) in `pkg/api/openapi.yaml`.
+  - **Mode B GitHub `CheckRunClient` & Async `PublishCheckRunWorker`** (`apps/api/internal/integrations/github/check_runs.go`, `check_runs_test.go`, `apps/api/internal/quarantine/github_check_runs.go`, `service.go`, `river_workers.go`, `apps/api/cmd/server/main.go`):
+    - Built SSRF-safe, redirect-blocking `HTTPCheckRunClient` minting least-privilege single-repo `checks: write` installation tokens via `AppInstallationTokenProvider.TokenForPermissions`, clamping `Annotation.Title` to 255 runes, completing Batch 1 immediately so >50-annotation `PATCH` retries never strand Check Runs `in_progress`, and returning sanitized HTTP status errors (never persisting raw upstream error bodies).
+    - Enqueues `PublishCheckRunArgs` transactionally inside `IngestRun`'s `WithTenantTx` when `publish_check_runs: true` on CI runs (zero sync GitHub HTTP calls in ingestion — Invariant #12).
+    - Serializes outbound publishes per `(org_id, check_run_id)` via `ClaimGitHubCheckRunSyncLease` + River `JobSnooze`, applies pre-egress secret redaction (`Bearer`/`Basic`, JWTs, `ghp_`/`ghs_`/`qtk_live_`/`qtk_agt_`/`AIza`/`xox-`, cookies, URL userinfo) + Markdown newline flattening, omits interactive buttons in Shadow Mode (Invariant #27), persists `github_check_run_id` safely via checked `SaveGitHubCheckRunExternalID`, uses `context.WithoutCancel` on final error persistence, and repairs orphaned `PENDING` check runs in `HeartbeatSweepWorker`.
+  - **Interactive `check_run.requested_action` Webhook & Settings UI** (`apps/api/internal/quarantine/renames.go`, `approvals.go`, `autonomy.go`, `reruns.go`, `integrations.go`, `apps/api/internal/httpapi/router.go`, `rename_handlers.go`, `apps/web/src/components/settings/IntegrationsManager.tsx`, `apps/web/src/lib/types.ts`, `api-client.ts`, `docs/pilot-runbook.md`):
+    - Extended `/api/v1/webhooks/github[/{external_tenant_id}]` to handle HMAC-verified `check_run` (`requested_action`) events with CWE-862 installation parity, `publish_check_runs` kill-switch enforcement, fail-closed human allowlist (`settings.allowed_approver_github_logins`), and Bot sender rejection (Invariant #15).
+    - Routes all 7 interactive buttons (`approve_q`, `reject_q`, `approve_unq`, `reject_unq`, `trigger_burnin`, `trigger_heartbeat`, `undo_auto_q`) through centralized Go domain services with atomic `processed_webhook_events` deduplication, `expected_state` + `recovery_cycle` guards, and in-place Check Run `PATCH` refresh (Invariant #8, #9, #14, #24).
+    - Exposed `publish_check_runs`, `check_run_name`, `app_base_url` (`https://`-validated), and fail-closed `allowed_approver_github_logins` in `/settings?tab=integrations` and updated `docs/pilot-runbook.md` Section 3.
+  - **Integration-Test-First & Pre-PR Adversarial Review**:
+    - Added `apps/api/test/integration/slice8a_github_check_runs_test.go` (`TestSlice8A_GitHubCheckRun_AsyncPublishAndInteractiveApproveReject`, `TestSlice8A_GitHubCheckRun_BurnInHeartbeatUnquarantineCycleAndUndo`, `TestSlice8A_GitHubCheckRun_ShadowModeNoButtonsAndUnboundFailClosed`).
+    - Delegated fresh read-only `Adversarial PR Auditor` across all 8 domains (**3 HIGH, 4 MEDIUM, 1 LOW**) and resolved all 8 findings before re-verifying `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...` (all 21 packages green), `pnpm --dir apps/web typecheck`, and `NEXT_DIST_DIR=.next-build pnpm --dir apps/web build`.
+- **Gotchas / Edge Cases Discovered**:
+  - **Concurrent revision publishes per `CheckRunID`**: Including `TargetRevision` in River's uniqueness key without a DB lease lets two revisions for the same Check Run race `POST` (creating duplicates) or land `PATCH` out of order; adding `sync_lease_until` + `ClaimGitHubCheckRunSyncLease` + `river.JobSnooze` serializes publishes cleanly per Check Run while letting newer revisions coalesce.
+  - **`LEFT JOIN LATERAL` nullability in `sqlc`**: `sqlc` infers non-pointer Go types (`uuid.UUID`, `string`, `int32`) for columns returned by a `LEFT JOIN LATERAL` subquery; explicitly wrap nullable lateral outputs in `COALESCE(..., '00000000-0000-0000-0000-000000000000'::uuid)::uuid` / `COALESCE(..., '')::text` to guarantee NULL-safe scans.
+  - **`llm_human_feedback.decision_surface` CHECK parity**: Whenever adding a new human approval/revert surface (like `'github_check_run'`), update BOTH `approval_requests.decision_surface` AND `llm_human_feedback.decision_surface` CHECK constraints so Layer 3 feedback inserts succeed cleanly.
+- **Next Session Prompt Suggestion**: *"Merge PR for `feature/8a-github-check-run-actions`, then start a fresh session for Slice `8B — Production Container, CI/CD & Release Hardening` (Dockerfiles, health probes, GitHub Actions CI/CD, and multi-arch `qctl` releases) from `docs/sessions/PROGRESS.md`."*
+
+### Previous Session (`5B`) Summary
 - **Date**: 2027-01-01
 - **Completed (`5B` — Mode B GitHub App Live Validation & Day-2 Repo Installation Binding)**:
   - **Day-2 Mode A → Mode B Repo Upgrade Endpoint & UI** (`pkg/api/openapi.yaml` `v0.17.0`, `apps/api/internal/db/queries/tenancy.sql`, `apps/api/internal/db/sqlc/tenancy.sql.go`, `apps/api/internal/httpapi/router.go`, `apps/api/internal/httpapi/handlers.go`, `apps/web/src/lib/api-client.ts`, `apps/web/src/components/settings/IntegrationsManager.tsx`, `docs/pilot-runbook.md`):

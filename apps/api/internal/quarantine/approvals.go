@@ -251,6 +251,10 @@ func (s *Service) ListApprovalsByQuarantine(ctx context.Context, recordID uuid.U
 // corresponding centralized state-machine transition atomically inside a single WithTenantTx
 // (Invariants #8, #9, #15, #24, #25).
 func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalInput) (DecideApprovalResponse, error) {
+	return s.decideApprovalRequestInternal(ctx, in, nil)
+}
+
+func (s *Service) decideApprovalRequestInternal(ctx context.Context, in DecideApprovalInput, hooks *checkRunWebhookTxHooks) (DecideApprovalResponse, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return DecideApprovalResponse{}, tenant.ErrMissingTenantContext
@@ -282,6 +286,10 @@ func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalIn
 	}
 	switch surface {
 	case "api", "web":
+	case DecisionSurfaceGitHubCheckRun:
+		if hooks == nil {
+			return DecideApprovalResponse{}, fmt.Errorf("%w: surface must be api or web", ErrValidation)
+		}
 	default:
 		return DecideApprovalResponse{}, fmt.Errorf("%w: surface must be api or web", ErrValidation)
 	}
@@ -361,6 +369,27 @@ func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalIn
 
 		if approval.QuarantineRecordID != rec.ID || approval.TestSpecID != spec.ID {
 			return ErrNotFound
+		}
+		if hooks != nil {
+			inserted, dErr := q.InsertProcessedWebhookEvent(ctx, sqlcdb.InsertProcessedWebhookEventParams{
+				OrgID:              tc.OrgID,
+				Provider:           IntegrationProviderGitHub,
+				ExternalTenantID:   hooks.ExternalTenantID,
+				DedupeKey:          hooks.DedupeKey,
+				QuarantineRecordID: &rec.ID,
+			})
+			if dErr != nil {
+				return dErr
+			}
+			if inserted == 0 {
+				return errWebhookDuplicateDelivery
+			}
+			if hooks.ExpectedState != nil && State(rec.Status) != *hooks.ExpectedState {
+				return fmt.Errorf("%w: expected state %s (current=%s)", ErrInvalidTransition, *hooks.ExpectedState, rec.Status)
+			}
+			if hooks.ExpectedCycle != nil && rec.RecoveryCycle != *hooks.ExpectedCycle {
+				return fmt.Errorf("%w: recovery_cycle %d does not match active cycle %d", ErrInvalidTransition, *hooks.ExpectedCycle, rec.RecoveryCycle)
+			}
 		}
 		if approval.Decision != ApprovalDecisionPending {
 			return ErrApprovalRequestAlreadyDecided
@@ -579,6 +608,12 @@ func (s *Service) DecideApprovalRequest(ctx context.Context, in DecideApprovalIn
 				Force:              false,
 			}, nil); err != nil {
 				return fmt.Errorf("enqueue ownership resolve job: %w", err)
+			}
+		}
+
+		if hooks != nil {
+			if err := s.bumpAndEnqueueCheckRunRefreshTx(ctx, q, tx, tc.OrgID, hooks.CheckRunID, hooks.ActionSummary); err != nil {
+				return fmt.Errorf("enqueue check run refresh: %w", err)
 			}
 		}
 

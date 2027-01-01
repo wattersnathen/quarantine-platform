@@ -416,6 +416,7 @@ func resetTargetOrgs(ctx context.Context, poolCfg *pgxpool.Config, targetOrgIDs 
 		"test_spec_renames",
 		"analytics_daily_repo_metrics",
 		"artifacts",
+		"github_check_runs",
 		"test_run_results",
 		"test_runs",
 		"rerun_jobs",

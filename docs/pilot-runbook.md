@@ -152,11 +152,11 @@ Use this mode to validate full multi-tenant per-installation authority (CWE-862)
    - **Webhook**: Active, URL = `https://<your-api-domain>/api/v1/webhooks/github/<installation_id>` (preferred per-tenant route verifying against the encrypted secret stored via `PUT /api/v1/integrations/github`; if using the unscoped `/api/v1/webhooks/github` route instead, you must also set `GITHUB_WEBHOOK_SECRET` in `apps/api/.env` matching the App's webhook secret).
    - **Repository permissions (least privilege)**:
      - `Actions`: **Read and write** (`workflow_dispatch` for Heartbeat / Burn-In / Diagnose)
-     - `Checks`: **Read and write** (`Quarantine Guard` Check Run annotations)
+     - `Checks`: **Read and write** (Server-published GitHub App Check Runs & interactive `requested_action` buttons)
      - `Contents`: **Read-only** (`CODEOWNERS`, `quarantine.yaml` sync, blame ownership)
      - `Pull requests`: **Read-only** (PR-diff overlap verification & PR-merge file lists)
      - `Metadata`: **Read-only** (required by GitHub)
-   - **Subscribe to events**: `Pull request`.
+   - **Subscribe to events**: `Pull request`, `Check run`.
    - Generate and download a **Private key (`.pem`)** and note the numeric **App ID**.
 2. **Install the GitHub App** on your target GitHub account/org (selecting the target repo(s)) and note the numeric **Installation ID** from the installation URL (`/settings/installations/<INSTALLATION_ID>`).
 3. **Configure `apps/api/.env`** (remove or clear `GITHUB_DISPATCH_TOKEN` / `GITHUB_PR_TOKEN` / `GITHUB_OWNERSHIP_TOKEN` — `GITHUB_APP_ID` takes precedence automatically):
@@ -186,8 +186,8 @@ Use this mode to validate full multi-tenant per-installation authority (CWE-862)
        -d '{"github_installation_id": 12345678}'
      ```
      *(Requires human approval authority: `actor_type = user`, `repos:write` + `quarantine:approve`. Passing `null` only removes the repository's installation binding—it does **not** fall back to PAT-based Mode A while `GITHUB_APP_ID` is configured; new dispatches fail closed until rebound or until the server is switched to [Mode A](#mode-a--pilot-quickstart-single-org-pinned-fine-grained-pat--repo-webhook).)*
-   - Configure `PUT /api/v1/integrations/github` (or `/settings?tab=integrations`) with `"external_tenant_id": "12345678"` (matching the numeric installation ID) and the App's `webhook_secret`.
-6. **Verify CWE-862 isolation**: Attempting to register a repository owned by a different GitHub account/org under that installation ID returns `403 github_installation_unauthorized`, and `DispatchRerunWorker` / `ProposalEvaluateWorker` mint short-lived tokens scoped strictly to that single repository.
+   - Configure `PUT /api/v1/integrations/github` (or `/settings?tab=integrations`) with `"external_tenant_id": "12345678"` (matching the numeric installation ID), the App's `webhook_secret`, and optionally `"publish_check_runs": true`, `"check_run_name": "Quarantine Platform"`, `"app_base_url": "https://<your-web-domain>"`, and `"allowed_approver_github_logins": ["<your-github-login>"]` (fail-closed human approver allowlist for interactive Check Run buttons; Shadow Mode repos automatically omit mutating buttons).
+6. **Verify CWE-862 & Check Run `requested_action` isolation**: Attempting to register a repository owned by a different GitHub account/org under that installation ID returns `403 github_installation_unauthorized`, `DispatchRerunWorker` / `ProposalEvaluateWorker` / `PublishCheckRunWorker` mint short-lived tokens scoped strictly to that single repository, and clicking an interactive Check Run button as a GitHub user not listed in `allowed_approver_github_logins` (or as any `Bot` sender) returns `403 Forbidden`.
 
 ---
 

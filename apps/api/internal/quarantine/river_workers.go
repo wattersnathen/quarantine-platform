@@ -319,6 +319,9 @@ func (w *HeartbeatSweepWorker) Work(ctx context.Context, job *river.Job[Heartbea
 			if err := repairOrphanedPendingAgentDeliveriesTx(tenantCtx, tx, w.schema, orgID); err != nil {
 				return err
 			}
+			if err := repairOrphanedPendingCheckRunsTx(tenantCtx, tx, w.schema, orgID); err != nil {
+				return err
+			}
 
 			candidates, err := q.ListHeartbeatCandidatesForOrg(tenantCtx, orgID)
 			if err != nil {
@@ -454,6 +457,43 @@ func repairOrphanedPendingAgentDeliveriesTx(ctx context.Context, tx pgx.Tx, rive
 	return err
 }
 
+// repairOrphanedPendingCheckRunsTx finalizes any PENDING github_check_runs whose River publish
+// job reached discarded/cancelled (e.g., due to a DB blip on the final attempt) and clears
+// any expired sync_lease_until so stale PENDING rows never wedge indefinitely.
+func repairOrphanedPendingCheckRunsTx(ctx context.Context, tx pgx.Tx, riverSchema string, orgID uuid.UUID) error {
+	schema := strings.TrimSpace(riverSchema)
+	if schema == "" {
+		schema = db.RiverSchema
+	}
+	sanitized := pgx.Identifier{schema}.Sanitize()
+	query := fmt.Sprintf(`
+		UPDATE github_check_runs cr
+		SET sync_status = 'FAILED',
+		    sync_error = COALESCE(NULLIF(cr.sync_error, ''), 'check run publish job exhausted retries or was cancelled'),
+		    sync_lease_until = NULL,
+		    updated_at = now()
+		WHERE cr.org_id = $1
+		  AND cr.sync_status = 'PENDING'
+		  AND EXISTS (
+		      SELECT 1
+		      FROM %s.river_job j
+		      WHERE j.kind = $2
+		        AND j.args->>'check_run_id' = cr.id::text
+		        AND j.state IN ('discarded', 'cancelled')
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM %s.river_job j2
+		      WHERE j2.kind = $2
+		        AND j2.args->>'check_run_id' = cr.id::text
+		        AND j2.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
+		  )
+	`, sanitized, sanitized)
+
+	_, err := tx.Exec(ctx, query, orgID, JobKindPublishCheckRun)
+	return err
+}
+
 func isHeartbeatDue(cand sqlcdb.ListHeartbeatCandidatesForOrgRow, eff policy.EffectivePolicy, now time.Time, forceAll bool) bool {
 	if forceAll {
 		return cand.EnforcementMode == policy.ModeSkip
@@ -504,6 +544,7 @@ type RiverConfig struct {
 	JiraCommentSnoozeInterval        time.Duration
 	OwnershipClient                  github.OwnershipClient
 	PullRequestClient                github.PullRequestClient
+	CheckRunClient                   github.CheckRunClient
 	RelevanceJudge                   relevance.RelevanceJudge
 }
 
@@ -599,6 +640,16 @@ func NewRiverClient(
 	if prClient == nil {
 		prClient = github.UnconfiguredPullRequestClient{Logger: cfg.Logger}
 	}
+	checkRunClient := cfg.CheckRunClient
+	if checkRunClient == nil {
+		checkRunClient = github.UnconfiguredCheckRunClient{Logger: cfg.Logger}
+	}
+	river.AddWorker(workers, &PublishCheckRunWorker{
+		pool:       pool,
+		client:     checkRunClient,
+		fastSnooze: cfg.FastRetryForTest,
+		logger:     cfg.Logger,
+	})
 	relJudge := cfg.RelevanceJudge
 	if relJudge == nil {
 		relJudge = relevance.UnconfiguredRelevanceJudge{}

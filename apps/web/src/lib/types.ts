@@ -36,6 +36,38 @@ export interface Repository {
   created_at: string;
 }
 
+export interface CheckRunActionTarget {
+  action: string;
+  quarantine_record_id: string;
+  approval_request_id?: string;
+  test_spec_id: string;
+  recovery_cycle: number;
+  expected_state: SpecState;
+  canonical_name: string;
+  variant_key: string;
+}
+
+export interface GitHubCheckRun {
+  id: string;
+  org_id: string;
+  repo_id: string;
+  test_run_id: string;
+  head_sha: string;
+  check_name: string;
+  github_check_run_id: number;
+  github_html_url: string;
+  conclusion: '' | 'success' | 'failure' | 'neutral' | 'action_required';
+  sync_status: 'PENDING' | 'SYNCED' | 'FAILED';
+  sync_error: string;
+  revision: number;
+  published_revision: number;
+  action_targets: Record<string, CheckRunActionTarget>;
+  last_action_summary: string;
+  last_synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface APIKey {
   id: string;
   org_id: string;

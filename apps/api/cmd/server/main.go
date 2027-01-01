@@ -82,6 +82,7 @@ func main() {
 	var dispatcher github.WorkflowDispatcher = github.UnconfiguredWorkflowDispatcher{Logger: logger}
 	var ownershipClient github.OwnershipClient = github.UnconfiguredOwnershipClient{Logger: logger}
 	var prClient github.PullRequestClient = github.UnconfiguredPullRequestClient{Logger: logger}
+	var checkRunClient github.CheckRunClient = github.UnconfiguredCheckRunClient{Logger: logger}
 	if appID := strings.TrimSpace(os.Getenv("GITHUB_APP_ID")); appID != "" {
 		pemStr := strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY"))
 		if pemStr == "" {
@@ -110,7 +111,11 @@ func main() {
 			BaseURL:       ghAPIURL,
 			TokenProvider: appTP,
 		})
-		logger.Info("github app per-installation workflow_dispatch, ownership & PR clients enabled", "app_id", appID)
+		checkRunClient = github.NewHTTPCheckRunClient(github.CheckRunClientConfig{
+			BaseURL:       ghAPIURL,
+			TokenProvider: appTP,
+		})
+		logger.Info("github app per-installation workflow_dispatch, ownership, PR & check-run clients enabled", "app_id", appID)
 	} else if ghToken := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_TOKEN")); ghToken != "" {
 		rawOrgID := strings.TrimSpace(os.Getenv("GITHUB_DISPATCH_ALLOWED_ORG_ID"))
 		allowedOrgID, err := uuid.Parse(rawOrgID)
@@ -291,6 +296,7 @@ func main() {
 	qSvc.SetIntegrationCipher(integrationCipher)
 	qSvc.SetOwnershipClient(ownershipClient)
 	qSvc.SetPullRequestClient(prClient)
+	qSvc.SetCheckRunClient(checkRunClient)
 	if metricsReg != nil {
 		qSvc.SetMetricsRegistry(metricsReg)
 	}
@@ -304,6 +310,7 @@ func main() {
 		IntegrationCipher: integrationCipher,
 		OwnershipClient:   ownershipClient,
 		PullRequestClient: prClient,
+		CheckRunClient:    checkRunClient,
 		RelevanceJudge:    relevanceJudge,
 	})
 	if err != nil {
@@ -360,6 +367,7 @@ func main() {
 		GitHubGlobalWebhookSecret: strings.TrimSpace(os.Getenv("GITHUB_WEBHOOK_SECRET")),
 		OwnershipClient:           ownershipClient,
 		PullRequestClient:         prClient,
+		CheckRunClient:            checkRunClient,
 		MetricsRegistry:           metricsReg,
 		SpanExporter:              spanExporter,
 		PrometheusMetricsEnabled:  promEnabled,

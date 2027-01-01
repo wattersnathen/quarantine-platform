@@ -31,6 +31,7 @@ type Config struct {
 	GitHubGlobalWebhookSecret        string
 	OwnershipClient                  github.OwnershipClient
 	PullRequestClient                github.PullRequestClient
+	CheckRunClient                   github.CheckRunClient
 	MetricsRegistry                  *telemetry.MetricsRegistry
 	SpanExporter                     telemetry.SpanExporter
 	PrometheusMetricsEnabled         bool
@@ -70,6 +71,9 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 	}
 	if cfg.PullRequestClient != nil {
 		qSvc.SetPullRequestClient(cfg.PullRequestClient)
+	}
+	if cfg.CheckRunClient != nil {
+		qSvc.SetCheckRunClient(cfg.CheckRunClient)
 	}
 	metricsReg := cfg.MetricsRegistry
 	if metricsReg == nil && cfg.PrometheusMetricsEnabled {
@@ -132,6 +136,7 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 			r.With(tenant.RequireScope("repos:write")).Put("/{id}/policy", h.handleUpdateRepoPolicy)
 			r.With(tenant.RequireScope("repos:write")).Post("/{id}/policy/sync-yaml", h.handleSyncRepoPolicyYAML)
 			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeQuarantineApprove, quarantine.ScopeQuarantinePropose)).Post("/{id}/autonomy/pause", h.handlePauseRepoAutonomy)
+			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/check-runs", h.handleListRepoCheckRuns)
 			r.With(tenant.RequireAnyScope("repos:read", quarantine.ScopeQuarantineRead)).Get("/{id}/renames", h.handleListRepoRenames)
 			r.With(tenant.RequireAnyScope("repos:write", quarantine.ScopeSpecsMigrate)).Post("/{id}/renames", h.handleMigrateRepoRenames)
 		})
