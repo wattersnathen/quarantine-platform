@@ -1678,6 +1678,9 @@ func (r *orgRunner) ensureRetiredSpec(repoID uuid.UUID, suite, filePath, title, 
 		if err != nil || done {
 			return err
 		}
+		if quarantine.State(existing.CurrentState) == quarantine.StateRetired {
+			return r.markScenarioCompleted(r.userCtx, existing.ID, "retired")
+		}
 	}
 	recID, err := r.ensureQuarantinedSpec(
 		repoID, suite, filePath, title, variant, policy.ModeSkip, owner,

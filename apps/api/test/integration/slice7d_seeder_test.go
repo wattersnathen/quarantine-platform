@@ -574,9 +574,12 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 		t.Fatalf("expected seed.Run with RequireArtifacts=true to fail when existing drift/diagnosing scenario lacks attached artifacts")
 	}
 
-	// 11. Partial multi-step scenario resumption: simulate an interrupted Burn-In
-	//     (product-gallery.spec.ts stuck at CANDIDATE_RECOVERY with 1/3 passes and no completion marker),
-	//     then run seed.Run(full) and verify it resumes cleanly to PROPOSED_UNQUARANTINE (3/3).
+	// 11. Partial multi-step scenario resumption & pre-marker RETIRED compatibility:
+	//     (a) Create product-gallery.spec.ts with an existing 3-iteration BURN_IN job and 1 committed
+	//         pass under the seeder's execution key (simulating crash mid-Burn-In with no completion marker).
+	//     (b) Create legacy v1-checkout-redirect.spec.ts already in RETIRED state with no completion marker.
+	//     Re-running seed.Run(full) MUST resume the existing Burn-In job without duplicating iter-1,
+	//     finish with exactly 3 distinct executions -> PROPOSED_UNQUARANTINE, and preserve RETIRED cleanly.
 	resumeOrg := "org_seed_resume_" + suffix
 	resumeRes1, err := seed.Run(ctx, seed.Options{
 		AppPool:           sharedEnv.appPool,
@@ -589,14 +592,17 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 		t.Fatalf("seed onboarding-empty for resume test: %v", err)
 	}
 	resumeRepoID := seedRepo(t, resumeRes1.Primary.OrgID, "acme/web-storefront")
+	if _, err := sharedEnv.adminPool.Exec(ctx, `UPDATE repositories SET policy_config = '{"burn_in_runs":3}'::jsonb WHERE id = $1`, resumeRepoID); err != nil {
+		t.Fatalf("set resume repo burn_in_runs=3: %v", err)
+	}
 	_, resumeUserKey := seedAPIKey(t, resumeRes1.Primary.OrgID, nil, "resume-user", "user", []string{
 		quarantine.ScopeQuarantineRead,
 		quarantine.ScopeQuarantineApprove,
 		quarantine.ScopeRunsIngest,
 		"repos:read",
 	})
-	// Create product-gallery.spec.ts in QUARANTINED (simulating crash before Burn-In rerun/passes).
-	crResp, crBody := doSeedTestJSONRequest(t, srv, http.MethodPost, "/api/v1/quarantines", resumeUserKey, map[string]any{
+	// (a) Quarantine product-gallery.spec.ts, start a 3-iteration BURN_IN job, and commit iter-1.
+	crResp, crBody := doJSONRequest(t, http.MethodPost, "/api/v1/quarantines", resumeUserKey, map[string]any{
 		"repo_id": resumeRepoID,
 		"identity": map[string]any{
 			"suite":      "web-e2e",
@@ -605,7 +611,7 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 			"variant":    "chromium",
 		},
 		"enforcement_mode": "soft_fail",
-		"reason_summary":   "Interrupted seed run before Burn-In",
+		"reason_summary":   "Interrupted seed run mid-Burn-In",
 		"failure": map[string]any{
 			"error_type":    "TimeoutError",
 			"error_message": "locator.click: Timeout 10000ms on [data-testid='addr-option-0']",
@@ -614,6 +620,83 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 	if crResp.StatusCode != http.StatusCreated {
 		t.Fatalf("setup partial quarantine failed (%d): %s", crResp.StatusCode, string(crBody))
 	}
+	var partialQ struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if err := json.Unmarshal(crBody, &partialQ); err != nil {
+		t.Fatalf("unmarshal partial quarantine: %v", err)
+	}
+	rrCreateResp, rrCreateBody := doJSONRequest(t, http.MethodPost, "/api/v1/quarantines/"+partialQ.ID.String()+"/reruns", resumeUserKey, map[string]any{
+		"mode":              "BURN_IN",
+		"ref":               "main",
+		"target_iterations": 3,
+		"trigger_reason":    "fix_pr_merged",
+	})
+	if rrCreateResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create partial burn-in rerun failed (%d): %s", rrCreateResp.StatusCode, string(rrCreateBody))
+	}
+	var origRerun struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if err := json.Unmarshal(rrCreateBody, &origRerun); err != nil {
+		t.Fatalf("unmarshal partial rerun: %v", err)
+	}
+	iter1Resp, iter1Body := doJSONRequest(t, http.MethodPost, "/api/v1/ingest/runs", resumeUserKey, map[string]any{
+		"repo_id":             resumeRepoID,
+		"run_type":            "burn_in",
+		"branch":              "main",
+		"commit_sha":          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"rerun_job_id":        origRerun.ID,
+		"rerun_execution_key": "seed-burnin-tests/catalog/product-gallery.spec.ts-iter-1",
+		"observations": []map[string]any{
+			{
+				"suite":       "web-e2e",
+				"file_path":   "tests/catalog/product-gallery.spec.ts",
+				"test_title":  "opens zoom lightbox on product gallery image click",
+				"variant":     "chromium",
+				"raw_outcome": "passed",
+				"duration_ms": 750,
+			},
+		},
+	})
+	if iter1Resp.StatusCode != http.StatusCreated {
+		t.Fatalf("ingest partial burn-in iter-1 failed (%d): %s", iter1Resp.StatusCode, string(iter1Body))
+	}
+
+	// (b) Pre-marker RETIRED spec (no seed.scenario.completed event).
+	retCreateResp, retCreateBody := doJSONRequest(t, http.MethodPost, "/api/v1/quarantines", resumeUserKey, map[string]any{
+		"repo_id": resumeRepoID,
+		"identity": map[string]any{
+			"suite":      "web-e2e",
+			"file_path":  "tests/legacy/v1-checkout-redirect.spec.ts",
+			"test_title": "redirects legacy v1 checkout URL to v2",
+			"variant":    "chromium",
+		},
+		"enforcement_mode": "skip",
+		"reason_summary":   "Pre-marker retired spec setup",
+		"failure": map[string]any{
+			"error_type":    "AssertionError",
+			"error_message": "404 Not Found on /v1/checkout",
+		},
+	})
+	if retCreateResp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup pre-marker retired quarantine failed (%d): %s", retCreateResp.StatusCode, string(retCreateBody))
+	}
+	var retQ struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if err := json.Unmarshal(retCreateBody, &retQ); err != nil {
+		t.Fatalf("unmarshal pre-marker retired quarantine: %v", err)
+	}
+	retPatchResp, retPatchBody := doJSONRequest(t, http.MethodPatch, "/api/v1/quarantines/"+retQ.ID.String(), resumeUserKey, map[string]any{
+		"target_state":   "RETIRED",
+		"reason_summary": "Retired before completion marker existed",
+	})
+	if retPatchResp.StatusCode != http.StatusOK {
+		t.Fatalf("retire pre-marker spec failed (%d): %s", retPatchResp.StatusCode, string(retPatchBody))
+	}
+
+	// Now run seed.Run(full) to resume mid-Burn-In AND recognize the pre-marker RETIRED spec.
 	if _, err := seed.Run(ctx, seed.Options{
 		AppPool:           sharedEnv.appPool,
 		Profile:           seed.ProfileFull,
@@ -623,7 +706,38 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 	}); err != nil {
 		t.Fatalf("resuming partial full seed failed: %v", err)
 	}
-	resumedSpecsResp, resumedSpecsBody := doSeedTestJSONRequest(t, srv, http.MethodGet, "/api/v1/specs?limit=200", resumeUserKey, nil)
+
+	// Verify the original Burn-In job was resumed (not duplicated) with exactly 3 distinct executions.
+	resumedRerunsResp, resumedRerunsBody := doJSONRequest(t, http.MethodGet, "/api/v1/quarantines/"+partialQ.ID.String()+"/reruns", resumeUserKey, nil)
+	if resumedRerunsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET resumed reruns failed (%d): %s", resumedRerunsResp.StatusCode, string(resumedRerunsBody))
+	}
+	var resumedReruns struct {
+		Items []struct {
+			ID               uuid.UUID `json:"id"`
+			Mode             string    `json:"mode"`
+			Status           string    `json:"status"`
+			PassedIterations int32     `json:"passed_iterations"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(resumedRerunsBody, &resumedReruns); err != nil {
+		t.Fatalf("unmarshal resumed reruns: %v", err)
+	}
+	if len(resumedReruns.Items) != 1 || resumedReruns.Items[0].ID != origRerun.ID || resumedReruns.Items[0].PassedIterations != 3 || resumedReruns.Items[0].Status != string(quarantine.RerunStatusPassed) {
+		t.Fatalf("expected original BURN_IN job %s to reach PASSED with 3 iterations without creating a duplicate job, got: %s", origRerun.ID, string(resumedRerunsBody))
+	}
+	var distinctExecCount int
+	if err := sharedEnv.adminPool.QueryRow(ctx,
+		`SELECT COUNT(DISTINCT rerun_execution_key) FROM test_runs WHERE org_id = $1 AND rerun_job_id = $2`,
+		resumeRes1.Primary.OrgID, origRerun.ID,
+	).Scan(&distinctExecCount); err != nil {
+		t.Fatalf("count distinct rerun executions: %v", err)
+	}
+	if distinctExecCount != 3 {
+		t.Fatalf("expected exactly 3 distinct executions on original BURN_IN job %s, got %d", origRerun.ID, distinctExecCount)
+	}
+
+	resumedSpecsResp, resumedSpecsBody := doJSONRequest(t, http.MethodGet, "/api/v1/specs?limit=200", resumeUserKey, nil)
 	if resumedSpecsResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET resumed specs failed: %d", resumedSpecsResp.StatusCode)
 	}
@@ -636,7 +750,7 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 	if err := json.Unmarshal(resumedSpecsBody, &resumedSpecs); err != nil {
 		t.Fatalf("unmarshal resumed specs: %v", err)
 	}
-	foundResumed := false
+	foundResumed, foundRetired := false, false
 	for _, sp := range resumedSpecs.Items {
 		if sp.FilePath == "tests/catalog/product-gallery.spec.ts" {
 			foundResumed = true
@@ -644,9 +758,15 @@ func TestSlice7D_Seeder_FullProfile_AllNineStates_Artifacts_Rollups_Pagination_A
 				t.Fatalf("expected interrupted product-gallery.spec.ts to resume to PROPOSED_UNQUARANTINE, got %q", sp.CurrentState)
 			}
 		}
+		if sp.FilePath == "tests/legacy/v1-checkout-redirect.spec.ts" {
+			foundRetired = true
+			if sp.CurrentState != string(quarantine.StateRetired) {
+				t.Fatalf("expected pre-marker v1-checkout-redirect.spec.ts to remain RETIRED, got %q", sp.CurrentState)
+			}
+		}
 	}
-	if !foundResumed {
-		t.Fatalf("resumed product-gallery.spec.ts not found")
+	if !foundResumed || !foundRetired {
+		t.Fatalf("expected both resumed (%v) and pre-marker retired (%v) specs to be present", foundResumed, foundRetired)
 	}
 }
 
