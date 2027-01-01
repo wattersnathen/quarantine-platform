@@ -51,6 +51,32 @@ func (h *handler) handleMigrateRepoRenames(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (h *handler) handleListRepoCheckRuns(w http.ResponseWriter, r *http.Request) {
+	repoID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid repository id")
+		return
+	}
+
+	var limit int32 = 50
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.ParseInt(rawLimit, 10, 32)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid limit query parameter")
+			return
+		}
+		limit = int32(parsed)
+	}
+
+	items, err := h.qSvc.ListRepoCheckRuns(r.Context(), repoID, limit)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
 func (h *handler) handleListRepoRenames(w http.ResponseWriter, r *http.Request) {
 	repoID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {

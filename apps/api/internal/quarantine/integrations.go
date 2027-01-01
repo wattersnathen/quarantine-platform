@@ -306,6 +306,9 @@ func (s *Service) UpsertIntegrationConfig(ctx context.Context, in UpsertIntegrat
 		if err := json.Unmarshal(settingsBytes, &gCfg); err != nil {
 			return IntegrationConfigDTO{}, fmt.Errorf("%w: invalid github settings JSON", ErrValidation)
 		}
+		if err := validateGitHubCheckRunSettings(gCfg); err != nil {
+			return IntegrationConfigDTO{}, err
+		}
 	}
 
 	aad := secrets.CredentialAAD(tc.OrgID.String(), provider)

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.17.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Mode B GitHub App Repository Installation Binding).
+  version: 0.18.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Phase 8A GitHub App Check Runs & Interactive requested_action Buttons).
 servers:
   - url: http://localhost:8080
 security:
@@ -429,6 +429,46 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EffectivePolicyWithBudget"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/repos/{id}/check-runs:
+    get:
+      summary: List recent server-published GitHub App Check Runs for a repository
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Recent GitHub App Check Runs for the repository
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GitHubCheckRun"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1464,14 +1504,17 @@ paths:
 
   /api/v1/webhooks/github:
     post:
-      summary: Inbound GitHub pull_request webhook (raw-body HMAC-SHA256 verified; PR merges migrate renames & enqueue Burn-In)
+      summary: Inbound GitHub pull_request & check_run (requested_action) webhook (raw-body HMAC-SHA256 verified)
       security: []
       description: >
         Verifies X-Hub-Signature-256 against raw request bytes BEFORE parsing JSON (Invariant #19).
         On merged pull_request events targeting the repository's default_branch, migrates renamed spec
         files via server-authoritative test_key recomputation and transitions matching quarantined specs
         (linked fix PR or modified spec file) to CANDIDATE_RECOVERY with an atomic BURN_IN rerun job.
-        Never transitions specs directly to HEALTHY.
+        On check_run requested_action events, verifies installation binding and fail-closed human approver
+        allowlist (settings.allowed_approver_github_logins, Invariant #15), executes the cycle-scoped
+        interactive button action through the centralized state machine, and enqueues an async Check Run refresh.
+        Never transitions specs directly to HEALTHY without Burn-In.
       responses:
         "200":
           description: Webhook processed or ignored
@@ -1485,6 +1528,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Repository active quarantine budget exceeded or state conflict while executing check_run action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "413":
           $ref: "#/components/responses/BadRequest"
         "422":
@@ -1525,6 +1574,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Repository active quarantine budget exceeded or state conflict while executing check_run action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "413":
           $ref: "#/components/responses/BadRequest"
         "422":
@@ -4193,6 +4248,89 @@ components:
               match_reason:
                 type: string
                 enum: [linked_fix_pr, spec_file_modified]
+        check_run_id:
+          type: [string, "null"]
+          format: uuid
+        requested_action:
+          type: string
+        quarantine_record_id:
+          type: [string, "null"]
+          format: uuid
+        approval_request_id:
+          type: [string, "null"]
+          format: uuid
+        rerun_job_id:
+          type: [string, "null"]
+          format: uuid
+
+    GitHubCheckRun:
+      type: object
+      required:
+        - id
+        - org_id
+        - repo_id
+        - test_run_id
+        - head_sha
+        - check_name
+        - github_check_run_id
+        - github_html_url
+        - conclusion
+        - sync_status
+        - sync_error
+        - revision
+        - published_revision
+        - action_targets
+        - last_action_summary
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        repo_id:
+          type: string
+          format: uuid
+        test_run_id:
+          type: string
+          format: uuid
+        head_sha:
+          type: string
+        check_name:
+          type: string
+        github_check_run_id:
+          type: integer
+          format: int64
+        github_html_url:
+          type: string
+        conclusion:
+          type: string
+          enum: ["", success, failure, neutral, action_required]
+        sync_status:
+          type: string
+          enum: [PENDING, SYNCED, FAILED]
+        sync_error:
+          type: string
+        revision:
+          type: integer
+        published_revision:
+          type: integer
+        action_targets:
+          type: object
+          additionalProperties: true
+        last_action_summary:
+          type: string
+        last_synced_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
 
     AnalyticsSummary:
       type: object
@@ -4478,7 +4616,7 @@ components:
           type: [string, "null"]
         decision_surface:
           type: string
-          enum: ["", web, api, slack, system_ttl, auto_burnin]
+          enum: ["", web, api, slack, github_check_run, system_ttl, auto_burnin]
         decision_notes:
           type: string
         expires_at:

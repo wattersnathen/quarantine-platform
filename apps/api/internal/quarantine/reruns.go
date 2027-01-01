@@ -106,6 +106,10 @@ func IsTerminalRerunStatus(s RerunStatus) bool {
 // centralized state machine, writes domain_events, and enqueues DispatchRerunArgs via
 // River InsertTx inside a single atomic WithTenantTx transaction (Invariants #8, #9, #12).
 func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJobDTO, error) {
+	return s.createRerunInternal(ctx, in, nil)
+}
+
+func (s *Service) createRerunInternal(ctx context.Context, in CreateRerunInput, hooks *checkRunWebhookTxHooks) (RerunJobDTO, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return RerunJobDTO{}, tenant.ErrMissingTenantContext
@@ -154,6 +158,27 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 				return ErrNotFound
 			}
 			return err
+		}
+		if hooks != nil {
+			inserted, dErr := q.InsertProcessedWebhookEvent(ctx, sqlcdb.InsertProcessedWebhookEventParams{
+				OrgID:              tc.OrgID,
+				Provider:           IntegrationProviderGitHub,
+				ExternalTenantID:   hooks.ExternalTenantID,
+				DedupeKey:          hooks.DedupeKey,
+				QuarantineRecordID: &rec.ID,
+			})
+			if dErr != nil {
+				return dErr
+			}
+			if inserted == 0 {
+				return errWebhookDuplicateDelivery
+			}
+			if hooks.ExpectedState != nil && State(rec.Status) != *hooks.ExpectedState {
+				return fmt.Errorf("%w: expected state %s (current=%s)", ErrInvalidTransition, *hooks.ExpectedState, rec.Status)
+			}
+			if hooks.ExpectedCycle != nil && rec.RecoveryCycle != *hooks.ExpectedCycle {
+				return fmt.Errorf("%w: recovery_cycle %d does not match active cycle %d", ErrInvalidTransition, *hooks.ExpectedCycle, rec.RecoveryCycle)
+			}
 		}
 		if rec.ResolvedAt != nil {
 			return ErrRecordAlreadyResolved
@@ -256,6 +281,12 @@ func (s *Service) CreateRerun(ctx context.Context, in CreateRerunInput) (RerunJo
 		})
 		if err != nil {
 			return err
+		}
+
+		if hooks != nil {
+			if err := s.bumpAndEnqueueCheckRunRefreshTx(ctx, q, tx, tc.OrgID, hooks.CheckRunID, hooks.ActionSummary); err != nil {
+				return fmt.Errorf("enqueue check run refresh: %w", err)
+			}
 		}
 
 		dto = toRerunJobDTO(jobRow)

@@ -196,6 +196,10 @@ export function IntegrationsManager({
   const [ghAutoRenames, setGhAutoRenames] = useState(true);
   const [ghAutoBurnIn, setGhAutoBurnIn] = useState(true);
   const [ghBurnInOnTouch, setGhBurnInOnTouch] = useState(true);
+  const [ghPublishCheckRuns, setGhPublishCheckRuns] = useState(false);
+  const [ghCheckRunName, setGhCheckRunName] = useState('');
+  const [ghAppBaseURL, setGhAppBaseURL] = useState('');
+  const [ghAllowedApprovers, setGhAllowedApprovers] = useState('');
   const [ghEnabled, setGhEnabled] = useState(true);
   const [ghDirty, setGhDirty] = useState(false);
 
@@ -207,6 +211,10 @@ export function IntegrationsManager({
     setGhAutoRenames(true);
     setGhAutoBurnIn(true);
     setGhBurnInOnTouch(true);
+    setGhPublishCheckRuns(false);
+    setGhCheckRunName('');
+    setGhAppBaseURL('');
+    setGhAllowedApprovers('');
     setGhEnabled(true);
     setGhDirty(false);
   };
@@ -225,8 +233,15 @@ export function IntegrationsManager({
     setGhAutoRenames(s.auto_migrate_renames !== false);
     setGhAutoBurnIn(s.auto_burn_in_on_pr_merge !== false);
     setGhBurnInOnTouch(s.trigger_burn_in_on_spec_touch !== false);
+    setGhPublishCheckRuns(s.publish_check_runs === true);
+    setGhCheckRunName(typeof s.check_run_name === 'string' ? s.check_run_name : '');
+    setGhAppBaseURL(typeof s.app_base_url === 'string' ? s.app_base_url : '');
     const prefixes = Array.isArray(s.path_prefixes) ? (s.path_prefixes as string[]) : [];
     setGhPathPrefixes(prefixes.join(', '));
+    const approvers = Array.isArray(s.allowed_approver_github_logins)
+      ? (s.allowed_approver_github_logins as string[])
+      : [];
+    setGhAllowedApprovers(approvers.join(', '));
   }, [ghQuery.data, ghDirty]);
 
   const ghDestChanged = Boolean(
@@ -239,6 +254,10 @@ export function IntegrationsManager({
     mutationFn: (vars: { orgId: string }) => {
       if (ghBaseURL.trim()) {
         const err = validateStrictHTTPSURL(ghBaseURL, 'GitHub API Base URL');
+        if (err) throw new Error(err);
+      }
+      if (ghAppBaseURL.trim()) {
+        const err = validateStrictHTTPSURL(ghAppBaseURL, 'GitHub Check Run Dashboard Base URL');
         if (err) throw new Error(err);
       }
       if (ghDestChanged && !ghWebhookSecret.trim()) {
@@ -259,6 +278,10 @@ export function IntegrationsManager({
           auto_burn_in_on_pr_merge: ghAutoBurnIn,
           trigger_burn_in_on_spec_touch: ghBurnInOnTouch,
           path_prefixes: parseCSV(ghPathPrefixes),
+          publish_check_runs: ghPublishCheckRuns,
+          check_run_name: ghCheckRunName.trim() || undefined,
+          app_base_url: ghAppBaseURL.trim() || undefined,
+          allowed_approver_github_logins: parseCSV(ghAllowedApprovers),
         },
         field_mappings: ghQuery.data?.field_mappings,
         enabled: ghEnabled,
@@ -1046,6 +1069,19 @@ export function IntegrationsManager({
               <label className="inline-flex items-center gap-1.5 text-ink">
                 <input
                   type="checkbox"
+                  data-testid="gh-publish-check-runs-checkbox"
+                  checked={ghPublishCheckRuns}
+                  onChange={(e) => {
+                    setGhPublishCheckRuns(e.target.checked);
+                    setGhDirty(true);
+                  }}
+                  className="rounded accent-[var(--accent-brand-solid)]"
+                />
+                Publish GitHub App Check Runs (interactive buttons)
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-ink">
+                <input
+                  type="checkbox"
                   checked={ghEnabled}
                   onChange={(e) => {
                     setGhEnabled(e.target.checked);
@@ -1054,6 +1090,66 @@ export function IntegrationsManager({
                   className="rounded accent-[var(--accent-brand-solid)]"
                 />
                 Enabled
+              </label>
+            </div>
+
+            <div className="space-y-2.5 rounded-lg border border-hairline bg-surface p-3">
+              <div>
+                <h4 className="font-semibold text-ink">
+                  GitHub App Interactive Check Run Buttons (<code>check_run.requested_action</code>)
+                </h4>
+                <p className="mt-0.5 text-[11px] text-ink-muted">
+                  Requires Mode B GitHub App with <code>checks: write</code> and{' '}
+                  <code>check_run</code> webhook events. Approver allowlist is fail-closed
+                  (Invariant #15): only listed human GitHub logins can click action buttons.
+                </p>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <label className="space-y-1">
+                  <span className="font-medium text-ink-secondary">
+                    Check Run Name (optional)
+                  </span>
+                  <input
+                    data-testid="gh-check-run-name-input"
+                    value={ghCheckRunName}
+                    onChange={(e) => {
+                      setGhCheckRunName(e.target.value);
+                      setGhDirty(true);
+                    }}
+                    placeholder="Quarantine Platform"
+                    className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-medium text-ink-secondary">
+                    Web App Deep-Link Base URL (https://)
+                  </span>
+                  <input
+                    data-testid="gh-app-base-url-input"
+                    value={ghAppBaseURL}
+                    onChange={(e) => {
+                      setGhAppBaseURL(e.target.value);
+                      setGhDirty(true);
+                    }}
+                    placeholder="https://quarantine.example.com"
+                    className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink"
+                  />
+                </label>
+              </div>
+              <label className="block space-y-1">
+                <span className="font-medium text-ink-secondary">
+                  Allowed Approver GitHub Logins (CSV — fail-closed)
+                </span>
+                <input
+                  data-testid="gh-allowed-approvers-input"
+                  value={ghAllowedApprovers}
+                  onChange={(e) => {
+                    setGhAllowedApprovers(e.target.value);
+                    setGhDirty(true);
+                  }}
+                  placeholder="alice-approver, bob-reviewer"
+                  className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink"
+                />
               </label>
             </div>
 

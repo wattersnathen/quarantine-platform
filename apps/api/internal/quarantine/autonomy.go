@@ -402,6 +402,10 @@ func (s *Service) SetSpecHumanLock(ctx context.Context, in UpdateSpecHumanLockIn
 // guard, revoking scoped agent tokens, setting repropose_cooldown_until, excluding the record
 // from MTTU, and recording Layer 3 human-agreement feedback atomically (Invariants #8, #9, #14, #15, #25).
 func (s *Service) RevertQuarantine(ctx context.Context, in RevertQuarantineInput) (RevertQuarantineResponse, error) {
+	return s.revertQuarantineInternal(ctx, in, nil)
+}
+
+func (s *Service) revertQuarantineInternal(ctx context.Context, in RevertQuarantineInput, hooks *checkRunWebhookTxHooks) (RevertQuarantineResponse, error) {
 	tc, ok := tenant.FromContext(ctx)
 	if !ok {
 		return RevertQuarantineResponse{}, tenant.ErrMissingTenantContext
@@ -419,6 +423,10 @@ func (s *Service) RevertQuarantine(ctx context.Context, in RevertQuarantineInput
 	}
 	switch surface {
 	case "api", "web", "slack":
+	case DecisionSurfaceGitHubCheckRun:
+		if hooks == nil {
+			return RevertQuarantineResponse{}, fmt.Errorf("%w: surface must be api, web, or slack", ErrValidation)
+		}
 	default:
 		return RevertQuarantineResponse{}, fmt.Errorf("%w: surface must be api, web, or slack", ErrValidation)
 	}
@@ -463,6 +471,27 @@ func (s *Service) RevertQuarantine(ctx context.Context, in RevertQuarantineInput
 				return ErrNotFound
 			}
 			return err
+		}
+		if hooks != nil {
+			inserted, dErr := q.InsertProcessedWebhookEvent(ctx, sqlcdb.InsertProcessedWebhookEventParams{
+				OrgID:              tc.OrgID,
+				Provider:           IntegrationProviderGitHub,
+				ExternalTenantID:   hooks.ExternalTenantID,
+				DedupeKey:          hooks.DedupeKey,
+				QuarantineRecordID: &rec.ID,
+			})
+			if dErr != nil {
+				return dErr
+			}
+			if inserted == 0 {
+				return errWebhookDuplicateDelivery
+			}
+			if hooks.ExpectedState != nil && State(rec.Status) != *hooks.ExpectedState {
+				return fmt.Errorf("%w: expected state %s (current=%s)", ErrInvalidTransition, *hooks.ExpectedState, rec.Status)
+			}
+			if hooks.ExpectedCycle != nil && rec.RecoveryCycle != *hooks.ExpectedCycle {
+				return fmt.Errorf("%w: recovery_cycle %d does not match active cycle %d", ErrInvalidTransition, *hooks.ExpectedCycle, rec.RecoveryCycle)
+			}
 		}
 		if rec.ResolvedAt != nil {
 			return ErrRecordAlreadyResolved
@@ -598,6 +627,12 @@ func (s *Service) RevertQuarantine(ctx context.Context, in RevertQuarantineInput
 			Payload:     evPayload,
 		}); err != nil {
 			return err
+		}
+
+		if hooks != nil {
+			if err := s.bumpAndEnqueueCheckRunRefreshTx(ctx, q, tx, tc.OrgID, hooks.CheckRunID, hooks.ActionSummary); err != nil {
+				return fmt.Errorf("enqueue check run refresh: %w", err)
+			}
 		}
 
 		detail, err := loadQuarantineDetailTx(ctx, q, tc.OrgID, rec.ID, true)

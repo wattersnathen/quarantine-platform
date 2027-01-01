@@ -54,6 +54,8 @@ type Service struct {
 	ownerClient                      github.OwnershipClient
 	prClientMu                       sync.RWMutex
 	prClient                         github.PullRequestClient
+	checkRunMu                       sync.RWMutex
+	checkRunClient                   github.CheckRunClient
 	artifactPresigner                artifacts.Presigner
 	integrationCipher                secrets.Cipher
 	allowInsecureIntegrationLoopback bool
@@ -2211,6 +2213,12 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		})
 		if err != nil {
 			return err
+		}
+
+		// 7. Optionally enqueue async GitHub App Check Run publish inside the same WithTenantTx
+		// (zero synchronous GitHub HTTP calls in ingestion — Invariants #9, #12).
+		if err := s.maybeEnqueueGitHubCheckRunTx(ctx, q, tx, tc.OrgID, repoRow, run); err != nil {
+			return fmt.Errorf("enqueue github check run publish: %w", err)
 		}
 
 		resp = IngestRunResponse{

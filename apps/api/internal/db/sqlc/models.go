@@ -267,6 +267,28 @@ type FailureSignature struct {
 	CreatedAt          time.Time       `json:"created_at"`
 }
 
+type GithubCheckRun struct {
+	ID                uuid.UUID  `json:"id"`
+	OrgID             uuid.UUID  `json:"org_id"`
+	RepoID            uuid.UUID  `json:"repo_id"`
+	TestRunID         uuid.UUID  `json:"test_run_id"`
+	HeadSha           string     `json:"head_sha"`
+	CheckName         string     `json:"check_name"`
+	GithubCheckRunID  int64      `json:"github_check_run_id"`
+	GithubHtmlUrl     string     `json:"github_html_url"`
+	Conclusion        string     `json:"conclusion"`
+	SyncStatus        string     `json:"sync_status"`
+	SyncError         string     `json:"sync_error"`
+	Revision          int32      `json:"revision"`
+	PublishedRevision int32      `json:"published_revision"`
+	ActionTargets     []byte     `json:"action_targets"`
+	LastActionSummary string     `json:"last_action_summary"`
+	SyncLeaseUntil    *time.Time `json:"sync_lease_until"`
+	LastSyncedAt      *time.Time `json:"last_synced_at"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
 type IntegrationConfig struct {
 	ID                   uuid.UUID `json:"id"`
 	OrgID                uuid.UUID `json:"org_id"`

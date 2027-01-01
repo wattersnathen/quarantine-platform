@@ -23,6 +23,7 @@ import type {
   EffectivePolicyWithBudget,
   EnforcementMode,
   FlakeRadarResponse,
+  GitHubCheckRun,
   GitHubInstallation,
   IntegrationConfig,
   IntegrationProvider,
@@ -101,6 +102,11 @@ export const platformAPI = {
       method: 'PATCH',
       body: JSON.stringify({ github_installation_id: githubInstallationId }),
     }),
+
+  listRepoCheckRuns: (repoId: string, limit = 50) =>
+    request<{ items: GitHubCheckRun[] }>(
+      `v1/repos/${encodeURIComponent(repoId)}/check-runs?limit=${encodeURIComponent(String(limit))}`,
+    ),
 
   getEffectivePolicy: (repoId: string) =>
     request<EffectivePolicyWithBudget>(`v1/repos/${encodeURIComponent(repoId)}/effective-policy`),
