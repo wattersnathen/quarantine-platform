@@ -176,7 +176,17 @@ Use this mode to validate full multi-tenant per-installation authority (CWE-862)
        "allowed_repositories": ["<github-owner>/<sandbox-repo>"]
      }'
    ```
-5. **Register the Repository with `github_installation_id`** (`POST /api/v1/repos` with `"github_installation_id": 12345678`) and configure `PUT /api/v1/integrations/github` with `"external_tenant_id": "12345678"` (matching the numeric installation ID) and the App's `webhook_secret`.
+5. **Register or Upgrade the Repository with `github_installation_id`**:
+   - For a **new repository**: `POST /api/v1/repos` with `"github_installation_id": 12345678` (or via `/settings?tab=onboarding`).
+   - For an **existing Mode A repository**: upgrade in-place via `/settings?tab=integrations` (**Repository Installation Bindings**) or:
+     ```bash
+     curl -sf -X PATCH http://127.0.0.1:8080/api/v1/repos/<REPO_ID>/github-installation \
+       -H "Authorization: Bearer <HUMAN_USER_API_KEY>" \
+       -H "Content-Type: application/json" \
+       -d '{"github_installation_id": 12345678}'
+     ```
+     *(Requires human approval authority: `actor_type = user`, `repos:write` + `quarantine:approve`; pass `null` to unbind back to Mode A.)*
+   - Configure `PUT /api/v1/integrations/github` (or `/settings?tab=integrations`) with `"external_tenant_id": "12345678"` (matching the numeric installation ID) and the App's `webhook_secret`.
 6. **Verify CWE-862 isolation**: Attempting to register a repository owned by a different GitHub account/org under that installation ID returns `403 github_installation_unauthorized`, and `DispatchRerunWorker` / `ProposalEvaluateWorker` mint short-lived tokens scoped strictly to that single repository.
 
 ---

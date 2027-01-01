@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -260,6 +262,172 @@ func (h *handler) handleCreateRepository(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusCreated, toRepositoryDTO(created))
+}
+
+// nullableInt64Field distinguishes omitted JSON fields from explicit null or integer values.
+type nullableInt64Field struct {
+	Set   bool
+	Value *int64
+}
+
+func (f *nullableInt64Field) UnmarshalJSON(data []byte) error {
+	if f.Set {
+		return errors.New("duplicate github_installation_id field")
+	}
+	f.Set = true
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		f.Value = nil
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	f.Value = &v
+	return nil
+}
+
+func (h *handler) handleUpdateRepositoryGitHubInstallation(w http.ResponseWriter, r *http.Request) {
+	tc, ok := tenant.FromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "missing tenant context")
+		return
+	}
+	if err := quarantine.ValidateApprovalAuthority(tc, "update repository github installation"); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	repoID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid repository id")
+		return
+	}
+	if !tc.AllowsRepo(repoID) {
+		writeError(w, http.StatusForbidden, "repo_scope_mismatch", "api key is scoped to a different repository")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxMutationBodyBytes)
+	var req struct {
+		GithubInstallationID nullableInt64Field `json:"github_installation_id"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeDecodeError(w, err)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", "request body must contain a single JSON object")
+		return
+	}
+	if !req.GithubInstallationID.Set {
+		writeError(w, http.StatusBadRequest, "bad_request", "github_installation_id field is required (positive integer or null)")
+		return
+	}
+
+	var instID pgtype.Int8
+	if req.GithubInstallationID.Value != nil {
+		if *req.GithubInstallationID.Value <= 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "github_installation_id must be positive")
+			return
+		}
+		instID = pgtype.Int8{Int64: *req.GithubInstallationID.Value, Valid: true}
+	}
+
+	errInstallationUnauthorized := errors.New("github installation is not bound to this organization or does not authorize repository")
+	var updated sqlcdb.Repository
+	err = tenant.WithTenantQueries(r.Context(), h.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		// Canonical lock order (Invariant #25): lock repositories row FOR NO KEY UPDATE first.
+		if _, lockErr := q.LockRepositoryForUpdate(r.Context(), sqlcdb.LockRepositoryForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		}); lockErr != nil {
+			return lockErr
+		}
+		repo, getErr := q.GetRepositoryByID(r.Context(), sqlcdb.GetRepositoryByIDParams{
+			OrgID: tc.OrgID,
+			ID:    repoID,
+		})
+		if getErr != nil {
+			return getErr
+		}
+		if instID.Valid {
+			inst, iErr := q.GetOrgGitHubInstallation(r.Context(), sqlcdb.GetOrgGitHubInstallationParams{
+				OrgID:                tc.OrgID,
+				GithubInstallationID: instID.Int64,
+			})
+			if iErr != nil {
+				if errors.Is(iErr, pgx.ErrNoRows) {
+					return errInstallationUnauthorized
+				}
+				return iErr
+			}
+			if !github.InstallationAuthorizesRepo(inst.GithubAccountLogin, inst.AllowedRepositories, repo.GithubFullName) {
+				return errInstallationUnauthorized
+			}
+		}
+
+		var qErr error
+		updated, qErr = q.UpdateRepositoryGitHubInstallation(r.Context(), sqlcdb.UpdateRepositoryGitHubInstallationParams{
+			OrgID:                tc.OrgID,
+			ID:                   repoID,
+			GithubInstallationID: instID,
+		})
+		if qErr != nil {
+			return qErr
+		}
+
+		var prevInstID, newInstID *int64
+		if repo.GithubInstallationID.Valid {
+			v := repo.GithubInstallationID.Int64
+			prevInstID = &v
+		}
+		if updated.GithubInstallationID.Valid {
+			v := updated.GithubInstallationID.Int64
+			newInstID = &v
+		}
+		eventPayload, mErr := json.Marshal(map[string]any{
+			"github_full_name":         updated.GithubFullName,
+			"previous_installation_id": prevInstID,
+			"github_installation_id":   newInstID,
+		})
+		if mErr != nil {
+			return mErr
+		}
+		if _, evErr := q.InsertDomainEvent(r.Context(), sqlcdb.InsertDomainEventParams{
+			OrgID:       tc.OrgID,
+			EventType:   "repository.github_installation.updated",
+			AggregateID: updated.ID,
+			ActorID:     tc.ActorID,
+			ActorType:   tc.ActorType,
+			Payload:     eventPayload,
+		}); evErr != nil {
+			return evErr
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not_found", "repository not found")
+			return
+		}
+		if errors.Is(err, errInstallationUnauthorized) {
+			writeError(w, http.StatusForbidden, "github_installation_unauthorized", err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update repository github installation")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, toRepositoryDTO(updated))
 }
 
 func (h *handler) handleListGitHubInstallations(w http.ResponseWriter, r *http.Request) {

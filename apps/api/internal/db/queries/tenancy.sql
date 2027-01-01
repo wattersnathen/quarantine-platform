@@ -68,6 +68,12 @@ SET quarantine_yaml_error = $3
 WHERE org_id = $1 AND id = $2
 RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error;
 
+-- name: UpdateRepositoryGitHubInstallation :one
+UPDATE repositories
+SET github_installation_id = $3
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error;
+
 -- name: CreateAPIKey :one
 INSERT INTO api_keys (org_id, repo_id, name, key_prefix, key_hash, actor_type, scopes)
 VALUES ($1, $2, $3, $4, $5, $6, $7)

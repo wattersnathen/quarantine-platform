@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.16.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Slice 7C — Triage Surfaces Refactor, Flake Radar, Artifact Preview & CI Polish).
+  version: 0.17.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Mode B GitHub App Repository Installation Binding).
 servers:
   - url: http://localhost:8080
 security:
@@ -209,6 +209,59 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /api/v1/repos/{id}/github-installation:
+    patch:
+      summary: Bind or unbind a verified Mode B GitHub App installation on an existing repository
+      description: >
+        Upgrades an existing repository to Mode B (GitHub App per-installation tokens) or clears
+        its binding (`github_installation_id: null`). Requires human approval authority
+        (`actor_type = user`, scopes `repos:write` + `quarantine:approve`), acquires
+        `repositories FOR NO KEY UPDATE` in canonical lock order, verifies CWE-862 installation
+        ownership and repository authorization against `org_github_installations`, and records
+        an immutable `repository.github_installation.updated` domain event atomically.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [github_installation_id]
+              additionalProperties: false
+              properties:
+                github_installation_id:
+                  type: ["integer", "null"]
+                  format: int64
+                  minimum: 1
+                  description: Positive bound GitHub App installation ID owned by this org, or null to unbind.
+      responses:
+        "200":
+          description: Repository with updated GitHub App installation binding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: Request body exceeds maximum size limit (1 MiB)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/repos/{id}/quarantine-manifest:
     get:

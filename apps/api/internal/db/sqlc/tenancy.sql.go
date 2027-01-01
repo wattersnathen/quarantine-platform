@@ -540,6 +540,38 @@ func (q *Queries) UpdateOrganizationPolicy(ctx context.Context, arg UpdateOrgani
 	return i, err
 }
 
+const updateRepositoryGitHubInstallation = `-- name: UpdateRepositoryGitHubInstallation :one
+UPDATE repositories
+SET github_installation_id = $3
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, github_full_name, github_installation_id, policy_config, created_at, default_branch, rerun_workflow_file, quarantine_yaml_sha, quarantine_yaml_synced_at, quarantine_yaml_error
+`
+
+type UpdateRepositoryGitHubInstallationParams struct {
+	OrgID                uuid.UUID   `json:"org_id"`
+	ID                   uuid.UUID   `json:"id"`
+	GithubInstallationID pgtype.Int8 `json:"github_installation_id"`
+}
+
+func (q *Queries) UpdateRepositoryGitHubInstallation(ctx context.Context, arg UpdateRepositoryGitHubInstallationParams) (Repository, error) {
+	row := q.db.QueryRow(ctx, updateRepositoryGitHubInstallation, arg.OrgID, arg.ID, arg.GithubInstallationID)
+	var i Repository
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.GithubFullName,
+		&i.GithubInstallationID,
+		&i.PolicyConfig,
+		&i.CreatedAt,
+		&i.DefaultBranch,
+		&i.RerunWorkflowFile,
+		&i.QuarantineYamlSha,
+		&i.QuarantineYamlSyncedAt,
+		&i.QuarantineYamlError,
+	)
+	return i, err
+}
+
 const updateRepositoryPolicy = `-- name: UpdateRepositoryPolicy :one
 UPDATE repositories
 SET policy_config = $3,

@@ -63,6 +63,10 @@ export function IntegrationsManager({
 
   const activeOrgIdRef = useRef(org.id);
   useEffect(() => {
+    if (activeOrgIdRef.current !== org.id) {
+      setRepoBindingDrafts({});
+      setNotice(null);
+    }
     activeOrgIdRef.current = org.id;
   }, [org.id]);
 
@@ -88,6 +92,61 @@ export function IntegrationsManager({
     queryFn: () => platformAPI.listGitHubInstallations(),
   });
   const installations = installationsData?.items ?? [];
+
+  const {
+    data: reposData,
+    isLoading: reposLoading,
+    error: reposError,
+  } = useQuery({
+    queryKey: ['repos', org.id],
+    queryFn: () => platformAPI.listRepos(),
+  });
+  const repos = reposData?.items ?? [];
+  const [repoBindingDrafts, setRepoBindingDrafts] = useState<Record<string, string>>({});
+
+  const bindRepoInstallationMutation = useMutation({
+    mutationFn: (vars: {
+      orgId: string;
+      repoId: string;
+      installationId: number | null;
+      submittedValue: string;
+    }) => platformAPI.updateRepoGitHubInstallation(vars.repoId, vars.installationId),
+    onSuccess: async (updated, vars) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['repos', vars.orgId] }),
+        queryClient.invalidateQueries({ queryKey: ['repos'], exact: true }),
+      ]);
+      if (activeOrgIdRef.current !== vars.orgId) return;
+      setRepoBindingDrafts((prev) => {
+        if (prev[vars.repoId] !== vars.submittedValue) return prev;
+        const next = { ...prev };
+        delete next[vars.repoId];
+        return next;
+      });
+      setNotice({
+        tone: 'success',
+        text: updated.github_installation_id
+          ? `Bound ${updated.github_full_name} to GitHub App installation #${updated.github_installation_id}.`
+          : `Unbound GitHub App installation from ${updated.github_full_name}.`,
+      });
+    },
+    onError: (err, vars) => {
+      if (
+        err instanceof PlatformAPIError &&
+        (err.status === 403 || err.status === 404 || err.status === 409)
+      ) {
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['repos', vars.orgId] }),
+          queryClient.invalidateQueries({ queryKey: ['github-installations', vars.orgId] }),
+        ]);
+      }
+      if (activeOrgIdRef.current !== vars.orgId) return;
+      setNotice({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : 'Failed to update repository installation binding.',
+      });
+    },
+  });
 
   const [instIdInput, setInstIdInput] = useState('');
   const [instLoginInput, setInstLoginInput] = useState('');
@@ -484,7 +543,11 @@ export function IntegrationsManager({
   });
 
   const allLoaded =
-    !installationsLoading && !ghQuery.isLoading && !slackQuery.isLoading && !jiraQuery.isLoading;
+    !installationsLoading &&
+    !reposLoading &&
+    !ghQuery.isLoading &&
+    !slackQuery.isLoading &&
+    !jiraQuery.isLoading;
 
   const ghWebhookURL = `${apiBase}/api/v1/webhooks/github/${encodeURIComponent(
     ghTenantId.trim() || org.slug,
@@ -684,6 +747,127 @@ export function IntegrationsManager({
                 {upsertInstallationMutation.isPending ? 'Binding...' : 'Bind Installation'}
               </Button>
             </form>
+
+            {/* Upgrade / Bind Existing Repositories to Mode B */}
+            <div className="space-y-2 border-t border-hairline pt-3">
+              <div>
+                <h4 className="text-xs font-semibold text-ink">Repository Installation Bindings</h4>
+                <p className="mt-0.5 text-[11px] text-ink-muted">
+                  Attach or detach a bound Mode B installation on any registered repository.
+                </p>
+              </div>
+              {reposError ? (
+                <div className="text-xs text-[var(--status-regression-ink)]">
+                  {reposError instanceof Error ? reposError.message : 'Failed to load repositories.'}
+                </div>
+              ) : reposLoading ? (
+                <div className="text-xs text-ink-muted">Loading repositories...</div>
+              ) : repos.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-strong px-3 py-2 text-center text-[11px] text-ink-muted">
+                  No repositories registered yet.
+                </div>
+              ) : (
+                <div
+                  className="divide-y divide-hairline rounded-lg border border-hairline bg-surface"
+                  data-testid="repo-installation-bindings-list"
+                >
+                  {repos.map((repo) => {
+                    const currentVal = repo.github_installation_id
+                      ? String(repo.github_installation_id)
+                      : '';
+                    const selectedVal =
+                      repoBindingDrafts[repo.id] !== undefined
+                        ? repoBindingDrafts[repo.id]
+                        : currentVal;
+                    const dirty = selectedVal !== currentVal;
+                    const isUpdatingThis =
+                      bindRepoInstallationMutation.isPending &&
+                      bindRepoInstallationMutation.variables?.repoId === repo.id;
+                    return (
+                      <div
+                        key={repo.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-mono font-medium text-ink">
+                            {repo.github_full_name}
+                          </div>
+                          <div className="mt-0.5 text-[10px] text-ink-muted">
+                            {repo.github_installation_id
+                              ? `Bound to installation #${repo.github_installation_id}`
+                              : 'Unbound (Mode A / PAT)'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            aria-label={`GitHub installation for ${repo.github_full_name}`}
+                            data-testid={`repo-install-select-${repo.github_full_name}`}
+                            disabled={isUpdatingThis}
+                            value={selectedVal}
+                            onChange={(e) =>
+                              setRepoBindingDrafts((prev) => ({
+                                ...prev,
+                                [repo.id]: e.target.value,
+                              }))
+                            }
+                            className="rounded-md border border-hairline bg-surface px-2 py-1 font-mono text-[11px] text-ink disabled:opacity-50"
+                          >
+                            <option value="">Unbound (Mode A)</option>
+                            {installations.map((inst) => (
+                              <option
+                                key={inst.github_installation_id}
+                                value={String(inst.github_installation_id)}
+                              >
+                                #{inst.github_installation_id} ({inst.github_account_login})
+                              </option>
+                            ))}
+                            {repo.github_installation_id &&
+                              !installations.some(
+                                (i) => i.github_installation_id === repo.github_installation_id,
+                              ) && (
+                                <option value={String(repo.github_installation_id)}>
+                                  #{repo.github_installation_id}
+                                </option>
+                              )}
+                          </select>
+                          <Button
+                            size="xs"
+                            variant={dirty ? 'primary' : 'secondary'}
+                            data-testid={`repo-install-save-${repo.github_full_name}`}
+                            disabled={!dirty || bindRepoInstallationMutation.isPending}
+                            onClick={() => {
+                              setNotice(null);
+                              let parsedID: number | null = null;
+                              if (selectedVal !== '') {
+                                const parsed = parseStrictInt(
+                                  selectedVal,
+                                  1,
+                                  Number.MAX_SAFE_INTEGER,
+                                  'GitHub Installation ID',
+                                );
+                                if (parsed.error !== undefined) {
+                                  setNotice({ tone: 'danger', text: parsed.error });
+                                  return;
+                                }
+                                parsedID = parsed.value;
+                              }
+                              bindRepoInstallationMutation.mutate({
+                                orgId: org.id,
+                                repoId: repo.id,
+                                installationId: parsedID,
+                                submittedValue: selectedVal,
+                              });
+                            }}
+                          >
+                            {isUpdatingThis ? 'Saving...' : 'Save'}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Mode A: PR-Merge & Rename Webhook */}

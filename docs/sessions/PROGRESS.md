@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 7 — Formal Frontend UI/UX Redesign (`7A`–`7D` complete + ADR 006)
-- **Next Recommended Slice**: Mode B GitHub App Live Validation (`docs/pilot-runbook.md` Section 3) or next planned Phase 8 scope
+- **Active Phase**: Phase 7 + Mode B GitHub App Live Validation Complete (`7A`–`7D` + ADR 006 + `5B` Mode B Live Validation)
+- **Next Recommended Slice**: Plan & start **Phase 8** (candidates: GitHub Check Run `requested_action` interactive buttons, production container/release hardening, or multi-runner Tier 1 adapters)
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`, `docs/adr/005-configurable-autonomy-telemetry-and-embedded-mcp-assistant.md`, `docs/adr/006-frontend-design-system-control-plane-and-triage-workbench.md`
 
 ---
@@ -35,6 +35,7 @@
 
 ### Phase 5 — Live Sandbox Pilot Verification
 - [x] **`5A` — Live Pilot Verification**: Proved end-to-end MVP (Steps 1–5) live against sandbox GitHub repo (`wattersnathen/quarantine-pilot-sandbox`) running Playwright in GitHub Actions connected to local Docker Compose Postgres (`app_user` `FORCE RLS`) + Chainguard MinIO + Go API + Next.js Web UI over HTTPS `cloudflared` tunnels, isolating 3 live bugs onto dedicated PRs (#18, #19, #20).
+- [x] **`5B` — Mode B GitHub App Live Validation & Day-2 Repo Binding Upgrade**: Validated full multi-tenant Mode B GitHub App (`GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` + `GITHUB_WEBHOOK_SECRET`, zero static PATs) live against `wattersnathen/quarantine-pilot-sandbox` (CWE-862 anti-squatting binding + `403` negative test, single-repo `actions: write` Heartbeat/Burn-In dispatch, `contents: read` owner resolution, and App-wide `/api/v1/webhooks/github` HMAC + `pull_requests: read` PR-merge → `CANDIDATE_RECOVERY` → `BURN_IN`), and shipped Day-2 `PATCH /api/v1/repos/{id}/github-installation` + Settings UI selector to upgrade existing Mode A repos in-place.
 
 ### Phase 6 — Configurable Autonomy, AI/MCP Observability & Embedded Assistant
 - [x] **`6A` — AI/MCP Telemetry, Waste Detectors, Evals Foundation & `/mcp` v2**: Migration `00014` (`llm_usage_events`, `mcp_tool_invocations`, `analytics_daily_ai_metrics`, `ai_waste_alerts` with `FORCE RLS` & zero `DELETE` for `app_user`), Gemini `usageMetadata` (including separate `thinking_tokens`) & cost metering, optional OTLP/HTTP (`gen_ai.*`/`mcp.*`, Invariant #23 HTTPS/SSRF/scrubbing) + fail-closed low-cardinality Prometheus `/metrics`, pre-call org & repo LLM budget/5xx circuit breakers (never blocking CI), `AITelemetryAuditWorker` waste detectors, `/mcp` v2 (`quarantine://repos/{repo}/policy`, tiered `?detail=summary|full` bundles with `etag`/auto-compaction/human-override transparency, `diagnose_repo_setup`, `get_analytics_overview`, `list_pending_approvals`, read-only `draft_policy_change`, per-record runaway loop rate limiting & optional `qtk_agt_` auto-revocation), and Layer 1/Layer 2 eval harness (`evals/`, `apps/api/test/evals/`, `apps/api/cmd/evalrunner`).
@@ -54,6 +55,29 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2027-01-01
+- **Completed (`5B` — Mode B GitHub App Live Validation & Day-2 Repo Installation Binding)**:
+  - **Day-2 Mode A → Mode B Repo Upgrade Endpoint & UI** (`pkg/api/openapi.yaml` `v0.17.0`, `apps/api/internal/db/queries/tenancy.sql`, `apps/api/internal/db/sqlc/tenancy.sql.go`, `apps/api/internal/httpapi/router.go`, `apps/api/internal/httpapi/handlers.go`, `apps/web/src/lib/api-client.ts`, `apps/web/src/components/settings/IntegrationsManager.tsx`, `docs/pilot-runbook.md`):
+    - Added `PATCH /api/v1/repos/{id}/github-installation` allowing human admins (`actor_type = 'user'`, `repos:write` + `quarantine:approve`, `tc.AllowsRepo(repoID)`) to bind, rebind, or explicitly unbind (`{"github_installation_id": null}`) an existing repository's Mode B GitHub App installation without recreating the repo.
+    - Enforces strict JSON decoding (`DisallowUnknownFields`, duplicate-key rejection including case-folded variants, trailing-token rejection, `413` preservation on oversized trailing payloads, and explicit key presence so `{}` never silently unbinds), acquires `repositories FOR NO KEY UPDATE` first in canonical lock order (Invariant #25), verifies CWE-862 installation ownership & repo authorization against `org_github_installations` under `WithTenantQueries` (`FORCE RLS`), and atomically writes an immutable `repository.github_installation.updated` `domain_events` audit entry (Invariant #9).
+    - Added **Repository Installation Bindings** controls in `/settings?tab=integrations` (`IntegrationsManager.tsx`) with per-repo keyed drafts, in-flight `<select>` locking and draft-match clearing, cross-view `['repos']` + `['repos', orgId]` cache invalidation, `403`/`404`/`409` invalidation of both `repos` and `github-installations`, and org-switch state reset.
+  - **Live Mode B End-to-End Validation against `wattersnathen/quarantine-pilot-sandbox`** (GitHub App `quarantine-platform-pilot-dev`, zero static PATs):
+    - Bound installation via `/settings?tab=integrations`, upgraded existing Mode A repo `wattersnathen/quarantine-pilot-sandbox` via `PATCH /api/v1/repos/{id}/github-installation`, and updated `PUT /api/v1/integrations/github` (`external_tenant_id = <installation_id>`, `path_prefixes: ["tests"]`).
+    - Verified **CWE-862 negative guard**: `POST /api/v1/repos` for `other-org/forbidden-repo` under the bound installation returned **`403 github_installation_unauthorized`**.
+    - Verified **Mode B `OwnershipClient` (`contents: read`)**: `POST /api/v1/quarantines/{id}/resolve-owner` minted a single-repo `contents: read` App token and succeeded (`200 OK`).
+    - Verified **Mode B `WorkflowDispatcher` (`actions: write`)**: triggered live `HEARTBEAT` rerun on `cross-pr-flake.spec.ts` from Spec Detail; River minted a single-repo `actions: write` App token, dispatched `.github/workflows/quarantine-rerun.yml`, ran on GitHub Actions, ingested failure back over HTTPS `cloudflared`, and updated `last_confirmed_at`.
+    - Verified **Mode B App-wide Webhook (`/api/v1/webhooks/github`) + `PullRequestClient` (`pull_requests: read`) + Automatic `BURN_IN`**: merged fix PR #5 (`tests/cross-pr-flake.spec.ts`), verified HMAC against `GITHUB_WEBHOOK_SECRET` + encrypted per-tenant secret + `installation.id == repo.github_installation_id`, fetched PR #5 files via single-repo `pull_requests: read` App token, transitioned `cross-pr-flake.spec.ts` → `CANDIDATE_RECOVERY`, and dispatched 3-shard `BURN_IN` observed live in the Phase 7C **Live Re-Run Tracker**.
+  - **Integration-Test-First & Pre-PR Adversarial Review**:
+    - Added `apps/api/test/integration/mode_b_repo_installation_test.go` (`TestModeB_RepoGitHubInstallationBinding_SecurityAndLifecycle`, `TestModeB_UpgradedRepoDispatchesViaGitHubAppTokenProvider`).
+    - Delegated fresh read-only `Adversarial PR Auditor` across all 8 domains (**0 HIGH, 3 MEDIUM, 5 LOW**) and fixed all 8 findings before verifying `gofmt -l .`, `go vet ./...`, `go test -race -count=1 ./...` (all 21 packages green), `pnpm --dir apps/web typecheck`, and `NEXT_DIST_DIR=.next-build pnpm --dir apps/web build`.
+- **Gotchas / Edge Cases Discovered**:
+  - **Existing Mode A repos could not upgrade to Mode B without recreating the repo**: Fixed cleanly with `PATCH /api/v1/repos/{id}/github-installation` + UI selector.
+  - **`ResolveQuarantineOwnership` path-prefix nuance**: `cross-pr-flake.spec.ts` is stored Playwright `testDir`-relative while git history lives at `tests/cross-pr-flake.spec.ts`; `POST /quarantines/{id}/resolve-owner` succeeded (`200 OK`, `contents: read` token verified) with `resolved: false` because ownership resolution doesn't yet consult GitHub integration `path_prefixes` (good candidate for a small future enhancement).
+  - **GitHub App Webhook URL must include `/api/v1/webhooks/github`**: Omitting the path prefix yields `404` on GitHub deliveries; after updating the App Webhook URL, clicking **Redeliver** in GitHub App *Advanced → Recent Deliveries* replays the exact `pull_request.closed` event cleanly.
+  - **Next.js `next build` while `next dev` is running**: Running `next build` directly into `.next` collides with an active `next dev` Turbopack cache; use `NEXT_DIST_DIR=.next-build pnpm --dir apps/web build` and restore `tsconfig.json`/`next-env.d.ts` afterward.
+- **Next Session Prompt Suggestion**: *"Merge PR for `feature/mode-b-repo-installation-binding`, then plan and start **Phase 8** (e.g., GitHub Check Run `requested_action` interactive buttons, production container/release hardening, or multi-runner Tier 1 adapters)."*
+
+### Previous Session (`7D`) Summary
 - **Date**: 2026-12-31
 - **Completed (`7D` — Local Dev Seeder & Scenario Testing Harness)**:
   - **Idempotent Seeder Package & CLI** (`apps/api/internal/seed/seed.go`, `profiles.go`, `stubs.go`, `artifacts.go`, `seed_test.go`, `apps/api/cmd/seed/main.go`, `Makefile`):
