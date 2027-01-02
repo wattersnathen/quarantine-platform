@@ -60,6 +60,7 @@ async function main() {
   const testsDir = path.join(workDir, 'tests');
   const artifactsDir = path.join(workDir, 'artifacts');
   const skipSentinelPath = path.join(workDir, 'skip-target-ran.flag');
+  const suiteHookSentinelPath = path.join(workDir, 'all-skipped-suite-hook-ran.flag');
   await fs.mkdir(testsDir, { recursive: true });
   await fs.mkdir(artifactsDir, { recursive: true });
   await fs.symlink(path.join(pkgRoot, 'node_modules'), path.join(workDir, 'node_modules'));
@@ -76,7 +77,7 @@ async function main() {
     `
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { attachQuarantineArtifact } from ${JSON.stringify(reporterEntry)};
 
 describe('Checkout', () => {
@@ -104,6 +105,21 @@ describe('Checkout', () => {
 
   test('manifest skip target', async () => {
     await fs.writeFile(${JSON.stringify(skipSentinelPath)}, 'SHOULD_NOT_EXECUTE');
+    expect(true).toBe(true);
+  });
+});
+
+// Suite where EVERY test is manifest-skipped: its beforeAll/afterAll hooks MUST NOT execute,
+// yet its child test MUST still report skipped_by_manifest.
+describe('AllSkippedSuite', () => {
+  beforeAll(async () => {
+    await fs.writeFile(${JSON.stringify(suiteHookSentinelPath)}, 'BEFORE_ALL_RAN');
+  });
+  afterAll(async () => {
+    await fs.writeFile(${JSON.stringify(suiteHookSentinelPath)}, 'AFTER_ALL_RAN');
+  });
+  test('only quarantined spec', async () => {
+    await fs.writeFile(${JSON.stringify(skipSentinelPath)}, 'ONLY_SPEC_RAN');
     expect(true).toBe(true);
   });
 });
@@ -204,6 +220,19 @@ export default defineConfig(
               describe_hierarchy: ['Checkout'],
               test_title: 'manifest skip target',
               canonical_name: 'Checkout > manifest skip target',
+              variant_key: 'unit',
+              current_state: 'QUARANTINED',
+              enforcement_mode: 'skip',
+            },
+            {
+              quarantine_record_id: 'qr-vt-skip-2',
+              test_spec_id: 'spec-vt-skip-2',
+              test_key: 'tk-vt-skip-2',
+              suite: 'vitest-unit',
+              file_path: 'tests/checkout.test.ts',
+              describe_hierarchy: ['AllSkippedSuite'],
+              test_title: 'only quarantined spec',
+              canonical_name: 'AllSkippedSuite > only quarantined spec',
               variant_key: 'unit',
               current_state: 'QUARANTINED',
               enforcement_mode: 'skip',
@@ -327,14 +356,32 @@ export default defineConfig(
     }
     assert.equal(sentinelExists, false, 'Manifest-skipped Vitest test body MUST NOT execute');
 
+    // Suite containing ONLY manifest-skipped tests MUST NOT run beforeAll/afterAll hooks!
+    let hookSentinelExists = false;
+    try {
+      await fs.access(suiteHookSentinelPath);
+      hookSentinelExists = true;
+    } catch {
+      hookSentinelExists = false;
+    }
+    assert.equal(
+      hookSentinelExists,
+      false,
+      'beforeAll/afterAll hooks on an all-manifest-skipped suite MUST NOT execute',
+    );
+
     assert.ok(lastIngest, 'Expected POST /api/v1/ingest/runs to be called');
     assert.equal(lastIngest.manifest_version, 'mv1_vitest_e2e_01');
-    assert.equal(lastIngest.observations.length, 4, '3 checkout tests + 1 other.test.ts test');
+    assert.equal(lastIngest.observations.length, 5, '4 checkout tests + 1 other.test.ts test');
 
     const skippedObs = lastIngest.observations.find(
       (o) => o.file_path === 'tests/checkout.test.ts' && o.test_title === 'manifest skip target',
     );
     assert.equal(skippedObs?.raw_outcome, 'skipped_by_manifest');
+    const allSkippedSuiteObs = lastIngest.observations.find(
+      (o) => o.file_path === 'tests/checkout.test.ts' && o.test_title === 'only quarantined spec',
+    );
+    assert.equal(allSkippedSuiteObs?.raw_outcome, 'skipped_by_manifest');
 
     const otherFileObs = lastIngest.observations.find(
       (o) => o.file_path === 'tests/other.test.ts' && o.test_title === 'manifest skip target',

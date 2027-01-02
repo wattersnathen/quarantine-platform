@@ -214,6 +214,34 @@ C:\Users\ci\work\acme\src\billing\client.py:41: in charge`,
 		t.Fatalf("expected dotted Python exception to infer HTTPError, got %q", pyDotted.ErrorType)
 	}
 
+	// Pytest short traceback paths containing spaces MUST match standard Python tracebacks.
+	pySpaceStd := ComputeStage1(FailureInput{
+		ErrorMessage: "E       AssertionError: space path failure",
+		StackTrace:   `  File "/home/runner/work/acme/tests/billing cases/test_billing.py", line 42, in test_charge`,
+	})
+	pySpaceShort := ComputeStage1(FailureInput{
+		ErrorMessage: "E       AssertionError: space path failure",
+		StackTrace:   `tests/billing cases/test_billing.py:42: in test_charge`,
+	})
+	if pySpaceStd.StructuralHash != pySpaceShort.StructuralHash {
+		t.Fatalf("expected spaced Python paths to hash identically:\nstd=%+v\nshort=%+v", pySpaceStd, pySpaceShort)
+	}
+
+	// Backward compatibility: non-Python frames under /test/ MUST preserve legacy anchor paths,
+	// and app files like /repo/src/lib/python-client.ts MUST NOT be filtered as Python stdlib.
+	legacyJS := ComputeStage1(FailureInput{
+		ErrorType:    "AssertionError",
+		ErrorMessage: "AssertionError: boom",
+		StackTrace: `AssertionError: boom
+    at checkout (/repo/test/checkout.spec.ts:42:18)
+    at callApi (/repo/src/lib/python-client.ts:12:4)`,
+	})
+	if len(legacyJS.StackAnchor) != 2 ||
+		legacyJS.StackAnchor[0] != "repo/test/checkout.spec.ts#checkout" ||
+		legacyJS.StackAnchor[1] != "src/lib/python-client.ts#callApi" {
+		t.Fatalf("expected legacy /test/ and /lib/python-client.ts frames preserved, got %v", legacyJS.StackAnchor)
+	}
+
 	// Vitest internal frames (@vitest/, vitest/dist/, tinypool/) MUST be filtered so app frames anchor the hash.
 	vt := ComputeStage1(FailureInput{
 		ErrorType:    "AssertionError",
@@ -221,9 +249,9 @@ C:\Users\ci\work\acme\src\billing\client.py:41: in charge`,
 		StackTrace: `AssertionError: expected 500 to be 200
     at runTest (/repo/vitest/dist/chunks/runner.js:120:11)
     at processTicks (/repo/tinypool/dist/worker.js:45:9)
-    at verifyInvoice (/repo/test/invoice.test.ts:31:14)`,
+    at verifyInvoice (/repo/tests/invoice.test.ts:31:14)`,
 	})
-	if len(vt.StackAnchor) != 1 || vt.StackAnchor[0] != "test/invoice.test.ts#verifyInvoice" {
+	if len(vt.StackAnchor) != 1 || vt.StackAnchor[0] != "tests/invoice.test.ts#verifyInvoice" {
 		t.Fatalf("expected Vitest internals filtered and app frame anchored, got %v", vt.StackAnchor)
 	}
 }

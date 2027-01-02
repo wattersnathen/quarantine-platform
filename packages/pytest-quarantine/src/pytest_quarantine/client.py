@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -167,6 +169,27 @@ class QuarantineAPIClient:
         ):
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
+        self._active_lock = threading.Lock()
+        self._active_responses: set[Any] = set()
+
+    def close_active_connections(self) -> None:
+        """Actively closes any in-flight HTTP response/socket handles on fail-open abort."""
+        with self._active_lock:
+            active = list(self._active_responses)
+            self._active_responses.clear()
+        for resp in active:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    def _track_response(self, resp: Any) -> None:
+        with self._active_lock:
+            self._active_responses.add(resp)
+
+    def _untrack_response(self, resp: Any) -> None:
+        with self._active_lock:
+            self._active_responses.discard(resp)
 
     def fetch_skip_manifest(self, repo_id: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(repo_id.strip(), safe="")
@@ -223,13 +246,20 @@ class QuarantineAPIClient:
             else self.artifact_upload_timeout_seconds
         )
         req = urllib.request.Request(target_url, data=file_bytes, headers=headers, method="PUT")
+        deadline = time.monotonic() + eff_timeout
         try:
             with self._opener.open(req, timeout=eff_timeout) as resp:
-                status = getattr(resp, "status", 200)
-                if status < 200 or status >= 300:
-                    raise QuarantineAPIError(
-                        status, f"Presigned artifact upload failed (HTTP {status})"
-                    )
+                self._track_response(resp)
+                try:
+                    status = getattr(resp, "status", 200)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Presigned artifact upload deadline exceeded")
+                    if status < 200 or status >= 300:
+                        raise QuarantineAPIError(
+                            status, f"Presigned artifact upload failed (HTTP {status})"
+                        )
+                finally:
+                    self._untrack_response(resp)
         except urllib.error.HTTPError as err:
             code = err.code
             err.close()
@@ -279,6 +309,11 @@ class QuarantineAPIClient:
             )
         safe_filename = os.path.basename(filename.strip()) or f"{name}.bin"
         sha256_hex = hashlib.sha256(data).hexdigest()
+        deadline = (
+            time.monotonic() + timeout_seconds
+            if timeout_seconds is not None and timeout_seconds > 0
+            else None
+        )
         presigned = self.presign_artifact_upload(
             {
                 "repo_id": repo_id,
@@ -290,8 +325,14 @@ class QuarantineAPIClient:
             },
             timeout_seconds=timeout_seconds,
         )
+        put_timeout = timeout_seconds
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Artifact upload deadline exceeded before PUT for {name}")
+            put_timeout = remaining
         self.upload_file_to_presigned_url(
-            presigned["upload"], data, timeout_seconds=timeout_seconds
+            presigned["upload"], data, timeout_seconds=put_timeout
         )
         return presigned
 
@@ -325,24 +366,28 @@ class QuarantineAPIClient:
             headers=headers,
             method=method,
         )
+        deadline = time.monotonic() + timeout
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                raw = resp.read(_MAX_JSON_RESPONSE_BYTES + 1)
-                if len(raw) > _MAX_JSON_RESPONSE_BYTES:
-                    raise QuarantineAPIError(
-                        resp.status,
-                        f"API response exceeded {_MAX_JSON_RESPONSE_BYTES} byte safety limit",
+                self._track_response(resp)
+                try:
+                    raw = _read_response_with_deadline(
+                        resp, _MAX_JSON_RESPONSE_BYTES, deadline
                     )
-                parsed = json.loads(raw.decode("utf-8"))
-                if not isinstance(parsed, dict):
-                    raise QuarantineAPIError(resp.status, "Malformed JSON object response")
-                return parsed
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise QuarantineAPIError(resp.status, "Malformed JSON object response")
+                    return parsed
+                finally:
+                    self._untrack_response(resp)
         except urllib.error.HTTPError as err:
             status_code = err.code
             message = f"API {method} {endpoint_path} failed ({status_code})"
             code: str | None = None
             try:
-                err_body = err.read(_MAX_ERROR_BODY_BYTES).decode("utf-8", errors="replace")
+                err_body = _read_response_with_deadline(
+                    err, _MAX_ERROR_BODY_BYTES, deadline, truncate=True
+                ).decode("utf-8", errors="replace")
                 parsed_err = json.loads(err_body)
                 if isinstance(parsed_err, dict):
                     if isinstance(parsed_err.get("error"), str) and parsed_err["error"]:
@@ -354,3 +399,57 @@ class QuarantineAPIClient:
             finally:
                 err.close()
             raise QuarantineAPIError(status_code, message, code) from err
+
+
+def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
+    """Tightens the underlying socket timeout to the remaining monotonic deadline."""
+    raw = getattr(resp, "fp", None)
+    raw = getattr(raw, "raw", raw)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(max(0.01, timeout))
+        except Exception:
+            pass
+
+
+def _read_response_with_deadline(
+    resp: Any,
+    max_bytes: int,
+    deadline: float,
+    *,
+    truncate: bool = False,
+) -> bytes:
+    """Reads an HTTP response in bounded chunks under one monotonic total deadline."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = min(64 * 1024, max_bytes)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            raise TimeoutError("API request deadline exceeded")
+        _set_response_socket_timeout(resp, remaining)
+        to_read = chunk_size
+        if truncate:
+            left = max_bytes - total
+            if left <= 0:
+                break
+            to_read = min(to_read, left)
+        # Prefer read1() so a single recv() returns immediately and the monotonic deadline is
+        # re-evaluated on every trickling packet instead of buffering until chunk_size or EOF.
+        read_fn = getattr(resp, "read1", resp.read)
+        chunk = read_fn(to_read)
+        if not chunk:
+            break
+        total += len(chunk)
+        if not truncate and total > max_bytes:
+            raise QuarantineAPIError(
+                getattr(resp, "status", 502),
+                f"API response exceeded {max_bytes} byte safety limit",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)

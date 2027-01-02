@@ -1,6 +1,7 @@
 import { VitestTestRunner } from 'vitest/runners';
+import { getHooks } from 'vitest/suite';
 
-import { normalizeRelativePath } from './extract.js';
+import { normalizeRelativePath, normalizeVitestFilePath } from './extract.js';
 import { DEFAULT_SUITE, firstNonEmpty, matchesSkipPlan } from './skip.js';
 import type { QuarantineSkipPlan } from './types.js';
 
@@ -11,10 +12,16 @@ interface RunnerTaskLike {
   type: 'suite' | 'test' | string;
   name: string;
   mode: string;
+  filepath?: string;
   projectName?: string;
   meta?: Record<string, unknown>;
   tasks?: RunnerTaskLike[];
-  file?: { name?: string; projectName?: string };
+  file?: { name?: string; filepath?: string; projectName?: string };
+}
+
+interface MarkSummary {
+  hadManifestSkipped: boolean;
+  hasRunnable: boolean;
 }
 
 /**
@@ -24,7 +31,8 @@ interface RunnerTaskLike {
  * Runs strictly in-memory inside the current Vitest run (zero local disk cache — Invariant #6).
  * Matches exact `(suite, normalized file_path, describe_hierarchy, test_title, project variant)`
  * during `onCollected(files)` right before `runFiles` executes, preventing skipped specs and
- * their hooks from executing while avoiding cross-file name collisions.
+ * all-quarantined suite hooks (`beforeAll`/`afterAll`) from executing while avoiding cross-file
+ * name collisions.
  */
 export class QuarantineVitestRunner extends VitestTestRunner {
   private loadSkipPlan(): QuarantineSkipPlan | undefined {
@@ -46,6 +54,7 @@ export class QuarantineVitestRunner extends VitestTestRunner {
     if (!plan) return;
 
     const suiteName = firstNonEmpty(plan.suite, DEFAULT_SUITE);
+    const topRoot = firstNonEmpty(plan.rootDir, this.config?.root);
     const defaultVariant = firstNonEmpty(
       this.config?.name,
       plan.defaultVariant,
@@ -53,11 +62,41 @@ export class QuarantineVitestRunner extends VitestTestRunner {
     );
 
     for (const file of files) {
-      const normFile = normalizeRelativePath(file.name ?? '');
+      const absPath = firstNonEmpty(file.filepath, file.file?.filepath);
+      const normFile = absPath
+        ? normalizeVitestFilePath(absPath, topRoot || undefined)
+        : normalizeRelativePath(file.name ?? '');
       const projectName = firstNonEmpty(file.projectName, file.file?.projectName, defaultVariant);
       if (!normFile || !Array.isArray(file.tasks)) continue;
-      markSkippedTasks(file.tasks, [], normFile, projectName, suiteName, plan);
+      const summary = markSkippedTasks(file.tasks, [], normFile, projectName, suiteName, plan);
+      if (summary.hadManifestSkipped && !summary.hasRunnable) {
+        clearSuiteHooks(file);
+      }
     }
+  }
+}
+
+export function resolveRunnerFilePath(
+  file: Pick<RunnerTaskLike, 'name' | 'filepath' | 'file'>,
+  rootDir?: string,
+): string {
+  const absPath = firstNonEmpty(file.filepath, file.file?.filepath);
+  if (absPath) {
+    return normalizeVitestFilePath(absPath, rootDir || undefined);
+  }
+  return normalizeRelativePath(file.name ?? '');
+}
+
+function clearSuiteHooks(suite: RunnerTaskLike): void {
+  try {
+    const hooks = getHooks(suite as never);
+    if (!hooks) return;
+    hooks.beforeAll.length = 0;
+    hooks.afterAll.length = 0;
+    hooks.beforeEach.length = 0;
+    hooks.afterEach.length = 0;
+  } catch {
+    // Fail open if Vitest internal hook registry does not contain this suite.
   }
 }
 
@@ -68,14 +107,34 @@ function markSkippedTasks(
   variant: string,
   suiteName: string,
   plan: QuarantineSkipPlan,
-): void {
+): MarkSummary {
+  let hadManifestSkipped = false;
+  let hasRunnable = false;
+
   for (const task of tasks) {
     if (task.type === 'suite') {
       const nextHierarchy = task.name.trim()
         ? [...describeHierarchy, task.name.trim()]
         : describeHierarchy;
       if (Array.isArray(task.tasks)) {
-        markSkippedTasks(task.tasks, nextHierarchy, normFile, variant, suiteName, plan);
+        const sub = markSkippedTasks(
+          task.tasks,
+          nextHierarchy,
+          normFile,
+          variant,
+          suiteName,
+          plan,
+        );
+        if (sub.hadManifestSkipped) {
+          hadManifestSkipped = true;
+        }
+        if (sub.hasRunnable) {
+          hasRunnable = true;
+        } else if (sub.hadManifestSkipped) {
+          // Clear suite-level hooks when every descendant test was manifest-skipped,
+          // while keeping the suite itself runnable so child skip metadata reaches the reporter.
+          clearSuiteHooks(task);
+        }
       }
       continue;
     }
@@ -98,8 +157,13 @@ function markSkippedTasks(
         task.meta = {};
       }
       task.meta[QUARANTINE_SKIPPED_META_KEY] = true;
+      hadManifestSkipped = true;
+    } else {
+      hasRunnable = true;
     }
   }
+
+  return { hadManifestSkipped, hasRunnable };
 }
 
 export default QuarantineVitestRunner;

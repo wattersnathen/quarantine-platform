@@ -167,6 +167,7 @@ export interface PresignArtifactUploadResponse {
 export interface QuarantineSkipPlan {
   manifestVersion: string;
   suite: string;
+  rootDir?: string;
   defaultVariant?: string;
   runnerWired?: boolean;
   excludedByProject: Record<string, ManifestItem[]>;
@@ -232,11 +233,12 @@ export interface QuarantineVitestReporterOptions {
 export type VitestReporterEntry =
   | string
   | [string]
-  | [string, Record<string, unknown>]
-  | Record<string, unknown>;
+  | [string, object]
+  | object;
 
 export interface VitestTestConfigLike {
   name?: string;
+  root?: string;
   testNamePattern?: RegExp | string;
   reporters?: string | VitestReporterEntry[];
   projects?: Array<string | VitestProjectConfigLike>;
@@ -244,11 +246,13 @@ export interface VitestTestConfigLike {
 }
 
 export interface VitestProjectConfigLike {
+  root?: string;
   test?: VitestTestConfigLike;
   [key: string]: unknown;
 }
 
 export interface VitestConfigLike {
+  root?: string;
   test?: VitestTestConfigLike;
   [key: string]: unknown;
 }

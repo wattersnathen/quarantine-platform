@@ -54,14 +54,16 @@ var (
 	// Matches standard Python traceback frames:
 	//   File "/app/tests/test_billing.py", line 42, in test_charge
 	pyTracebackFrameRe = regexp.MustCompile(`^\s*File\s+"([^"]+)",\s+line\s+\d+(?:,\s+in\s+([^\s]+))?`)
-	// Matches Pytest short/native traceback frames (POSIX & Windows):
+	// Matches Pytest short/native traceback frames (POSIX & Windows, including paths with spaces):
 	//   tests/test_billing.py:42: in test_charge
+	//   tests/billing cases/test_billing.py:42: in test_charge
 	//   C:\repo\tests\test_billing.py:42: in test_charge
-	pytestShortFrameRe = regexp.MustCompile(`^\s*((?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.py):\d+:\s+in\s+([^\s]+)\s*$`)
+	pytestShortFrameRe = regexp.MustCompile(`^\s*((?:[A-Za-z]:)?[^:\r\n]+?\.py):\d+:\s+in\s+(\S+)\s*$`)
 	// Matches Go / generic file:line frames.
 	fileLineRe = regexp.MustCompile(`([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):\d+(?::\d+)?`)
-	// Matches Windows CPython stdlib frames like C:/Python312/Lib/...
-	winPythonStdlibRe = regexp.MustCompile(`(?:^|/)python\d+/lib/`)
+	// Matches POSIX and Windows CPython standard-library frames (without matching app paths like /lib/python-client.ts).
+	posixPythonStdlibRe = regexp.MustCompile(`/lib/python\d+(?:\.\d+)?/`)
+	winPythonStdlibRe   = regexp.MustCompile(`(?:^|/)python\d+/lib/`)
 )
 
 // ComputeStage1 runs the deterministic Stage 1 normalizer and hashes
@@ -279,7 +281,13 @@ func normalizeFramePath(raw string) string {
 	s = strings.ReplaceAll(s, "\\", "/")
 	// Strip workspace prefixes so CI runners (/home/runner/work/repo/...) and local dev
 	// (/Users/dev/repo/...) produce identical relative anchors when possible.
-	for _, marker := range []string{"/tests/", "/test/", "/e2e/", "/src/", "/apps/", "/packages/", "/pkg/", "/spec/"} {
+	// Preserve legacy anchor paths for non-Python frames (only strip "/test/" for .py files
+	// so existing stored JS/TS/Playwright signatures under /test/ never shift).
+	markers := []string{"/tests/", "/e2e/", "/src/", "/apps/", "/packages/", "/pkg/", "/spec/"}
+	if strings.HasSuffix(strings.ToLower(s), ".py") {
+		markers = []string{"/tests/", "/test/", "/e2e/", "/src/", "/apps/", "/packages/", "/pkg/", "/spec/"}
+	}
+	for _, marker := range markers {
 		if idx := strings.Index(s, marker); idx >= 0 {
 			s = s[idx+1:]
 			break
@@ -293,6 +301,7 @@ func isFrameworkFrame(frame string) bool {
 	if strings.HasPrefix(lower, "_pytest/") ||
 		strings.HasPrefix(lower, "pluggy/") ||
 		strings.HasPrefix(lower, "<frozen ") ||
+		posixPythonStdlibRe.MatchString(lower) ||
 		winPythonStdlibRe.MatchString(lower) {
 		return true
 	}
@@ -311,7 +320,6 @@ func isFrameworkFrame(frame string) bool {
 		"/_pytest/",
 		"/pluggy/",
 		"/importlib/",
-		"/lib/python",
 	}
 	for _, m := range frameworkMarkers {
 		if strings.Contains(lower, m) {

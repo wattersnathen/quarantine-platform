@@ -232,14 +232,28 @@ export class QuarantineVitestReporter implements Reporter {
 
     const runErrors: RunError[] = [];
     for (const mod of testModules) {
+      const relModPath = normalizeVitestFilePath(mod.moduleId ?? '', this.rootDir);
       for (const modErr of mod.errors?.() ?? []) {
         const msg = (modErr.message ?? '').trim();
         const stack = (modErr.stack ?? '').trim();
         if (msg || stack) {
           runErrors.push({
-            message: msg || `Vitest module error in ${normalizeVitestFilePath(mod.moduleId ?? '', this.rootDir)}`,
+            message: msg || `Vitest module error in ${relModPath}`,
             ...(stack ? { stack } : {}),
           });
+        }
+      }
+      // Also collect errors stored on nested TestSuite objects (e.g. beforeAll / afterAll failures).
+      for (const suite of mod.children?.allSuites?.() ?? []) {
+        for (const suiteErr of suite.errors?.() ?? []) {
+          const msg = (suiteErr.message ?? '').trim();
+          const stack = (suiteErr.stack ?? '').trim();
+          if (msg || stack) {
+            runErrors.push({
+              message: msg || `Vitest suite hook error in ${relModPath} (${suite.name})`,
+              ...(stack ? { stack } : {}),
+            });
+          }
         }
       }
     }

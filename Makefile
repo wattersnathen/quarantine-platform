@@ -2,6 +2,7 @@
 
 PROFILE ?= full
 CLERK_ORG_ID ?= org_local_acme
+PYTEST_PYTHON ?= $(shell if [ -x packages/pytest-quarantine/.venv/bin/python ]; then echo packages/pytest-quarantine/.venv/bin/python; else echo python3; fi)
 
 up:
 	docker compose -f infra/docker-compose.yml up -d
@@ -84,6 +85,6 @@ test-vitest-reporter:
 	pnpm --dir packages/vitest-reporter run typecheck && pnpm --dir packages/vitest-reporter run build && pnpm --dir packages/vitest-reporter run test:unit && pnpm --dir packages/vitest-reporter run test:e2e
 
 test-pytest-plugin:
-	packages/pytest-quarantine/.venv/bin/python -m unittest discover -v -s packages/pytest-quarantine/tests
+	$(PYTEST_PYTHON) -m unittest discover -v -s packages/pytest-quarantine/tests
 
 test-adapters: test-reporter test-vitest-reporter test-pytest-plugin

@@ -13,9 +13,9 @@ Strictly enforces Invariants #6, #11, and #23:
 
 from __future__ import annotations
 
-import concurrent.futures
 import os
 import platform
+import queue
 import re
 import sys
 import threading
@@ -40,6 +40,7 @@ from .extract import (
     is_failure_outcome,
     is_timeout_failure,
     normalize_relative_path,
+    parse_identity_from_nodeid,
     resolve_manifest_identity,
     resolve_uploadable_content_type,
     strip_ansi,
@@ -49,6 +50,9 @@ from .formatter import format_ingest_summary
 DEFAULT_SUITE = "pytest"
 DEFAULT_ARTIFACT_CONCURRENCY = 4
 _MAX_INT32 = 2147483647
+_XDIST_IDENTITY_PROP = "__quarantine_identity__"
+_XDIST_ATTACHMENTS_PROP = "__quarantine_attachments__"
+_XDIST_MAX_INLINE_ATTACHMENT_BYTES = 512 * 1024
 _PR_REF_RE = re.compile(r"^refs/pull/(\d+)/")
 _STRICT_DIGITS_RE = re.compile(r"^\d+$")
 _PLUGIN_KEY = pytest.StashKey["QuarantinePytestPlugin | None"]()
@@ -265,6 +269,22 @@ class QuarantinePytestPlugin:
         self.tracked: dict[str, _TrackedTest] = {}
         self.pending_attachments: dict[str, list[_AttachmentCandidate]] = {}
         self.run_errors: list[dict[str, str]] = []
+        self._deselected_keys: set[tuple[str, tuple[str, ...], str, str]] = set()
+        self._is_xdist_worker = bool(os.environ.get("PYTEST_XDIST_WORKER"))
+        self.upload_total_budget_seconds = max(DEFAULT_ARTIFACT_UPLOAD_TIMEOUT_SECONDS, 20.0)
+
+        if self._is_xdist_worker:
+            # In pytest-xdist workers, inherit the controller's live skip manifest snapshot via
+            # workerinput so collection matches deterministically without duplicate API calls.
+            workerinput = getattr(config, "workerinput", None) or {}
+            inherited = workerinput.get("quarantine_manifest")
+            if isinstance(inherited, dict):
+                mv = inherited.get("manifest_version")
+                items = inherited.get("skip_items")
+                if isinstance(mv, str) and isinstance(items, list):
+                    self.manifest_version = mv
+                    self.skip_items = [i for i in items if isinstance(i, dict)]
+            return
 
         if not self.api_url or not self.api_key or not self.repo_id:
             self._warn(
@@ -285,9 +305,41 @@ class QuarantinePytestPlugin:
             self.client = None
             return
 
-        # Fetch ephemeral live skip manifest before collection (CI runs only; skipped in xdist workers).
-        if self.skip_manifest_enabled and not os.environ.get("PYTEST_XDIST_WORKER"):
+        # Fetch ephemeral live skip manifest once on the controller before collection.
+        if self.skip_manifest_enabled:
             self._fetch_skip_manifest_fail_open()
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: Any) -> None:
+        """pytest-xdist controller hook: share the single live skip manifest with each worker."""
+        workerinput = getattr(node, "workerinput", None)
+        if isinstance(workerinput, dict) and self.manifest_version:
+            workerinput["quarantine_manifest"] = {
+                "manifest_version": self.manifest_version,
+                "skip_items": self.skip_items,
+            }
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: Any) -> None:
+        """pytest-xdist controller hook: aggregate worker-deselected manifest observations."""
+        workeroutput = getattr(node, "workeroutput", None)
+        if not isinstance(workeroutput, dict):
+            return
+        worker_deselected = workeroutput.get("quarantine_deselected")
+        if not isinstance(worker_deselected, list):
+            return
+        for obs in worker_deselected:
+            if not isinstance(obs, dict):
+                continue
+            key = (
+                str(obs.get("file_path") or ""),
+                tuple(str(d) for d in (obs.get("describe_hierarchy") or [])),
+                str(obs.get("test_title") or ""),
+                str(obs.get("variant") or ""),
+            )
+            if key not in self._deselected_keys:
+                self._deselected_keys.add(key)
+                self.deselected_observations.append(obs)
 
     def _warn(self, message: str) -> None:
         line = f"[pytest-quarantine] {message}"
@@ -406,24 +458,27 @@ class QuarantinePytestPlugin:
             file_path, hierarchy, title = extract_pytest_identity(item, rootdir)
             if self._matches_skip_manifest(file_path, hierarchy, title):
                 deselected.append(item)
-                self.deselected_observations.append(
-                    {
-                        "suite": self.suite,
-                        "file_path": file_path,
-                        "describe_hierarchy": hierarchy,
-                        "test_title": title,
-                        "variant": self.variant,
-                        "raw_outcome": "skipped_by_manifest",
-                        "duration_ms": 0,
-                        "retry_count": 0,
-                        "diagnostic_context": {
-                            "runner": "pytest",
-                            "pytest_version": pytest.__version__,
-                            "python_version": platform.python_version(),
-                            "nodeid": item.nodeid,
-                        },
-                    }
-                )
+                key = (file_path, tuple(hierarchy), title, self.variant)
+                if key not in self._deselected_keys:
+                    self._deselected_keys.add(key)
+                    self.deselected_observations.append(
+                        {
+                            "suite": self.suite,
+                            "file_path": file_path,
+                            "describe_hierarchy": hierarchy,
+                            "test_title": title,
+                            "variant": self.variant,
+                            "raw_outcome": "skipped_by_manifest",
+                            "duration_ms": 0,
+                            "retry_count": 0,
+                            "diagnostic_context": {
+                                "runner": "pytest",
+                                "pytest_version": pytest.__version__,
+                                "python_version": platform.python_version(),
+                                "nodeid": item.nodeid,
+                            },
+                        }
+                    )
             else:
                 kept.append(item)
 
@@ -449,10 +504,142 @@ class QuarantinePytestPlugin:
         file_path, hierarchy, title = extract_pytest_identity(item, rootdir)
         markers = sorted({m.name for m in item.iter_markers()})
 
-        entry = self.tracked.get(item.nodeid)
+        if self._is_xdist_worker:
+            # Forward structured identity and attachment references over xdist report user_properties
+            # so the controller aggregates all worker outcomes and uploads into one ingest call.
+            props = getattr(rep, "user_properties", None)
+            if isinstance(props, list):
+                props.append(
+                    (
+                        _XDIST_IDENTITY_PROP,
+                        {
+                            "file_path": file_path,
+                            "describe_hierarchy": hierarchy,
+                            "test_title": title,
+                            "markers": markers,
+                        },
+                    )
+                )
+                if call.when == "teardown":
+                    cands = self.pending_attachments.pop(item.nodeid, [])
+                    if cands:
+                        serialized: list[dict[str, Any]] = []
+                        for c in cands:
+                            if c.file_path:
+                                serialized.append(
+                                    {
+                                        "name": c.name,
+                                        "content_type": c.content_type,
+                                        "filename": c.filename,
+                                        "file_path": c.file_path,
+                                    }
+                                )
+                            elif (
+                                c.data is not None
+                                and len(c.data) <= _XDIST_MAX_INLINE_ATTACHMENT_BYTES
+                            ):
+                                serialized.append(
+                                    {
+                                        "name": c.name,
+                                        "content_type": c.content_type,
+                                        "filename": c.filename,
+                                        "data": c.data,
+                                    }
+                                )
+                        if serialized:
+                            props.append((_XDIST_ATTACHMENTS_PROP, serialized))
+            return
+
+        self._record_report(
+            rep=rep,
+            call=call,
+            file_path=file_path,
+            hierarchy=hierarchy,
+            title=title,
+            markers=markers,
+        )
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        """Consumes forwarded worker TestReports on pytest-xdist controllers."""
+        if self._is_xdist_worker or not hasattr(report, "node"):
+            return
+
+        rootdir = getattr(self.config, "rootpath", None) or getattr(self.config, "rootdir", None)
+        file_path = ""
+        hierarchy: list[str] = []
+        title = ""
+        markers: list[str] = []
+
+        for prop_key, prop_val in getattr(report, "user_properties", None) or []:
+            if prop_key == _XDIST_IDENTITY_PROP and isinstance(prop_val, dict):
+                file_path = str(prop_val.get("file_path") or "")
+                hierarchy = [str(d) for d in (prop_val.get("describe_hierarchy") or [])]
+                title = str(prop_val.get("test_title") or "")
+                markers = [str(m) for m in (prop_val.get("markers") or [])]
+            elif prop_key == _XDIST_ATTACHMENTS_PROP and isinstance(prop_val, list):
+                bucket = self.pending_attachments.setdefault(report.nodeid, [])
+                for raw_att in prop_val:
+                    if not isinstance(raw_att, dict):
+                        continue
+                    name = str(raw_att.get("name") or "attachment")
+                    ctype = str(raw_att.get("content_type") or "")
+                    fname = str(raw_att.get("filename") or "")
+                    fpath = raw_att.get("file_path")
+                    data = raw_att.get("data")
+                    if isinstance(fpath, str) and fpath:
+                        if not any(existing.file_path == fpath for existing in bucket):
+                            bucket.append(
+                                _AttachmentCandidate(
+                                    name=name,
+                                    content_type=ctype,
+                                    filename=fname,
+                                    file_path=fpath,
+                                )
+                            )
+                    elif isinstance(data, (bytes, bytearray)) and data:
+                        bucket.append(
+                            _AttachmentCandidate(
+                                name=name,
+                                content_type=ctype,
+                                filename=fname,
+                                data=bytes(data),
+                            )
+                        )
+
+        if not file_path or not title:
+            f_p, h_p, t_p = parse_identity_from_nodeid(
+                getattr(report, "nodeid", ""),
+                getattr(report, "fspath", None),
+                rootdir,
+            )
+            file_path = file_path or f_p
+            hierarchy = hierarchy or h_p
+            title = title or t_p
+
+        self._record_report(
+            rep=report,
+            call=None,
+            file_path=file_path,
+            hierarchy=hierarchy,
+            title=title,
+            markers=markers,
+        )
+
+    def _record_report(
+        self,
+        *,
+        rep: Any,
+        call: Any | None,
+        file_path: str,
+        hierarchy: list[str],
+        title: str,
+        markers: list[str],
+    ) -> None:
+        when = str(getattr(rep, "when", getattr(call, "when", "")) or "")
+        entry = self.tracked.get(rep.nodeid)
         if entry is None:
             entry = _TrackedTest(
-                nodeid=item.nodeid,
+                nodeid=rep.nodeid,
                 suite=self.suite,
                 file_path=file_path,
                 describe_hierarchy=hierarchy,
@@ -460,7 +647,7 @@ class QuarantinePytestPlugin:
                 variant=self.variant,
                 markers=markers,
             )
-            self.tracked[item.nodeid] = entry
+            self.tracked[rep.nodeid] = entry
 
         if getattr(rep, "duration", 0) and rep.duration > 0:
             entry.duration_ms += int(round(rep.duration * 1000))
@@ -472,7 +659,7 @@ class QuarantinePytestPlugin:
             entry.had_failure = True
             return
 
-        if call.when == "setup":
+        if when == "setup":
             if rep.failed:
                 entry.attempts += 1
                 entry.had_failure = True
@@ -485,7 +672,7 @@ class QuarantinePytestPlugin:
                 entry.stack_trace = stack
             elif rep.skipped:
                 entry.outcome = "skipped"
-        elif call.when == "call":
+        elif when == "call":
             entry.attempts += 1
             if rep.failed:
                 entry.had_failure = True
@@ -501,22 +688,33 @@ class QuarantinePytestPlugin:
                 entry.outcome = "skipped"
             elif rep.passed:
                 entry.outcome = "flaky" if entry.had_failure or entry.attempts > 1 else "passed"
-        elif call.when == "teardown":
-            if rep.failed and not is_failure_outcome(entry.outcome):
+        elif when == "teardown" and rep.failed:
+            err_type, err_msg, stack = extract_error_details(rep, call)
+            if not is_failure_outcome(entry.outcome):
                 entry.had_failure = True
-                err_type, err_msg, stack = extract_error_details(rep, call)
                 entry.outcome = (
                     "timed_out" if is_timeout_failure(err_type, err_msg, stack) else "failed"
                 )
                 entry.error_type = err_type
                 entry.error_message = err_msg
                 entry.stack_trace = stack
+            else:
+                # Preserve secondary teardown errors alongside an earlier call/setup failure so
+                # a quarantined call failure can never mask a new cleanup error.
+                run_err: dict[str, str] = {
+                    "message": f"teardown error in {entry.nodeid}: {err_msg or 'teardown failed'}"
+                }
+                if stack:
+                    run_err["stack"] = stack
+                self.run_errors.append(run_err)
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int | pytest.ExitCode) -> None:
-        if self.client is None:
+        if self._is_xdist_worker:
+            workeroutput = getattr(self.config, "workeroutput", None)
+            if isinstance(workeroutput, dict) and self.deselected_observations:
+                workeroutput["quarantine_deselected"] = self.deselected_observations
             return
-        # Avoid duplicate ingestion inside pytest-xdist workers.
-        if os.environ.get("PYTEST_XDIST_WORKER"):
+        if self.client is None:
             return
 
         upload_all = self.upload_artifacts_for == "all" or self.run_type == "diagnose"
@@ -615,10 +813,31 @@ class QuarantinePytestPlugin:
                 failed_artifacts_count=failed_upload_count,
             )
 
-            # Obey authoritative server ci_verdict (Invariant #6) without masking interrupts/errors.
+            # Obey authoritative server ci_verdict (Invariant #6) without masking interrupts,
+            # internal/usage errors, or non-test failures (such as pytest-cov --cov-fail-under).
             current = int(session.exitstatus)
+            failed_obs_count = sum(
+                1 for o in observations if is_failure_outcome(str(o.get("raw_outcome", "")))
+            )
+            session_testsfailed = getattr(session, "testsfailed", None)
             if verdict == "pass":
-                if current == int(pytest.ExitCode.TESTS_FAILED) or (
+                if current == int(pytest.ExitCode.TESTS_FAILED):
+                    unexplained_failure = (
+                        failed_obs_count == 0
+                        or len(self.run_errors) > 0
+                        or (
+                            isinstance(session_testsfailed, int)
+                            and session_testsfailed > failed_obs_count
+                        )
+                    )
+                    if unexplained_failure:
+                        self._warn(
+                            "preserving native TESTS_FAILED exit code: failure is not solely "
+                            "explained by evaluated test observations (e.g. coverage or plugin gate)"
+                        )
+                    else:
+                        session.exitstatus = pytest.ExitCode.OK
+                elif (
                     current == int(pytest.ExitCode.NO_TESTS_COLLECTED)
                     and len(self.deselected_observations) > 0
                 ):
@@ -642,82 +861,70 @@ class QuarantinePytestPlugin:
         if not jobs or self.client is None:
             return 0, 0
 
-        total_budget_seconds = max(DEFAULT_ARTIFACT_UPLOAD_TIMEOUT_SECONDS, 20.0)
+        total_budget_seconds = (
+            self.upload_total_budget_seconds
+            if self.upload_total_budget_seconds > 0
+            else max(DEFAULT_ARTIFACT_UPLOAD_TIMEOUT_SECONDS, 20.0)
+        )
         deadline = time.monotonic() + total_budget_seconds
+        state_lock = threading.Lock()
         uploaded = 0
         failed = 0
         circuit_broken = False
         circuit_reason = ""
         consecutive_transport_errors = 0
         abort_event = threading.Event()
-        max_workers = min(DEFAULT_ARTIFACT_CONCURRENCY, len(jobs))
+        work_q: queue.Queue[tuple[dict[str, Any], _AttachmentCandidate]] = queue.Queue()
+        for job in jobs:
+            work_q.put(job)
 
-        def _upload_one(cand: _AttachmentCandidate) -> dict[str, Any]:
+        def _trip_circuit(reason: str) -> None:
+            nonlocal circuit_broken, circuit_reason
+            if not circuit_broken:
+                circuit_broken = True
+                circuit_reason = reason
+                abort_event.set()
+
+        def _worker() -> None:
+            nonlocal uploaded, failed, consecutive_transport_errors
             assert self.client is not None
-            if abort_event.is_set():
-                raise RuntimeError("artifact upload aborted by circuit breaker")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("total artifact upload budget exceeded")
-            bounded_timeout = max(0.1, remaining)
-            if cand.file_path:
-                return self.client.upload_local_artifact(
-                    repo_id=self.repo_id,
-                    name=cand.name,
-                    file_path=cand.file_path,
-                    filename=cand.filename,
-                    content_type=cand.content_type,
-                    max_size_bytes=DEFAULT_MAX_ARTIFACT_SIZE_BYTES,
-                    timeout_seconds=bounded_timeout,
-                )
-            assert cand.data is not None
-            return self.client.upload_memory_artifact(
-                repo_id=self.repo_id,
-                name=cand.name,
-                filename=cand.filename,
-                content_type=cand.content_type,
-                data=cand.data,
-                max_size_bytes=DEFAULT_MAX_ARTIFACT_SIZE_BYTES,
-                timeout_seconds=bounded_timeout,
-            )
-
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-        try:
-            # Submit in bounded windows (max_workers at a time) so circuit breaks or budget
-            # expiration immediately halt remaining uploads instead of queuing all jobs upfront.
-            idx = 0
-            while idx < len(jobs):
-                if circuit_broken or time.monotonic() >= deadline:
-                    if not circuit_broken:
-                        circuit_broken = True
-                        circuit_reason = (
-                            f"total upload budget ({int(total_budget_seconds * 1000)}ms) exceeded"
-                        )
-                        abort_event.set()
-                    failed += len(jobs) - idx
-                    break
-
-                batch = jobs[idx : idx + max_workers]
-                idx += len(batch)
-                in_flight = [(obs, cand, pool.submit(_upload_one, cand)) for obs, cand in batch]
-
-                for obs, cand, fut in in_flight:
-                    if circuit_broken:
-                        fut.cancel()
-                        failed += 1
-                        continue
+            while not abort_event.is_set():
+                try:
+                    obs, cand = work_q.get_nowait()
+                except queue.Empty:
+                    return
+                try:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        circuit_broken = True
-                        circuit_reason = (
-                            f"total upload budget ({int(total_budget_seconds * 1000)}ms) exceeded"
+                        with state_lock:
+                            _trip_circuit(
+                                f"total upload budget ({int(total_budget_seconds * 1000)}ms) exceeded"
+                            )
+                            failed += 1
+                        return
+                    bounded_timeout = max(0.05, remaining)
+                    if cand.file_path:
+                        res = self.client.upload_local_artifact(
+                            repo_id=self.repo_id,
+                            name=cand.name,
+                            file_path=cand.file_path,
+                            filename=cand.filename,
+                            content_type=cand.content_type,
+                            max_size_bytes=DEFAULT_MAX_ARTIFACT_SIZE_BYTES,
+                            timeout_seconds=bounded_timeout,
                         )
-                        abort_event.set()
-                        fut.cancel()
-                        failed += 1
-                        continue
-                    try:
-                        res = fut.result(timeout=max(0.05, remaining))
+                    else:
+                        assert cand.data is not None
+                        res = self.client.upload_memory_artifact(
+                            repo_id=self.repo_id,
+                            name=cand.name,
+                            filename=cand.filename,
+                            content_type=cand.content_type,
+                            data=cand.data,
+                            max_size_bytes=DEFAULT_MAX_ARTIFACT_SIZE_BYTES,
+                            timeout_seconds=bounded_timeout,
+                        )
+                    with state_lock:
                         consecutive_transport_errors = 0
                         obs.setdefault("artifacts", []).append(
                             {
@@ -729,35 +936,62 @@ class QuarantinePytestPlugin:
                             }
                         )
                         uploaded += 1
-                    except QuarantineAPIError as err:
+                except QuarantineAPIError as err:
+                    with state_lock:
                         failed += 1
                         if err.status in (503, 401, 403):
-                            circuit_broken = True
-                            circuit_reason = (
+                            _trip_circuit(
                                 f"{err.code} (HTTP {err.status})"
                                 if err.code
                                 else f"HTTP {err.status}"
                             )
-                            abort_event.set()
                         else:
-                            self._warn(f"artifact upload skipped (fail-open) for {cand.name}: {err}")
-                    except Exception as exc:
+                            self._warn(
+                                f"artifact upload skipped (fail-open) for {cand.name}: {err}"
+                            )
+                except Exception as exc:
+                    with state_lock:
                         failed += 1
                         consecutive_transport_errors += 1
-                        if consecutive_transport_errors >= 2 or isinstance(
-                            exc, (TimeoutError, concurrent.futures.TimeoutError)
-                        ):
-                            circuit_broken = True
-                            circuit_reason = str(exc) or "upload timed out"
-                            abort_event.set()
+                        if consecutive_transport_errors >= 2 or isinstance(exc, TimeoutError):
+                            _trip_circuit(str(exc) or "upload timed out")
                         else:
-                            self._warn(f"artifact upload skipped (fail-open) for {cand.name}: {exc}")
-        finally:
-            # Never block pytest exit past the fail-open budget waiting on hung sockets.
-            pool.shutdown(
-                wait=(not circuit_broken and time.monotonic() < deadline),
-                cancel_futures=True,
-            )
+                            self._warn(
+                                f"artifact upload skipped (fail-open) for {cand.name}: {exc}"
+                            )
+
+        # Use daemon threads so expired/aborted uploads can NEVER block Python interpreter exit.
+        workers = [
+            threading.Thread(target=_worker, name=f"qp-upload-{i}", daemon=True)
+            for i in range(min(DEFAULT_ARTIFACT_CONCURRENCY, len(jobs)))
+        ]
+        for t in workers:
+            t.start()
+        for t in workers:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            t.join(timeout=remaining)
+
+        if any(t.is_alive() for t in workers) or time.monotonic() >= deadline or abort_event.is_set():
+            with state_lock:
+                if not circuit_broken and (any(t.is_alive() for t in workers) or time.monotonic() >= deadline):
+                    _trip_circuit(
+                        f"total upload budget ({int(total_budget_seconds * 1000)}ms) exceeded"
+                    )
+            self.client.close_active_connections()
+            # Drain unstarted items from queue so failed count is accurate.
+            while True:
+                try:
+                    work_q.get_nowait()
+                    with state_lock:
+                        failed += 1
+                except queue.Empty:
+                    break
+            # Give daemon threads a brief moment to observe closed sockets cleanly.
+            for t in workers:
+                if t.is_alive():
+                    t.join(timeout=0.05)
 
         if circuit_broken:
             self._warn(

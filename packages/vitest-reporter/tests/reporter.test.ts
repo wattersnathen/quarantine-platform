@@ -20,7 +20,12 @@ import {
   validateEndpointUrl,
   withQuarantineSkip,
 } from '../src/index.js';
-import type { IngestRunResponse, ManifestResponse, VitestConfigLike } from '../src/index.js';
+import type {
+  IngestRunResponse,
+  ManifestResponse,
+  QuarantineVitestReporterOptions,
+  VitestConfigLike,
+} from '../src/index.js';
 
 function startHttpServer(
   handler: http.RequestListener,
@@ -330,6 +335,94 @@ describe('@quarantine/vitest-reporter discovery-time skip manifest', () => {
     );
     const thirdTuple = (thirdParty.test?.reporters as Array<[string, Record<string, unknown>]>)[0];
     assert.equal(thirdTuple[1].skipPlan, undefined);
+
+    // Typed QuarantineVitestReporterOptions tuples & class instances MUST typecheck cleanly.
+    const typedOpts: QuarantineVitestReporterOptions = { suite: 'vitest-unit' };
+    const instance = new QuarantineVitestReporter(typedOpts);
+    const typedCfg: VitestConfigLike = {
+      root: '/repo',
+      test: {
+        name: 'jsdom',
+        reporters: [['@quarantine/vitest-reporter', typedOpts], instance],
+      },
+    };
+    const withTyped = withQuarantineSkip(typedCfg, {
+      manifest: sampleManifest,
+      suite: 'vitest-unit',
+    });
+    assert.ok(withTyped.test?.runner);
+
+    // String projects (e.g. 'packages/*/vitest.config.ts') MUST emit a warning and NOT falsely report runnerWired=true.
+    let warnBuf = '';
+    const stringProjects = applyQuarantineSkip(
+      {
+        test: {
+          reporters: [['@quarantine/vitest-reporter', { suite: 'vitest-unit' }]],
+          projects: ['packages/*/vitest.config.ts'],
+        },
+      },
+      sampleManifest,
+      { suite: 'vitest-unit', warnStream: { write: (c) => (warnBuf += c) } },
+    );
+    assert.match(warnBuf, /string config path\/glob/);
+    const strRepTuple = (
+      stringProjects.test?.reporters as Array<[string, Record<string, unknown>]>
+    )[0];
+    assert.equal(strRepTuple[1].skipPlan, undefined);
+  });
+
+  it('enforces one shared deadline across presign + PUT upload', async () => {
+    const slowS3 = await startHttpServer(async (req, res) => {
+      await readBody(req);
+      setTimeout(() => {
+        res.writeHead(200);
+        res.end();
+      }, 150);
+    });
+    const slowPresignApi = await startHttpServer(async (req, res) => {
+      await readBody(req);
+      setTimeout(() => {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            artifact_id: 'art-budget',
+            repo_id: 'repo-1',
+            object_key: 'orgs/o/repos/r/runs/pending/art-budget/a.log',
+            name: 'a',
+            filename: 'a.log',
+            content_type: 'text/plain',
+            size_bytes: 4,
+            upload: {
+              method: 'PUT',
+              url: `${slowS3.url}/a.log`,
+              headers: { 'Content-Type': 'text/plain' },
+              expires_at: '2027-01-01T01:00:00Z',
+            },
+          }),
+        );
+      }, 140);
+    });
+    try {
+      const client = new QuarantineAPIClient({
+        apiUrl: slowPresignApi.url,
+        apiKey: 'qtk_live_test',
+        allowInsecureLoopback: true,
+      });
+      await assert.rejects(() =>
+        client.uploadMemoryArtifact({
+          repoId: 'repo-1',
+          name: 'a',
+          filename: 'a.log',
+          contentType: 'text/plain',
+          bytes: Buffer.from('test'),
+          maxSizeBytes: 1024,
+          timeoutMs: 200,
+        }),
+      );
+    } finally {
+      await slowPresignApi.close();
+      await slowS3.close();
+    }
   });
 
   it('bypasses skip manifest during burn_in / quarantine_rerun / diagnose runs', () => {
@@ -573,7 +666,22 @@ describe('@quarantine/vitest-reporter end-to-end reporter lifecycle & fail-open'
         }) as never,
       );
 
-      await reporter.onTestRunEnd([], [], 'failed');
+      const nestedSuiteMod = {
+        type: 'module',
+        moduleId: '/repo/src/checkout.test.ts',
+        errors: () => [],
+        children: {
+          allTests: () => [],
+          allSuites: () => [
+            {
+              name: 'Checkout',
+              errors: () => [{ message: 'beforeAll hook exploded', stack: 'Error: beforeAll' }],
+            },
+          ],
+        },
+      };
+
+      await reporter.onTestRunEnd([nestedSuiteMod as never], [], 'failed');
 
       assert.equal(stderrBuf, '');
       assert.equal(exitCodeSet, 0, 'Must override native failed exit to 0 on ci_verdict=pass');
@@ -587,6 +695,9 @@ describe('@quarantine/vitest-reporter end-to-end reporter lifecycle & fail-open'
       assert.ok(stdoutBuf.includes('pending human approvals: 2'));
 
       assert.ok(capturedIngest);
+      const runErrs = (capturedIngest as { run_errors?: Array<{ message: string }> }).run_errors;
+      assert.equal(runErrs?.length, 1);
+      assert.equal(runErrs?.[0].message, 'beforeAll hook exploded');
       const obs = (capturedIngest as { observations: Array<Record<string, unknown>> }).observations;
       assert.equal(obs.length, 4);
       assert.equal(obs[2].raw_outcome, 'skipped_by_manifest');

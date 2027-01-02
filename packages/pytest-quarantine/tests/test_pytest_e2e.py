@@ -89,7 +89,20 @@ def _start_servers() -> tuple[
                                 "variant_key": "py312",
                                 "current_state": "QUARANTINED",
                                 "enforcement_mode": "skip",
-                            }
+                            },
+                            {
+                                "quarantine_record_id": "qr-py-skip-2",
+                                "test_spec_id": "spec-py-skip-2",
+                                "test_key": "tk-py-skip-2",
+                                "suite": "pytest-backend",
+                                "file_path": "tests/test_unittest_cases.py",
+                                "describe_hierarchy": ["TestAlpha"],
+                                "test_title": "test_save",
+                                "canonical_name": "TestAlpha > test_save",
+                                "variant_key": "py312",
+                                "current_state": "QUARANTINED",
+                                "enforcement_mode": "skip",
+                            },
                         ],
                     },
                 )
@@ -258,6 +271,23 @@ class TestCheckout:
                     encoding="utf-8",
                 )
 
+                # Two unittest.TestCase subclasses sharing the same method name: skipping
+                # TestAlpha.test_save MUST preserve TestBeta.test_save (UnitTestCase hierarchy).
+                (tests_dir / "test_unittest_cases.py").write_text(
+                    """
+import unittest
+
+class TestAlpha(unittest.TestCase):
+    def test_save(self):
+        self.assertTrue(True)
+
+class TestBeta(unittest.TestCase):
+    def test_save(self):
+        self.assertTrue(True)
+""",
+                    encoding="utf-8",
+                )
+
                 base_env = {
                     **os.environ,
                     "QUARANTINE_API_URL": api_url,
@@ -265,6 +295,8 @@ class TestCheckout:
                     "QUARANTINE_REPO_ID": "repo-py",
                     "QUARANTINE_SUITE": "pytest-backend",
                     "QUARANTINE_VARIANT": "py312",
+                    "QUARANTINE_RUN_TYPE": "ci",
+                    "QUARANTINE_SKIP_MANIFEST": "true",
                     "NO_COLOR": "1",
                 }
 
@@ -298,25 +330,38 @@ class TestCheckout:
                     "Deselected skip-manifest test body MUST NOT execute",
                 )
 
-                # Native JUnit XML MUST have 0 skipped rows and 3 executed tests (2 billing + 1 other).
+                # Native JUnit XML MUST have 0 skipped rows and 4 executed tests (2 billing + 1 other + 1 TestBeta).
                 tree = ET.parse(junit_path)
                 suite_el = tree.find(".//testsuite")
                 self.assertIsNotNone(suite_el)
                 assert suite_el is not None
                 self.assertEqual(suite_el.attrib.get("skipped", "0"), "0")
-                self.assertEqual(suite_el.attrib.get("tests"), "3")
+                self.assertEqual(suite_el.attrib.get("tests"), "4")
 
                 self.assertIsNotNone(state.last_ingest)
                 assert state.last_ingest is not None
                 self.assertEqual(state.last_ingest.get("manifest_version"), "mv1_pytest_e2e_01")
                 obs = state.last_ingest["observations"]
-                self.assertEqual(len(obs), 4)
+                self.assertEqual(len(obs), 6)
 
                 skipped_obs = [o for o in obs if o["raw_outcome"] == "skipped_by_manifest"]
-                self.assertEqual(len(skipped_obs), 1)
-                self.assertEqual(skipped_obs[0]["file_path"], "tests/test_billing.py")
-                self.assertEqual(skipped_obs[0]["describe_hierarchy"], ["TestCheckout"])
-                self.assertEqual(skipped_obs[0]["test_title"], "test_skip_target[usd]")
+                self.assertEqual(len(skipped_obs), 2)
+                billing_skip = [o for o in skipped_obs if o["file_path"] == "tests/test_billing.py"][0]
+                self.assertEqual(billing_skip["describe_hierarchy"], ["TestCheckout"])
+                self.assertEqual(billing_skip["test_title"], "test_skip_target[usd]")
+
+                alpha_skip = [o for o in skipped_obs if o["file_path"] == "tests/test_unittest_cases.py"][0]
+                self.assertEqual(alpha_skip["describe_hierarchy"], ["TestAlpha"])
+                self.assertEqual(alpha_skip["test_title"], "test_save")
+
+                beta_obs = [
+                    o
+                    for o in obs
+                    if o["file_path"] == "tests/test_unittest_cases.py"
+                    and o["describe_hierarchy"] == ["TestBeta"]
+                ]
+                self.assertEqual(len(beta_obs), 1)
+                self.assertEqual(beta_obs[0]["raw_outcome"], "passed")
 
                 other_obs = [
                     o

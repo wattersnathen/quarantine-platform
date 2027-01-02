@@ -49,8 +49,12 @@ export interface ApplyQuarantineSkipOptions {
   suite?: string;
   /** Optional explicit variant name when single-project Vitest config omits test.name. */
   variant?: string;
+  /** Optional top-level workspace root matching Vitest ingestion file paths (defaults to config.root ?? process.cwd()). */
+  rootDir?: string;
   /** Inject the ephemeral skipPlan into any matching reporter tuple in config.test.reporters (default true). */
   injectIntoReporter?: boolean;
+  /** Optional warning sink (defaults to process.stderr). */
+  warnStream?: { write(chunk: string): unknown };
 }
 
 export interface WithQuarantineSkipOptions
@@ -197,11 +201,17 @@ export function applyQuarantineSkip<T extends VitestConfigLike>(
   const excludedWildcard: ManifestItem[] = [];
 
   const testCfg = { ...(config.test ?? {}) };
+  const topRoot = path.resolve(
+    firstNonEmpty(options.rootDir, config.root, testCfg.root) || process.cwd(),
+  );
+  const warn = options.warnStream ?? process.stderr;
   let defaultVariant = '';
+  let hasStringProjects = false;
 
   if (Array.isArray(testCfg.projects) && testCfg.projects.length > 0) {
     const nextProjects = testCfg.projects.map((proj) => {
       if (typeof proj === 'string') {
+        hasStringProjects = true;
         return proj;
       }
       const projObj = proj as VitestProjectConfigLike;
@@ -249,11 +259,18 @@ export function applyQuarantineSkip<T extends VitestConfigLike>(
   const skipPlan: QuarantineSkipPlan = {
     manifestVersion: manifest.manifest_version,
     suite: targetSuite,
+    rootDir: topRoot,
     ...(defaultVariant ? { defaultVariant } : {}),
     runnerWired: false,
     excludedByProject,
     excludedWildcard,
   };
+
+  if (hasStringProjects && skipItems.length > 0) {
+    warn.write(
+      '[quarantine-vitest-reporter] warning: test.projects contains string config path/glob entries that cannot be wired from the root config; apply withQuarantineSkip inside each referenced project config or use inline project objects\n',
+    );
+  }
 
   // Wire QuarantineVitestRunner for exact per-file + per-project discovery-time skipping
   // (avoiding Vitest testNamePattern cross-file name collisions) when user hasn't configured
@@ -273,7 +290,7 @@ export function applyQuarantineSkip<T extends VitestConfigLike>(
         runnerWired = true;
         return projObj;
       });
-      skipPlan.runnerWired = runnerWired;
+      skipPlan.runnerWired = runnerWired && !hasStringProjects;
       if (runnerWired) {
         const serializedPlan = JSON.stringify(skipPlan);
         testCfg.projects = testCfg.projects.map((proj) => {
@@ -305,8 +322,8 @@ export function applyQuarantineSkip<T extends VitestConfigLike>(
       testCfg.env = envMap;
       testCfg.runner = runnerPath;
     }
-  } else {
-    // Empty skip manifest still applies cleanly (no specs needed skipping).
+  } else if (!hasStringProjects || skipItems.length === 0) {
+    // Empty skip manifest (with no unprocessed string projects) applies cleanly.
     skipPlan.runnerWired = true;
   }
 

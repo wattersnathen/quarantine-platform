@@ -6,8 +6,12 @@ import http.server
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from pytest_quarantine import (
     QuarantineAPIClient,
@@ -28,12 +32,29 @@ class _FakeClassNode:
 _FakeClassNode.__name__ = "Class"
 
 
+class _FakeUnitTestCaseNode:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+_FakeUnitTestCaseNode.__name__ = "UnitTestCase"
+
+
 class _FakeItem:
-    def __init__(self, path: str, classes: list[str], name: str, nodeid: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        classes: list[str],
+        name: str,
+        nodeid: str,
+        *,
+        use_unittest_node: bool = False,
+    ) -> None:
         self.path = Path(path)
         self.name = name
         self.nodeid = nodeid
-        self._chain = [_FakeClassNode(c) for c in classes]
+        node_cls = _FakeUnitTestCaseNode if use_unittest_node else _FakeClassNode
+        self._chain = [node_cls(c) for c in classes]
 
     def listchain(self) -> list[object]:
         return self._chain
@@ -144,6 +165,337 @@ class TestTransportAndSecurity(unittest.TestCase):
         self.assertEqual(file_path, "tests/test_billing.py")
         self.assertEqual(hierarchy, ["TestCheckout", "TestSavedCard"])
         self.assertEqual(title, "test_parse[a::b]")
+
+        # unittest.TestCase subclasses are collected as UnitTestCase nodes and MUST retain class name.
+        ut_a = _FakeItem(
+            path="/workspace/tests/test_cases.py",
+            classes=["TestA"],
+            name="test_save",
+            nodeid="tests/test_cases.py::TestA::test_save",
+            use_unittest_node=True,
+        )
+        ut_b = _FakeItem(
+            path="/workspace/tests/test_cases.py",
+            classes=["TestB"],
+            name="test_save",
+            nodeid="tests/test_cases.py::TestB::test_save",
+            use_unittest_node=True,
+        )
+        self.assertEqual(extract_pytest_identity(ut_a, "/workspace"), ("tests/test_cases.py", ["TestA"], "test_save"))
+        self.assertEqual(extract_pytest_identity(ut_b, "/workspace"), ("tests/test_cases.py", ["TestB"], "test_save"))
+
+    def test_enforces_total_monotonic_request_deadline_on_trickling_server(self) -> None:
+        class _TrickleHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                try:
+                    for _ in range(15):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.06)
+                except OSError:
+                    pass
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrickleHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            client = QuarantineAPIClient(
+                f"http://127.0.0.1:{srv.server_port}",
+                "qtk_live_secret",
+                timeout_seconds=0.25,
+                allow_insecure_loopback=True,
+            )
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                client.fetch_skip_manifest("repo-1")
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 0.8)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_preserves_teardown_failure_alongside_call_failure_and_unexplained_exit_code(self) -> None:
+        from pytest_quarantine.plugin import QuarantinePytestPlugin
+
+        plugin = QuarantinePytestPlugin.__new__(QuarantinePytestPlugin)
+        plugin.suite = "pytest"
+        plugin.variant = "py312"
+        plugin.tracked = {}
+        plugin.run_errors = []
+        plugin.pending_attachments = {}
+        plugin.deselected_observations = []
+        plugin.warnings = []
+        plugin.summary_text = None
+        plugin.manifest_version = None
+        plugin.repo_id = "repo-1"
+        plugin.run_type = "ci"
+        plugin.upload_artifacts_for = "failed"
+        plugin.upload_total_budget_seconds = 1.0
+        plugin._is_xdist_worker = False
+
+        call_rep = SimpleNamespace(
+            nodeid="tests/test_a.py::test_x",
+            when="call",
+            duration=0.05,
+            outcome="failed",
+            failed=True,
+            skipped=False,
+            passed=False,
+            longreprtext="AssertionError: call failed",
+            longrepr=None,
+        )
+        teardown_rep = SimpleNamespace(
+            nodeid="tests/test_a.py::test_x",
+            when="teardown",
+            duration=0.01,
+            outcome="failed",
+            failed=True,
+            skipped=False,
+            passed=False,
+            longreprtext="RuntimeError: teardown exploded",
+            longrepr=None,
+        )
+        plugin._record_report(
+            rep=call_rep,
+            call=None,
+            file_path="tests/test_a.py",
+            hierarchy=[],
+            title="test_x",
+            markers=[],
+        )
+        plugin._record_report(
+            rep=teardown_rep,
+            call=None,
+            file_path="tests/test_a.py",
+            hierarchy=[],
+            title="test_x",
+            markers=[],
+        )
+        self.assertEqual(plugin.tracked["tests/test_a.py::test_x"].outcome, "failed")
+        self.assertEqual(len(plugin.run_errors), 1)
+        self.assertIn("teardown error", plugin.run_errors[0]["message"])
+
+        # Coverage-gate failure (testsfailed=1 with 0 failing observations) MUST NOT be cleared to OK.
+        plugin.tracked = {}
+        plugin.run_errors = []
+        pass_rep = SimpleNamespace(
+            nodeid="tests/test_a.py::test_ok",
+            when="call",
+            duration=0.01,
+            outcome="passed",
+            failed=False,
+            skipped=False,
+            passed=True,
+            longreprtext="",
+            longrepr=None,
+        )
+        plugin._record_report(
+            rep=pass_rep,
+            call=None,
+            file_path="tests/test_a.py",
+            hierarchy=[],
+            title="test_ok",
+            markers=[],
+        )
+        plugin.client = SimpleNamespace(  # type: ignore[assignment]
+            ingest_run=lambda payload: {
+                "run_id": "r1",
+                "repo_github_full_name": "acme/py",
+                "ci_verdict": "pass",
+                "summary": {"total": 1, "passed": 1},
+                "results": [],
+            }
+        )
+        fake_session = SimpleNamespace(exitstatus=pytest.ExitCode.TESTS_FAILED, testsfailed=1)
+        plugin.pytest_sessionfinish(fake_session, pytest.ExitCode.TESTS_FAILED)  # type: ignore[arg-type]
+        self.assertEqual(fake_session.exitstatus, pytest.ExitCode.TESTS_FAILED)
+
+    def test_xdist_controller_aggregates_forwarded_worker_reports_and_deselected(self) -> None:
+        from pytest_quarantine.plugin import (
+            QuarantinePytestPlugin,
+            _XDIST_ATTACHMENTS_PROP,
+            _XDIST_IDENTITY_PROP,
+        )
+
+        ingested: list[dict[str, object]] = []
+        controller = QuarantinePytestPlugin.__new__(QuarantinePytestPlugin)
+        controller.config = SimpleNamespace(rootpath="/workspace")  # type: ignore[assignment]
+        controller.suite = "pytest-xdist"
+        controller.variant = "py312"
+        controller.repo_id = "repo-1"
+        controller.run_type = "ci"
+        controller.upload_artifacts_for = "failed"
+        controller.upload_total_budget_seconds = 1.0
+        controller.manifest_version = "mv1_xdist"
+        controller.skip_items = [{"test_title": "test_skip_me"}]
+        controller.tracked = {}
+        controller.pending_attachments = {}
+        controller.deselected_observations = []
+        controller._deselected_keys = set()
+        controller.run_errors = []
+        controller.warnings = []
+        controller.summary_text = None
+        controller._is_xdist_worker = False
+        controller.client = SimpleNamespace(  # type: ignore[assignment]
+            upload_memory_artifact=lambda **kw: {
+                "artifact_id": "art-xdist-1",
+                "name": kw["name"],
+                "filename": kw["filename"],
+                "content_type": kw["content_type"],
+                "size_bytes": len(kw["data"]),
+            },
+            ingest_run=lambda payload: (
+                ingested.append(payload)
+                or {
+                    "run_id": "run-xdist",
+                    "repo_github_full_name": "acme/py",
+                    "ci_verdict": "pass",
+                    "summary": {"total": len(payload["observations"])},
+                    "results": [],
+                }
+            ),
+            close_active_connections=lambda: None,
+        )
+
+        # 1. Controller shares manifest with worker node via workerinput.
+        worker_node = SimpleNamespace(workerinput={}, workeroutput={})
+        controller.pytest_configure_node(worker_node)
+        self.assertEqual(worker_node.workerinput["quarantine_manifest"]["manifest_version"], "mv1_xdist")
+
+        # 2. Controller receives forwarded worker reports (call + teardown with attachment).
+        forwarded_call = SimpleNamespace(
+            node=worker_node,
+            nodeid="tests/test_worker.py::TestW::test_flaky",
+            fspath="tests/test_worker.py",
+            when="call",
+            duration=0.12,
+            outcome="failed",
+            failed=True,
+            skipped=False,
+            passed=False,
+            longreprtext="AssertionError: worker boom",
+            longrepr=None,
+            user_properties=[
+                (
+                    _XDIST_IDENTITY_PROP,
+                    {
+                        "file_path": "tests/test_worker.py",
+                        "describe_hierarchy": ["TestW"],
+                        "test_title": "test_flaky",
+                        "markers": ["flaky"],
+                    },
+                )
+            ],
+        )
+        forwarded_teardown = SimpleNamespace(
+            node=worker_node,
+            nodeid="tests/test_worker.py::TestW::test_flaky",
+            fspath="tests/test_worker.py",
+            when="teardown",
+            duration=0.01,
+            outcome="passed",
+            failed=False,
+            skipped=False,
+            passed=True,
+            longreprtext="",
+            longrepr=None,
+            user_properties=[
+                (
+                    _XDIST_ATTACHMENTS_PROP,
+                    [
+                        {
+                            "name": "worker-log",
+                            "content_type": "text/plain",
+                            "filename": "worker.log",
+                            "data": b"worker-failure-context",
+                        }
+                    ],
+                )
+            ],
+        )
+        controller.pytest_runtest_logreport(forwarded_call)
+        controller.pytest_runtest_logreport(forwarded_teardown)
+
+        # 3. Worker reports deselected items on shutdown.
+        worker_node.workeroutput["quarantine_deselected"] = [
+            {
+                "suite": "pytest-xdist",
+                "file_path": "tests/test_worker.py",
+                "describe_hierarchy": ["TestW"],
+                "test_title": "test_skip_me",
+                "variant": "py312",
+                "raw_outcome": "skipped_by_manifest",
+                "duration_ms": 0,
+                "retry_count": 0,
+            }
+        ]
+        controller.pytest_testnodedown(worker_node, None)
+
+        fake_session = SimpleNamespace(exitstatus=pytest.ExitCode.TESTS_FAILED, testsfailed=1)
+        controller.pytest_sessionfinish(fake_session, pytest.ExitCode.TESTS_FAILED)  # type: ignore[arg-type]
+
+        self.assertEqual(len(ingested), 1)
+        obs = ingested[0]["observations"]
+        assert isinstance(obs, list)
+        self.assertEqual(len(obs), 2)
+        self.assertEqual(obs[0]["test_title"], "test_flaky")
+        self.assertEqual(obs[0]["artifacts"][0]["artifact_id"], "art-xdist-1")
+        self.assertEqual(obs[1]["raw_outcome"], "skipped_by_manifest")
+        self.assertEqual(fake_session.exitstatus, pytest.ExitCode.OK)
+
+    def test_upload_budget_returns_promptly_with_daemon_threads(self) -> None:
+        from pytest_quarantine.plugin import QuarantinePytestPlugin, _AttachmentCandidate
+
+        class _SlowUploadHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                time.sleep(1.5)
+                try:
+                    self.send_response(503)
+                    self.end_headers()
+                except OSError:
+                    pass
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowUploadHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            plugin = QuarantinePytestPlugin.__new__(QuarantinePytestPlugin)
+            plugin.repo_id = "repo-1"
+            plugin.warnings = []
+            plugin.upload_total_budget_seconds = 0.15
+            plugin.client = QuarantineAPIClient(
+                f"http://127.0.0.1:{srv.server_port}",
+                "qtk_live_secret",
+                timeout_seconds=1.0,
+                allow_insecure_loopback=True,
+            )
+            obs: dict[str, object] = {}
+            cand = _AttachmentCandidate(
+                name="slow-log",
+                content_type="text/plain",
+                filename="slow.log",
+                data=b"hello",
+            )
+            start = time.monotonic()
+            uploaded, failed = plugin._upload_artifacts_fail_open([(obs, cand)])
+            elapsed = time.monotonic() - start
+            self.assertEqual(uploaded, 0)
+            self.assertGreaterEqual(failed, 0)
+            self.assertLess(elapsed, 0.7)
+            non_daemon_upload_threads = [
+                t for t in threading.enumerate() if t.name.startswith("qp-upload-") and not t.daemon
+            ]
+            self.assertEqual(non_daemon_upload_threads, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_skip_manifest_matching_prevents_delimiter_collisions(self) -> None:
         from pytest_quarantine.plugin import QuarantinePytestPlugin

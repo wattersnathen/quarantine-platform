@@ -91,7 +91,8 @@ def canonical_name_from_parts(describe_hierarchy: list[str], test_title: str) ->
 def extract_pytest_identity(item: Any, rootdir: str | os.PathLike[str] | None) -> tuple[str, list[str], str]:
     """Extracts (normalized_file_path, describe_hierarchy, test_title) from a pytest.Item.
 
-    Walks `item.listchain()` for Class ancestors so parametrized test titles containing `::`
+    Walks `item.listchain()` for Class / UnitTestCase ancestors so `unittest.TestCase`
+    subclasses keep their class names and parametrized test titles containing `::`
     (e.g., `test_parse[a::b]`) never split ambiguously.
     """
     item_path = getattr(item, "path", None) or getattr(item, "fspath", "")
@@ -101,17 +102,53 @@ def extract_pytest_identity(item: Any, rootdir: str | os.PathLike[str] | None) -
         if "::" in nodeid:
             file_path = normalize_relative_path(nodeid.split("::", 1)[0])
 
+    pytest_class_type: type[Any] | None = None
+    try:
+        import pytest as _pytest  # noqa: PLC0415
+
+        pytest_class_type = getattr(_pytest, "Class", None)
+    except Exception:
+        pytest_class_type = None
+
     hierarchy: list[str] = []
     listchain = getattr(item, "listchain", None)
     if callable(listchain):
         for node in listchain():
             cls_name = node.__class__.__name__
-            if cls_name == "Class":
+            is_class_node = cls_name in ("Class", "UnitTestCase") or (
+                pytest_class_type is not None and isinstance(node, pytest_class_type)
+            )
+            if is_class_node:
                 name = str(getattr(node, "name", "")).strip()
                 if name:
                     hierarchy.append(name)
 
     test_title = str(getattr(item, "name", "")).strip()
+    return file_path, hierarchy, test_title
+
+
+def parse_identity_from_nodeid(
+    nodeid: str,
+    fspath: str | os.PathLike[str] | None = None,
+    rootdir: str | os.PathLike[str] | None = None,
+) -> tuple[str, list[str], str]:
+    """Fallback identity extractor from a forwarded TestReport (e.g. pytest-xdist worker report)."""
+    raw_nodeid = str(nodeid or "").strip()
+    # Split nodeid outside parametrized [...] brackets so `test_parse[a::b]` stays intact.
+    bracket_idx = raw_nodeid.find("[")
+    head = raw_nodeid[:bracket_idx] if bracket_idx >= 0 else raw_nodeid
+    tail = raw_nodeid[bracket_idx:] if bracket_idx >= 0 else ""
+
+    parts = head.split("::") if head else []
+    file_part = parts[0] if parts else ""
+    file_path = normalize_pytest_file_path(fspath, rootdir) if fspath else ""
+    if not file_path:
+        file_path = normalize_relative_path(file_part)
+
+    if len(parts) <= 1:
+        return file_path, [], (raw_nodeid or file_path)
+    hierarchy = [seg.strip() for seg in parts[1:-1] if seg.strip()]
+    test_title = f"{parts[-1].strip()}{tail}"
     return file_path, hierarchy, test_title
 
 

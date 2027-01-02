@@ -234,6 +234,8 @@ export class QuarantineAPIClient {
     }
     const safeFilename = path.basename(params.filename.trim()) || `${params.name}.bin`;
     const sha256Hex = crypto.createHash('sha256').update(params.bytes).digest('hex');
+    const deadlineMs =
+      params.timeoutMs && params.timeoutMs > 0 ? Date.now() + params.timeoutMs : undefined;
     const presigned = await this.presignArtifactUpload(
       {
         repo_id: params.repoId,
@@ -245,7 +247,17 @@ export class QuarantineAPIClient {
       },
       params.timeoutMs,
     );
-    await this.uploadFileToPresignedUrl(presigned.upload, params.bytes, params.timeoutMs);
+    let putTimeoutMs = params.timeoutMs;
+    if (deadlineMs !== undefined) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(
+          `Artifact upload deadline (${params.timeoutMs}ms) exceeded before PUT for ${params.name}`,
+        );
+      }
+      putTimeoutMs = remainingMs;
+    }
+    await this.uploadFileToPresignedUrl(presigned.upload, params.bytes, putTimeoutMs);
     return presigned;
   }
 
