@@ -514,7 +514,9 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			return ErrRepoScopeMismatch
 		}
 
-		// Serialize repository budget checks before acquiring spec locks.
+		// Serialize repository budget checks and fingerprint-rule migrations before acquiring spec locks.
+		// Proposals take FOR SHARE so concurrent proposals never block each other while serializing
+		// cleanly with concurrent UpdateRepositoryPolicy / UpdateOrganizationPolicy migrations (FOR NO KEY UPDATE).
 		if targetState == StateQuarantined {
 			if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
 				OrgID: tc.OrgID,
@@ -526,7 +528,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 				return err
 			}
 		} else {
-			if _, err := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+			if _, err := q.LockRepositoryForShare(ctx, sqlcdb.LockRepositoryForShareParams{
 				OrgID: tc.OrgID,
 				ID:    repoID,
 			}); err != nil {
@@ -673,7 +675,7 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
 			fp := fingerprint.ComputeStage1WithCompiled(*in.Failure, compiledFP)
 			primaryHash = fp.StructuralHash
-			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, true, compiledFP.Revision()); err != nil {
+			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, true, compiledFP.Revision(), in.Failure); err != nil {
 				return err
 			}
 		}
@@ -1170,7 +1172,7 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 			compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
 			fp := fingerprint.ComputeStage1WithCompiled(*in.AppendFailure, compiledFP)
 			appendedHash = fp.StructuralHash
-			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, false, compiledFP.Revision()); err != nil {
+			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, false, compiledFP.Revision(), in.AppendFailure); err != nil {
 				return err
 			}
 		}
@@ -1389,16 +1391,21 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					}
 					return err
 				}
-				if _, err := q.LockRepositoryForShare(ctx, sqlcdb.LockRepositoryForShareParams{
-					OrgID: tc.OrgID,
-					ID:    in.RepoID,
-				}); err != nil {
-					if errors.Is(err, pgx.ErrNoRows) {
-						return ErrNotFound
-					}
-					return err
-				}
 			}
+		}
+
+		// Acquire FOR SHARE on the repository before upserting test_specs so concurrent CI runs
+		// proceed in parallel without blocking one another, while serializing cleanly against
+		// rare repository fingerprint-rule migrations (FOR NO KEY UPDATE) and preventing AB-BA
+		// spec-order deadlocks (Invariant #25).
+		if _, err := q.LockRepositoryForShare(ctx, sqlcdb.LockRepositoryForShareParams{
+			OrgID: tc.OrgID,
+			ID:    in.RepoID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
 		}
 
 		// 1. Resolve repository & effective policy snapshot with provenance.
@@ -2345,6 +2352,50 @@ func findApplicableQuarantineTx(
 	return nil, State(spec.CurrentState), nil
 }
 
+type storedSignatureRawEvidence struct {
+	ErrorType     string `json:"error_type,omitempty"`
+	ErrorMessage  string `json:"error_message,omitempty"`
+	StackTrace    string `json:"stack_trace,omitempty"`
+	FailedLocator string `json:"failed_locator,omitempty"`
+}
+
+func encodeRawEvidenceJSON(raw *fingerprint.FailureInput) []byte {
+	if raw == nil || !hasFailureSignal(*raw) {
+		return nil
+	}
+	ev := storedSignatureRawEvidence{
+		ErrorType:     truncateError(strings.ReplaceAll(raw.ErrorType, "\x00", ""), 256),
+		ErrorMessage:  truncateError(strings.ReplaceAll(raw.ErrorMessage, "\x00", ""), 4096),
+		StackTrace:    truncateError(strings.ReplaceAll(raw.StackTrace, "\x00", ""), 8192),
+		FailedLocator: truncateError(strings.ReplaceAll(raw.FailedLocator, "\x00", ""), 512),
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func decodeRawEvidenceJSON(raw []byte) (fingerprint.FailureInput, bool) {
+	if len(raw) == 0 {
+		return fingerprint.FailureInput{}, false
+	}
+	var ev storedSignatureRawEvidence
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return fingerprint.FailureInput{}, false
+	}
+	in := fingerprint.FailureInput{
+		ErrorType:     ev.ErrorType,
+		ErrorMessage:  ev.ErrorMessage,
+		StackTrace:    ev.StackTrace,
+		FailedLocator: ev.FailedLocator,
+	}
+	if !hasFailureSignal(in) {
+		return fingerprint.FailureInput{}, false
+	}
+	return in, true
+}
+
 func insertSignatureTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -2352,6 +2403,7 @@ func insertSignatureTx(
 	fp fingerprint.Stage1Fingerprint,
 	isPrimary bool,
 	rulesRevision string,
+	rawInput *fingerprint.FailureInput,
 ) (sqlcdb.UpsertFailureSignatureRow, error) {
 	anchorBytes, err := json.Marshal(nonNilStringSlice(fp.StackAnchor))
 	if err != nil {
@@ -2367,13 +2419,15 @@ func insertSignatureTx(
 		FailedLocator:      fp.FailedLocator,
 		IsPrimary:          isPrimary,
 		RulesRevision:      strings.TrimSpace(rulesRevision),
+		RawEvidence:        encodeRawEvidenceJSON(rawInput),
 	})
 }
 
-// hasMatchingFailureSignatureTx checks the active Stage 1 structural_hash first and,
-// when declarative RE2/ignore rules are enabled, also checks legacy baseline signatures
-// (rules_revision = ”) so active quarantines created before custom rules were enabled
-// never suffer spurious DRIFT_DETECTED alerts (Slice 9A, US-10).
+// hasMatchingFailureSignatureTx checks active-revision validity strictly (`activeRev = ANY(valid_revisions)`)
+// so obsolete custom-rule signatures can never mask distinct failures after rule removal, while
+// preserving fallback matching for:
+//   - default-rule baseline signatures (`” = ANY(valid_revisions)`) when custom rules are enabled, and
+//   - pre-Slice-9A Go signatures (ComputeStage1LegacyGoCompat) stored under `” = ANY(valid_revisions)`.
 func hasMatchingFailureSignatureTx(
 	ctx context.Context,
 	q *sqlcdb.Queries,
@@ -2382,26 +2436,37 @@ func hasMatchingFailureSignatureTx(
 	activeHash string,
 	compiledFP fingerprint.CompiledStage1Options,
 ) (bool, error) {
-	matched, err := q.HasMatchingFailureSignature(ctx, sqlcdb.HasMatchingFailureSignatureParams{
+	activeRev := compiledFP.Revision()
+	matched, err := q.HasMatchingFailureSignatureForRevision(ctx, sqlcdb.HasMatchingFailureSignatureForRevisionParams{
 		OrgID:              orgID,
 		QuarantineRecordID: recordID,
 		StructuralHash:     activeHash,
+		Column4:            activeRev,
 	})
 	if err != nil || matched {
 		return matched, err
 	}
-	if compiledFP.IsEmpty() {
-		return false, nil
+	if !compiledFP.IsEmpty() {
+		legacyFP := fingerprint.ComputeStage1(rawInput)
+		if legacyFP.StructuralHash != activeHash {
+			matched, err = q.HasMatchingLegacyFailureSignature(ctx, sqlcdb.HasMatchingLegacyFailureSignatureParams{
+				OrgID:              orgID,
+				QuarantineRecordID: recordID,
+				StructuralHash:     legacyFP.StructuralHash,
+			})
+			if err != nil || matched {
+				return matched, err
+			}
+		}
 	}
-	legacyFP := fingerprint.ComputeStage1(rawInput)
-	if legacyFP.StructuralHash == activeHash {
-		return false, nil
+	if legacyGoFP, ok := fingerprint.ComputeStage1LegacyGoCompat(rawInput); ok && legacyGoFP.StructuralHash != activeHash {
+		return q.HasMatchingLegacyFailureSignature(ctx, sqlcdb.HasMatchingLegacyFailureSignatureParams{
+			OrgID:              orgID,
+			QuarantineRecordID: recordID,
+			StructuralHash:     legacyGoFP.StructuralHash,
+		})
 	}
-	return q.HasMatchingLegacyFailureSignature(ctx, sqlcdb.HasMatchingLegacyFailureSignatureParams{
-		OrgID:              orgID,
-		QuarantineRecordID: recordID,
-		StructuralHash:     legacyFP.StructuralHash,
-	})
+	return false, nil
 }
 
 func loadQuarantineDetailTx(ctx context.Context, q *sqlcdb.Queries, orgID, recordID uuid.UUID, includeEvents bool) (QuarantineDetailDTO, error) {

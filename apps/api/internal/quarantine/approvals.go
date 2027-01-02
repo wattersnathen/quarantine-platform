@@ -770,6 +770,7 @@ type evaluatedPRDiffEvidence struct {
 type cleanPRRecord struct {
 	PRNumber  int32
 	CreatedAt time.Time
+	Failure   fingerprint.FailureInput
 }
 
 var (
@@ -1078,10 +1079,27 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "stack_analysis_truncated", []evaluatedPRDiffEvidence{triggerEvidence}, nil)
 	}
 
+	// Compute Stage 1 normalized fingerprint locally under active repo rules before counting
+	// historical PR failures so any policy rule change (e.g. removing a scrubber) never groups
+	// distinct failures under a stale historical hash.
+	triggerRawInput := fingerprint.FailureInput{
+		ErrorType:     evalCtx.ErrorType,
+		ErrorMessage:  evalCtx.ErrorMessage,
+		StackTrace:    evalCtx.StackTrace,
+		FailedLocator: evalCtx.FailedLocator,
+	}
+	readCompiledFP, _ := fingerprint.CompileStage1Options(snap.Effective.FingerprintOptions())
+	fp := fingerprint.ComputeStage1WithCompiled(triggerRawInput, readCompiledFP)
+
 	// Verify enough OTHER distinct failing PRs also have revision-verified zero deterministic overlap
-	// so a single regression PR + 1 unrelated PR never reaches auto_propose_min_distinct_prs.
+	// AND match the trigger's current Stage 1 fingerprint under active rules so a single regression PR
+	// + 1 unrelated PR (or failures split by a rule change) never reach auto_propose_min_distinct_prs.
 	evaluatedPRs := []evaluatedPRDiffEvidence{triggerEvidence}
-	cleanPRRecords := []cleanPRRecord{{PRNumber: triggerPR, CreatedAt: evalCtx.ResultCreatedAt}}
+	cleanPRRecords := []cleanPRRecord{{
+		PRNumber:  triggerPR,
+		CreatedAt: evalCtx.ResultCreatedAt,
+		Failure:   triggerRawInput,
+	}}
 
 	for _, prFail := range prFailures {
 		if prFail.PrNumber == triggerPR {
@@ -1089,6 +1107,18 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		}
 		if len(cleanPRRecords) >= maxTargetPRs {
 			break
+		}
+		otherRawInput := fingerprint.FailureInput{
+			ErrorType:     prFail.ErrorType,
+			ErrorMessage:  prFail.ErrorMessage,
+			StackTrace:    prFail.StackTrace,
+			FailedLocator: prFail.FailedLocator,
+		}
+		if hasFailureSignal(otherRawInput) && hasFailureSignal(triggerRawInput) {
+			otherFP := fingerprint.ComputeStage1WithCompiled(otherRawInput, readCompiledFP)
+			if otherFP.StructuralHash != fp.StructuralHash {
+				continue
+			}
 		}
 		otherFiles, otherVerifiedSHA, otherErr := fetchVerifiedPRFiles(ctx, prClient, github.PullRequestFilesRequest{
 			OrgID:          job.Args.OrgID,
@@ -1142,6 +1172,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			cleanPRRecords = append(cleanPRRecords, cleanPRRecord{
 				PRNumber:  prFail.PrNumber,
 				CreatedAt: prFail.CreatedAt,
+				Failure:   otherRawInput,
 			})
 		}
 	}
@@ -1149,14 +1180,6 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 	if len(cleanPRRecords) < minRequiredPRs {
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "insufficient_unrelated_prs", evaluatedPRs, nil)
 	}
-
-	// Compute Stage 1 normalized fingerprint locally under active repo rules (zero raw secrets forwarded to LLM).
-	fp := fingerprint.ComputeStage1WithOptions(fingerprint.FailureInput{
-		ErrorType:     evalCtx.ErrorType,
-		ErrorMessage:  evalCtx.ErrorMessage,
-		StackTrace:    evalCtx.StackTrace,
-		FailedLocator: evalCtx.FailedLocator,
-	}, snap.Effective.FingerprintOptions())
 
 	// Step 2b: Optional Semantic Relevance Judge — invoked ONLY AFTER deterministic overlap == false
 	// across >= requiredPRs distinct revision-verified PRs (Invariant #17).
@@ -1439,11 +1462,28 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			}
 		}
 
+		// Revalidate trigger and every counted PR signature under the locked policy's fingerprint
+		// rules so a concurrent scrubber removal/update cannot group distinct failures across PRs.
+		lockedCompiledFP, _ := fingerprint.CompileStage1Options(lockedSnap.Effective.FingerprintOptions())
+		lockedFP := fp
+		validCleanPRRecords := cleanPRRecords
+		if lockedSnap.Effective.FingerprintRulesRevision != snap.Effective.FingerprintRulesRevision && hasFailureSignal(triggerRawInput) {
+			lockedFP = fingerprint.ComputeStage1WithCompiled(triggerRawInput, lockedCompiledFP)
+			filtered := make([]cleanPRRecord, 0, len(cleanPRRecords))
+			for _, recPR := range cleanPRRecords {
+				if !hasFailureSignal(recPR.Failure) ||
+					fingerprint.ComputeStage1WithCompiled(recPR.Failure, lockedCompiledFP).StructuralHash == lockedFP.StructuralHash {
+					filtered = append(filtered, recPR)
+				}
+			}
+			validCleanPRRecords = filtered
+		}
+
 		var autoPRNumbers []int32
 		if canAutoSoftFail {
 			autoWinStart := now.Add(-time.Duration(lockedSnap.Effective.AutoQuarantineWindowHours) * time.Hour)
 			if !evalCtx.ResultCreatedAt.Before(autoWinStart) {
-				for _, recPR := range cleanPRRecords {
+				for _, recPR := range validCleanPRRecords {
 					if !recPR.CreatedAt.Before(autoWinStart) {
 						autoPRNumbers = append(autoPRNumbers, recPR.PRNumber)
 					}
@@ -1488,7 +1528,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 				wouldPRs = autoPRNumbers
 			} else {
 				lockedWindowStart := now.Add(-time.Duration(lockedSnap.Effective.AutoProposeWindowHours) * time.Hour)
-				for _, recPR := range cleanPRRecords {
+				for _, recPR := range validCleanPRRecords {
 					if !recPR.CreatedAt.Before(lockedWindowStart) {
 						wouldPRs = append(wouldPRs, recPR.PRNumber)
 					}
@@ -1506,7 +1546,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 				"unrelated_pr_numbers":    wouldPRs,
 				"evaluated_prs":           evaluatedPRs,
 				"semantic_check":          semanticEvidence,
-				"primary_structural_hash": fp.StructuralHash,
+				"primary_structural_hash": lockedFP.StructuralHash,
 				"resolved_policy":         lockedSnap,
 			})
 			if err != nil {
@@ -1560,15 +1600,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			}); err != nil {
 				return err
 			}
-			if lockedSnap.Effective.FingerprintRulesRevision != snap.Effective.FingerprintRulesRevision {
-				fp = fingerprint.ComputeStage1WithOptions(fingerprint.FailureInput{
-					ErrorType:     evalCtx.ErrorType,
-					ErrorMessage:  evalCtx.ErrorMessage,
-					StackTrace:    evalCtx.StackTrace,
-					FailedLocator: evalCtx.FailedLocator,
-				}, lockedSnap.Effective.FingerprintOptions())
-			}
-			if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true, lockedSnap.Effective.FingerprintRulesRevision); err != nil {
+			if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, lockedFP, true, lockedSnap.Effective.FingerprintRulesRevision, &triggerRawInput); err != nil {
 				return err
 			}
 			if err := recordAnalyticsLifecycleTransitionTx(tenantCtx, q, job.Args.OrgID, specLocked.RepoID, StateQuarantined, nil, &now, nil); err != nil {
@@ -1595,7 +1627,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 				"autonomy_origin":         AutonomyOriginPolicyEngine,
 				"reversible_via":          fmt.Sprintf("/api/v1/quarantines/%s/revert", rec.ID),
 				"reason_summary":          reasonSummary,
-				"primary_structural_hash": fp.StructuralHash,
+				"primary_structural_hash": lockedFP.StructuralHash,
 				"unrelated_pr_numbers":    autoPRNumbers,
 				"evaluated_prs":           evaluatedPRs,
 				"semantic_check":          semanticEvidence,
@@ -1647,8 +1679,8 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		if evalCtx.ResultCreatedAt.Before(lockedWindowStart) {
 			return insertProposalSuppressedTx(tenantCtx, q, agentTC, evalCtx, lockedSnap, "policy_changed_insufficient_evidence", evaluatedPRs, semanticEvidence)
 		}
-		revalidatedPRNumbers := make([]int32, 0, len(cleanPRRecords))
-		for _, recPR := range cleanPRRecords {
+		revalidatedPRNumbers := make([]int32, 0, len(validCleanPRRecords))
+		for _, recPR := range validCleanPRRecords {
 			if !recPR.CreatedAt.Before(lockedWindowStart) {
 				revalidatedPRNumbers = append(revalidatedPRNumbers, recPR.PRNumber)
 			}
@@ -1699,15 +1731,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return err
 		}
 
-		if lockedSnap.Effective.FingerprintRulesRevision != snap.Effective.FingerprintRulesRevision {
-			fp = fingerprint.ComputeStage1WithOptions(fingerprint.FailureInput{
-				ErrorType:     evalCtx.ErrorType,
-				ErrorMessage:  evalCtx.ErrorMessage,
-				StackTrace:    evalCtx.StackTrace,
-				FailedLocator: evalCtx.FailedLocator,
-			}, lockedSnap.Effective.FingerprintOptions())
-		}
-		if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true, lockedSnap.Effective.FingerprintRulesRevision); err != nil {
+		if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, lockedFP, true, lockedSnap.Effective.FingerprintRulesRevision, &triggerRawInput); err != nil {
 			return err
 		}
 
@@ -1717,7 +1741,7 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			"trigger_pr_number":     triggerPR,
 			"trigger_commit_sha":    triggerVerifiedSHA,
 			"trigger_result_id":     evalCtx.TestRunResultID,
-			"structural_hash":       fp.StructuralHash,
+			"structural_hash":       lockedFP.StructuralHash,
 			"deterministic_overlap": false,
 			"unrelated_pr_numbers":  revalidatedPRNumbers,
 			"evaluated_prs":         evaluatedPRs,

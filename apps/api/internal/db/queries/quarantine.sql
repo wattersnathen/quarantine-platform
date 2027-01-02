@@ -284,15 +284,22 @@ INSERT INTO failure_signatures (
     stack_anchor,
     failed_locator,
     is_primary,
-    rules_revision
+    rules_revision,
+    valid_revisions,
+    raw_evidence
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ARRAY[$9::text], $10)
 ON CONFLICT (org_id, quarantine_record_id, structural_hash) DO UPDATE
-SET is_primary = failure_signatures.is_primary OR EXCLUDED.is_primary
-RETURNING id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, created_at;
+SET is_primary = failure_signatures.is_primary OR EXCLUDED.is_primary,
+    valid_revisions = CASE
+        WHEN $9::text = ANY(failure_signatures.valid_revisions) THEN failure_signatures.valid_revisions
+        ELSE array_append(failure_signatures.valid_revisions, $9::text)
+    END,
+    raw_evidence = COALESCE(failure_signatures.raw_evidence, EXCLUDED.raw_evidence)
+RETURNING id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, valid_revisions, raw_evidence, created_at;
 
 -- name: ListFailureSignaturesByRecord :many
-SELECT id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, created_at
+SELECT id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, valid_revisions, raw_evidence, created_at
 FROM failure_signatures
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY is_primary DESC, created_at ASC;
@@ -306,6 +313,16 @@ SELECT EXISTS (
       AND structural_hash = $3
 )::boolean AS matched;
 
+-- name: HasMatchingFailureSignatureForRevision :one
+SELECT EXISTS (
+    SELECT 1
+    FROM failure_signatures
+    WHERE org_id = $1
+      AND quarantine_record_id = $2
+      AND structural_hash = $3
+      AND $4::text = ANY(valid_revisions)
+)::boolean AS matched;
+
 -- name: HasMatchingLegacyFailureSignature :one
 SELECT EXISTS (
     SELECT 1
@@ -313,8 +330,15 @@ SELECT EXISTS (
     WHERE org_id = $1
       AND quarantine_record_id = $2
       AND structural_hash = $3
-      AND rules_revision = ''
+      AND '' = ANY(valid_revisions)
 )::boolean AS matched;
+
+-- name: AddFailureSignatureValidRevision :exec
+UPDATE failure_signatures
+SET valid_revisions = array_append(valid_revisions, $3::text)
+WHERE org_id = $1
+  AND id = $2
+  AND NOT ($3::text = ANY(valid_revisions));
 
 -- name: ListActiveQuarantineSpecsForRepoOrdered :many
 SELECT
@@ -340,28 +364,46 @@ WHERE qr.org_id = $1
   )
 ORDER BY ts.id ASC, qr.id ASC;
 
--- name: GetLatestResultBySpecAndHash :one
+-- name: ListDistinctRecentResultsBySpecAndHash :many
 SELECT error_type, error_message, stack_trace, failed_locator
-FROM test_run_results
-WHERE org_id = $1
-  AND test_spec_id = $2
-  AND structural_hash = $3
+FROM (
+    SELECT DISTINCT ON (error_type, error_message, stack_trace, failed_locator)
+        error_type,
+        error_message,
+        stack_trace,
+        failed_locator,
+        created_at
+    FROM test_run_results
+    WHERE org_id = $1
+      AND test_spec_id = $2
+      AND structural_hash = $3
+    ORDER BY error_type, error_message, stack_trace, failed_locator, created_at DESC
+) sub
 ORDER BY created_at DESC
-LIMIT 1;
+LIMIT $4;
 
--- name: GetLatestResultByWildcardSpecAndHash :one
-SELECT trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator
-FROM test_run_results trr
-JOIN test_specs ts
-  ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
-WHERE trr.org_id = $1
-  AND ts.repo_id = $2
-  AND ts.suite = $3
-  AND ts.file_path = $4
-  AND ts.canonical_name = $5
-  AND trr.structural_hash = $6
-ORDER BY trr.created_at DESC
-LIMIT 1;
+-- name: ListDistinctRecentResultsByWildcardSpecAndHash :many
+SELECT error_type, error_message, stack_trace, failed_locator
+FROM (
+    SELECT DISTINCT ON (trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator)
+        trr.error_type,
+        trr.error_message,
+        trr.stack_trace,
+        trr.failed_locator,
+        trr.created_at
+    FROM test_run_results trr
+    JOIN test_specs ts
+      ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
+    WHERE trr.org_id = $1
+      AND ts.repo_id = $2
+      AND ts.suite = $3
+      AND ts.file_path = $4
+      AND ts.canonical_name = $5
+      AND trr.structural_hash = $6
+    ORDER BY trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator, trr.created_at DESC
+) sub
+ORDER BY created_at DESC
+LIMIT $7;
 
 -- name: CreateTestRun :one
 INSERT INTO test_runs (

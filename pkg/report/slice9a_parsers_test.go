@@ -292,6 +292,28 @@ func TestParseTRX(t *testing.T) {
 	if got := parseTRXDurationMs("-1.00:00:05"); got != 0 {
 		t.Fatalf("expected negative TRX duration to return 0, got %d", got)
 	}
+
+	// Aborted/Timeout/Error ResultSummary MUST ALWAYS emit a RunError even when a testcase also failed (#20).
+	abortedWithFailTRX := []byte(`<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <TestDefinitions>
+    <UnitTest name="FlakyTest" id="t-1">
+      <TestMethod className="Billing.Tests.CheckoutTests" name="FlakyTest" />
+    </UnitTest>
+  </TestDefinitions>
+  <Results>
+    <UnitTestResult executionId="e-1" testId="t-1" testName="Billing.Tests.CheckoutTests.FlakyTest" duration="00:00:00.1000000" outcome="Failed">
+      <Output><ErrorInfo><Message>transient</Message></ErrorInfo></Output>
+    </UnitTestResult>
+  </Results>
+  <ResultSummary outcome="Aborted" />
+</TestRun>`)
+	abortedRep, err := Parse("trx", abortedWithFailTRX, "dotnet-unit")
+	if err != nil {
+		t.Fatalf("Parse aborted-with-fail TRX failed: %v", err)
+	}
+	if len(abortedRep.RunErrors) != 1 {
+		t.Fatalf("expected 1 RunError for Aborted TRX summary even with failing testcase, got %+v", abortedRep.RunErrors)
+	}
 }
 
 func TestParseRustNextestAndCargoTestJSON(t *testing.T) {
@@ -406,7 +428,7 @@ assertion ` + "`left == right`" + ` failed
 	}
 
 	// 4. Fail-closed regression: suite failed after flaky retry (zero final failing tests) MUST emit RunError,
-	// and two unprefixed cargo test binaries with identical test name MUST NOT merge into OutcomeFlaky.
+	// and two unprefixed cargo test binaries with identical test name MUST be rejected as ambiguous (#18).
 	flakyThenSuiteFail := []byte(`{"type":"suite","event":"started","test_count":1}
 {"type":"test","name":"tests::smoke","event":"failed","exec_time":0.01,"stdout":"transient"}
 {"type":"test","name":"tests::smoke","event":"ok","exec_time":0.01}
@@ -427,11 +449,82 @@ assertion ` + "`left == right`" + ` failed
 {"type":"test","name":"tests::smoke","event":"ok","exec_time":0.01}
 {"type":"suite","event":"ok","passed":1,"failed":0}
 `)
-	multiBinRep, err := Parse("cargo-test-json", twoUnprefixedSuites, "rust-unit")
-	if err != nil {
-		t.Fatalf("parse two unprefixed suites: %v", err)
+	if _, err := Parse("cargo-test-json", twoUnprefixedSuites, "rust-unit"); err == nil {
+		t.Fatalf("expected error for ambiguous multi-binary unprefixed cargo-test-json stream")
 	}
-	if len(multiBinRep.Observations) != 2 || multiBinRep.Observations[0].RawOutcome != OutcomeFailed || multiBinRep.Observations[1].RawOutcome != OutcomePassed {
-		t.Fatalf("expected two unprefixed binaries not to collide into flaky, got %+v", multiBinRep.Observations)
+
+	// 5. Nextest JUnit <flakyFailure> MUST emit OutcomeFlaky + RetryCount + diagnostics (#15).
+	nextestFlakyXML := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="1" failures="0">
+  <testsuite name="billing::integration" tests="1" failures="0">
+    <testcase name="checkout::tests::flaky_pass" classname="billing::integration" time="0.050">
+      <flakyFailure type="test failure">thread 'checkout::tests::flaky_pass' panicked at src/client.rs:12:5:
+transient network reset</flakyFailure>
+    </testcase>
+  </testsuite>
+</testsuites>`)
+	flakyXMLRep, err := Parse("rust-nextest", nextestFlakyXML, "rust-unit")
+	if err != nil {
+		t.Fatalf("Parse rust-nextest flaky JUnit failed: %v", err)
+	}
+	if len(flakyXMLRep.Observations) != 1 ||
+		flakyXMLRep.Observations[0].RawOutcome != OutcomeFlaky ||
+		flakyXMLRep.Observations[0].RetryCount != 1 ||
+		flakyXMLRep.Observations[0].ErrorMessage == "" {
+		t.Fatalf("expected OutcomeFlaky with retry_count=1 and diagnostics for <flakyFailure>, got %+v", flakyXMLRep.Observations)
+	}
+
+	// 6. Nextest libtest-json `#N` retry suffix associates with unsuffixed start (#16) and
+	// `event:"failed"` with `reason:"time limit exceeded"` maps to OutcomeTimedOut (#17).
+	nextestNative := []byte(`{"type":"suite","event":"started","test_count":3,"nextest":{"crate":"billing","test_binary":"integration"}}
+{"type":"test","event":"started","name":"billing::integration$tests::smoke"}
+{"type":"test","event":"ok","name":"billing::integration$tests::smoke#2","exec_time":0.025}
+{"type":"test","event":"started","name":"billing::integration$tests::slow_op"}
+{"type":"test","event":"failed","reason":"time limit exceeded","name":"billing::integration$tests::slow_op","exec_time":60.0}
+{"type":"test","event":"ok","name":"billing::integration$tests::literal#2","exec_time":0.005}
+{"type":"suite","event":"failed","passed":2,"failed":1}
+`)
+	nativeRep, err := Parse("rust-nextest", nextestNative, "rust-unit")
+	if err != nil {
+		t.Fatalf("Parse nextest native retry/timeout failed: %v", err)
+	}
+	if len(nativeRep.Observations) != 3 {
+		t.Fatalf("expected 3 observations (no split interrupted smoke), got %+v", nativeRep.Observations)
+	}
+	if nativeRep.Observations[0].TestTitle != "smoke" || nativeRep.Observations[0].RawOutcome != OutcomeFlaky || nativeRep.Observations[0].RetryCount != 1 {
+		t.Fatalf("expected smoke#2 merged into smoke as flaky retry=1, got %+v", nativeRep.Observations[0])
+	}
+	if nativeRep.Observations[1].RawOutcome != OutcomeTimedOut || nativeRep.Observations[1].ErrorType != "TimeoutError" {
+		t.Fatalf("expected reason 'time limit exceeded' -> timed_out/TimeoutError, got %+v", nativeRep.Observations[1])
+	}
+	if nativeRep.Observations[2].TestTitle != "literal#2" || nativeRep.Observations[2].RawOutcome != OutcomePassed {
+		t.Fatalf("expected literal#2 without unsuffixed start kept intact, got %+v", nativeRep.Observations[2])
+	}
+
+	// 7. Rust panic line 9 (`:9:9`) vs line 10 (`:10:9`) MUST hash identically in Stage 1 (#19).
+	panicLine9 := []byte(`{"type":"suite","event":"started","test_count":1}
+{"type":"test","name":"billing::tests::p","event":"failed","stdout":"thread 'billing::tests::p' panicked at src/client.rs:9:9:\ngateway error\n"}
+{"type":"suite","event":"failed","passed":0,"failed":1}
+`)
+	panicLine10 := []byte(`{"type":"suite","event":"started","test_count":1}
+{"type":"test","name":"billing::tests::p","event":"failed","stdout":"thread 'billing::tests::p' panicked at src/client.rs:10:9:\ngateway error\n"}
+{"type":"suite","event":"failed","passed":0,"failed":1}
+`)
+	rep9, err := Parse("cargo-test-json", panicLine9, "rust-unit")
+	if err != nil {
+		t.Fatalf("parse panicLine9: %v", err)
+	}
+	rep10, err := Parse("cargo-test-json", panicLine10, "rust-unit")
+	if err != nil {
+		t.Fatalf("parse panicLine10: %v", err)
+	}
+	fp9 := fingerprint.ComputeStage1(fingerprint.FailureInput{
+		ErrorType: rep9.Observations[0].ErrorType, ErrorMessage: rep9.Observations[0].ErrorMessage, StackTrace: rep9.Observations[0].StackTrace,
+	})
+	fp10 := fingerprint.ComputeStage1(fingerprint.FailureInput{
+		ErrorType: rep10.Observations[0].ErrorType, ErrorMessage: rep10.Observations[0].ErrorMessage, StackTrace: rep10.Observations[0].StackTrace,
+	})
+	if fp9.StructuralHash != fp10.StructuralHash || len(fp9.StackAnchor) != 1 || fp9.StackAnchor[0] != "src/client.rs" {
+		t.Fatalf("expected Rust panic line 9 and line 10 to hash identically with src/client.rs anchor:\nfp9=%+v\nfp10=%+v", fp9, fp10)
 	}
 }

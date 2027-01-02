@@ -5,15 +5,23 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
 const maxRustJSONLineBytes = 4 << 20 // 4 MiB per NDJSON line
 
+var (
+	nextestRetrySuffixRe = regexp.MustCompile(`^(.+)#([1-9][0-9]*)$`)
+	rustPanicLocStripRe  = regexp.MustCompile(`(\.rs):\d+:\d+`)
+)
+
 type rustTestEvent struct {
 	Type     string           `json:"type"`
 	Event    string           `json:"event"`
 	Name     string           `json:"name"`
+	Reason   string           `json:"reason"`
 	ExecTime float64          `json:"exec_time"`
 	Stdout   string           `json:"stdout"`
 	Stderr   string           `json:"stderr"`
@@ -99,7 +107,7 @@ func parseRustNextestJUnit(data []byte, suiteName string) (*TestExecutionReport,
 				obs.TestTitle = leaf
 			}
 		}
-		if obs.RawOutcome.IsFailure() {
+		if obs.RawOutcome.IsFailure() || obs.RawOutcome == OutcomeFlaky {
 			obs.ErrorMessage = strings.TrimSpace(ansiStripRe.ReplaceAllString(obs.ErrorMessage, ""))
 			obs.StackTrace = strings.TrimSpace(ansiStripRe.ReplaceAllString(obs.StackTrace, ""))
 			errType, errMsg := extractRustPanicSummary(obs.ErrorMessage, obs.StackTrace)
@@ -129,6 +137,7 @@ func parseRustLibtestJSON(data []byte, suiteName, formatName string) (*TestExecu
 	order := make([]string, 0, 64)
 	cases := make(map[string]*rustTestState)
 	suites := make([]*rustSuiteState, 0, 4)
+	unprefixedSuiteByName := make(map[string]int)
 	var activeSuite *rustSuiteState
 
 	parsedEvents := 0
@@ -144,16 +153,26 @@ func parseRustLibtestJSON(data []byte, suiteName, formatName string) (*TestExecu
 		return st
 	}
 
-	ensureCase := func(suiteRef *rustSuiteState, target, fullName string) *rustTestState {
-		// Scope unprefixed tests to their enclosing suite instance so two distinct binaries
-		// in `cargo test --workspace` with identical test names (e.g. `tests::smoke`) never
-		// collide into a false `OutcomeFlaky` across suites, while nextest retries within a
-		// single suite (or sharing an explicit crate/binary target) aggregate cleanly.
+	makeCaseKey := func(suiteRef *rustSuiteState, target, fullName string) string {
 		scope := target
 		if scope == "" && suiteRef != nil {
 			scope = fmt.Sprintf("suite#%d", suiteRef.idx)
 		}
-		key := scope + "\x00" + fullName
+		return scope + "\x00" + fullName
+	}
+
+	ensureCase := func(suiteRef *rustSuiteState, target, fullName string) (*rustTestState, error) {
+		// Reject ambiguous multi-binary unprefixed `cargo test --workspace` streams where two
+		// distinct suites emit identical unprefixed test names (without crate/binary target),
+		// since stream position is not a stable cross-run identity and merging them would share
+		// quarantine state across unrelated binaries.
+		if target == "" && suiteRef != nil {
+			if prevSuiteIdx, seen := unprefixedSuiteByName[fullName]; seen && prevSuiteIdx != suiteRef.idx {
+				return nil, fmt.Errorf("ambiguous multi-binary %s stream: unprefixed test %q appeared in multiple suites without crate/binary target (use cargo-nextest libtest-json-plus/junit or per-binary invocations)", formatName, fullName)
+			}
+			unprefixedSuiteByName[fullName] = suiteRef.idx
+		}
+		key := makeCaseKey(suiteRef, target, fullName)
 		st, ok := cases[key]
 		if !ok {
 			st = &rustTestState{
@@ -166,7 +185,7 @@ func parseRustLibtestJSON(data []byte, suiteName, formatName string) (*TestExecu
 				suiteRef.caseKeys = append(suiteRef.caseKeys, key)
 			}
 		}
-		return st
+		return st, nil
 	}
 
 	for scanner.Scan() {
@@ -226,23 +245,54 @@ func parseRustLibtestJSON(data []byte, suiteName, formatName string) (*TestExecu
 				}
 			}
 
-			st := ensureCase(activeSuite, target, fullName)
+			// Nextest emits an unsuffixed `started` event and a terminal `ok`/`failed` event
+			// suffixed with `#N` (attempt count >= 2) when retries occurred. Associate suffixed
+			// terminal events back to their started unsuffixed test while leaving literal `#N`
+			// test names untouched when no unsuffixed start exists.
+			nextestRetryAttempt := 0
+			if evAction != "started" {
+				if m := nextestRetrySuffixRe.FindStringSubmatch(fullName); len(m) == 3 {
+					if attemptNum, convErr := strconv.Atoi(m[2]); convErr == nil && attemptNum >= 2 {
+						baseName := m[1]
+						if _, exists := cases[makeCaseKey(activeSuite, target, baseName)]; exists {
+							fullName = baseName
+							nextestRetryAttempt = attemptNum
+						}
+					}
+				}
+			}
+
+			st, err := ensureCase(activeSuite, target, fullName)
+			if err != nil {
+				return nil, err
+			}
 			switch evAction {
 			case "started":
 				// Tracked so an uncompleted test emits OutcomeInterrupted if the binary aborts.
 			case "ok":
 				st.attempts++
+				if nextestRetryAttempt > st.attempts {
+					st.attempts = nextestRetryAttempt
+				}
 				st.sawPass = true
 				st.totalDurMs += secondsToMillis(ev.ExecTime)
-				if st.sawFail {
+				if st.sawFail || nextestRetryAttempt >= 2 {
+					st.sawFail = true
 					st.lastOutcome = OutcomeFlaky
 				} else {
 					st.lastOutcome = OutcomePassed
 				}
 			case "failed":
 				st.attempts++
+				if nextestRetryAttempt > st.attempts {
+					st.attempts = nextestRetryAttempt
+				}
 				st.sawFail = true
-				st.lastOutcome = OutcomeFailed
+				if isRustTimeoutReason(ev.Reason) {
+					st.lastOutcome = OutcomeTimedOut
+				} else {
+					st.lastOutcome = OutcomeFailed
+				}
 				st.totalDurMs += secondsToMillis(ev.ExecTime)
 				if ev.Stdout != "" {
 					st.stdout = ev.Stdout
@@ -255,6 +305,9 @@ func parseRustLibtestJSON(data []byte, suiteName, formatName string) (*TestExecu
 				}
 			case "timeout", "timed_out":
 				st.attempts++
+				if nextestRetryAttempt > st.attempts {
+					st.attempts = nextestRetryAttempt
+				}
 				st.sawFail = true
 				st.lastOutcome = OutcomeTimedOut
 				st.totalDurMs += secondsToMillis(ev.ExecTime)
@@ -431,10 +484,16 @@ func extractRustPanicSummary(existingMsg, stack string) (errType, errMsg string)
 			end = len(lines)
 		}
 		summary := make([]string, 0, 4)
-		for _, raw := range lines[panicIdx:end] {
+		for idx, raw := range lines[panicIdx:end] {
 			l := strings.TrimSpace(raw)
 			if l == "" || strings.HasPrefix(l, "note:") || strings.HasPrefix(l, "stack backtrace:") {
 				break
+			}
+			if idx == 0 {
+				// Strip volatile `:line:col` from the panic header in ErrorMessage so moving a panic
+				// across single-digit vs multi-digit line numbers (e.g. `:9:9` vs `:10:9`) never
+				// shifts Stage 1 host:port vs number normalization while StackTrace preserves line info.
+				l = rustPanicLocStripRe.ReplaceAllString(l, "$1")
 			}
 			summary = append(summary, l)
 		}
@@ -458,4 +517,9 @@ func extractRustPanicSummary(existingMsg, stack string) (errType, errMsg string)
 		errType = "RustPanic"
 	}
 	return errType, errMsg
+}
+
+func isRustTimeoutReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	return strings.Contains(lower, "time limit") || strings.Contains(lower, "timed out") || lower == "timeout"
 }

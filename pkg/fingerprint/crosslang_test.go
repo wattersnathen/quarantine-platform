@@ -260,6 +260,46 @@ func TestComputeStage1_BackwardsCompatibilityHashParity(t *testing.T) {
 	if goUnit.StructuralHash != wantGo {
 		t.Fatalf("Go unit Stage 1 hash shifted: got %s (fp=%+v), want %s", goUnit.StructuralHash, goUnit, wantGo)
 	}
+
+	// Pre-Slice-9A Go compatibility fallback (#14): absolute/relative `/internal/` paths and
+	// legacy Go panic hashes are preserved via ComputeStage1LegacyGoCompat.
+	goInternalIn := FailureInput{
+		ErrorType:    "GoTestFailure",
+		ErrorMessage: "/repo/internal/billing/client_test.go:42: expected success",
+		StackTrace:   "    /repo/internal/billing/client_test.go:42: expected success",
+	}
+	legacyGo, ok := ComputeStage1LegacyGoCompat(goInternalIn)
+	if !ok {
+		t.Fatalf("expected ComputeStage1LegacyGoCompat to activate for .go: frame")
+	}
+	wantPre9AGo := ComputeStage1Hash(
+		"GoTestFailure",
+		"/repo/internal/billing/client_test.go:<PORT>: expected success",
+		[]string{"repo/internal/billing/client_test.go"},
+		"",
+	)
+	if legacyGo.StructuralHash != wantPre9AGo {
+		t.Fatalf("legacy Go compat hash mismatch: got %s (fp=%+v), want %s", legacyGo.StructuralHash, legacyGo, wantPre9AGo)
+	}
+
+	goRelIn := FailureInput{
+		ErrorType:    "GoTestFailure",
+		ErrorMessage: "apps/api/internal/billing/client_test.go:42: expected success",
+		StackTrace:   "    apps/api/internal/billing/client_test.go:42: expected success",
+	}
+	legacyGoRel, ok := ComputeStage1LegacyGoCompat(goRelIn)
+	if !ok || len(legacyGoRel.StackAnchor) != 1 || legacyGoRel.StackAnchor[0] != "apps/api/internal/billing/client_test.go" {
+		t.Fatalf("expected repo-relative pre-9A Go path preserved, got ok=%v fp=%+v", ok, legacyGoRel)
+	}
+
+	goPanicIn := FailureInput{
+		ErrorMessage: "panic: boom on goroutine 42",
+		StackTrace:   "goroutine 42 [running]:\ngithub.com/acme/billing.TestCharge(0xc000184340)\n\t/repo/internal/billing/client_test.go:19 +0x54",
+	}
+	legacyGoPanic, ok := ComputeStage1LegacyGoCompat(goPanicIn)
+	if !ok || legacyGoPanic.NormalizedMessage != "panic: boom on goroutine <NUM>" || legacyGoPanic.ErrorType != "Error" {
+		t.Fatalf("expected legacy Go panic compat hash semantics, got ok=%v fp=%+v", ok, legacyGoPanic)
+	}
 }
 
 func TestStage1Options_DeclarativeRE2ScrubbersAndIgnorePrefixes(t *testing.T) {

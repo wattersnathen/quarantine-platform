@@ -266,6 +266,8 @@ type FailureSignature struct {
 	IsPrimary          bool            `json:"is_primary"`
 	CreatedAt          time.Time       `json:"created_at"`
 	RulesRevision      string          `json:"rules_revision"`
+	ValidRevisions     []string        `json:"valid_revisions"`
+	RawEvidence        []byte          `json:"raw_evidence"`
 }
 
 type GithubCheckRun struct {

@@ -259,11 +259,20 @@ func ParseTRX(data []byte, suite string) (*TestExecutionReport, error) {
 			}
 		}
 		summaryOutcome := strings.ToLower(strings.TrimSpace(doc.ResultSummary.Outcome))
-		if (summaryOutcome == "failed" || summaryOutcome == "error" || summaryOutcome == "aborted" || summaryOutcome == "timeout") &&
-			!hasFailingObs && len(runErrors) == 0 {
-			runErrors = append(runErrors, RunError{
-				Message: fmt.Sprintf("TRX test run finished with summary outcome %q and no failing testcase", doc.ResultSummary.Outcome),
-			})
+		switch summaryOutcome {
+		case "aborted", "error", "timeout":
+			// Always preserve run-level aborts, host errors, and timeouts even if a testcase also failed.
+			if len(runErrors) == 0 {
+				runErrors = append(runErrors, RunError{
+					Message: fmt.Sprintf("TRX test run finished with run-level summary outcome %q", doc.ResultSummary.Outcome),
+				})
+			}
+		case "failed":
+			if !hasFailingObs && len(runErrors) == 0 {
+				runErrors = append(runErrors, RunError{
+					Message: fmt.Sprintf("TRX test run finished with summary outcome %q and no failing testcase", doc.ResultSummary.Outcome),
+				})
+			}
 		}
 	}
 

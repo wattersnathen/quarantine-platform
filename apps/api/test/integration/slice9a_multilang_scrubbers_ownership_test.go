@@ -668,7 +668,27 @@ func TestSlice9A_DeclarativeRE2Scrubbers_ActiveQuarantinePreservationAndMigratio
 		t.Fatalf("expected org-policy migrated quarantine on repoA2 to match QUARANTINED_KNOWN/pass, got %+v", repoA2Ingest)
 	}
 
-	// 8. Syncing quarantine.yaml with a new RE2 scrubber MUST also migrate active quarantines atomically.
+	// 8. Syncing quarantine.yaml with a NEW RE2 scrubber (`req_[a-z0-9]+ -> <REQ_ID>`) MUST
+	// migrate active quarantines atomically so req_alpha -> req_beta matches QUARANTINED_KNOWN (#13).
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/quarantines", keyA, map[string]any{
+		"repo_id": repoA2,
+		"identity": map[string]any{
+			"suite":      "api",
+			"file_path":  "tests/yaml_scrubber.spec.ts",
+			"test_title": "handles request id",
+		},
+		"enforcement_mode": "soft_fail",
+		"reason_summary":   "Pre-YAML-sync quarantine containing req_alpha",
+		"failure": map[string]any{
+			"error_type":    "ExpectError",
+			"error_message": "ExpectError: denied for req_alpha",
+			"stack_trace":   "ExpectError: denied\n    at verify (/repo/tests/yaml_scrubber.spec.ts:12:2)",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create repoA2 yaml_scrubber quarantine failed (%d): %s", resp.StatusCode, string(body))
+	}
+
 	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/repos/"+repoA2.String()+"/policy/sync-yaml", keyA, map[string]any{
 		"commit_sha": "abc98765",
 		"yaml":       "drift_blocks_ci: true\nfingerprint_message_scrubbers:\n  - name: cust_id\n    pattern: \"cust_[0-9]+\"\n    replacement: \"<CUST_ID>\"\n  - name: req_id\n    pattern: \"req_[a-z0-9]+\"\n    replacement: \"<REQ_ID>\"\n",
@@ -684,12 +704,12 @@ func TestSlice9A_DeclarativeRE2Scrubbers_ActiveQuarantinePreservationAndMigratio
 		"observations": []map[string]any{
 			{
 				"suite":         "api",
-				"file_path":     "tests/org_inherit.spec.ts",
-				"test_title":    "handles org token",
+				"file_path":     "tests/yaml_scrubber.spec.ts",
+				"test_title":    "handles request id",
 				"raw_outcome":   "failed",
 				"error_type":    "ExpectError",
-				"error_message": "ExpectError: denied for cust_54321",
-				"stack_trace":   "ExpectError: denied\n    at verify (/repo/tests/org_inherit.spec.ts:18:2)",
+				"error_message": "ExpectError: denied for req_beta",
+				"stack_trace":   "ExpectError: denied\n    at verify (/repo/tests/yaml_scrubber.spec.ts:18:2)",
 			},
 		},
 	})
@@ -701,10 +721,164 @@ func TestSlice9A_DeclarativeRE2Scrubbers_ActiveQuarantinePreservationAndMigratio
 		t.Fatalf("decode yamlIngest: %v", err)
 	}
 	if yamlIngest.CIVerdict != quarantine.VerdictPass || yamlIngest.Summary.QuarantinedKnown != 1 {
-		t.Fatalf("expected quarantine.yaml migrated spec to match QUARANTINED_KNOWN/pass, got %+v", yamlIngest)
+		t.Fatalf("expected quarantine.yaml migrated spec (req_alpha -> req_beta) to match QUARANTINED_KNOWN/pass, got %+v", yamlIngest)
 	}
 
-	// 9. Multi-byte UTF-8 truncation regression (SQLSTATE 22021): >512-byte multi-byte error message
+	// 9. Multi-failure split (#9), manual raw_evidence replay (#10), and obsolete ignore-rule isolation (#12):
+	repoA3 := seedRepo(t, orgA.ID, "acme/scrubber-lifecycle-repo-3")
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPut, "/api/v1/repos/"+repoA3.String()+"/policy", keyA, map[string]any{
+		"drift_blocks_ci": true,
+		"fingerprint_message_scrubbers": []map[string]any{
+			{"name": "tenant", "pattern": "tenant_[a-z]+", "replacement": "<TENANT>"},
+		},
+		"fingerprint_ignore_frame_prefixes": []string{"src/cache/"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("configure repoA3 custom rules failed (%d): %s", resp.StatusCode, string(body))
+	}
+
+	// Manual quarantine (zero test_run_results) under custom scrubber (#10).
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/quarantines", keyA, map[string]any{
+		"repo_id": repoA3,
+		"identity": map[string]any{
+			"suite": "api", "file_path": "tests/manual_custom.spec.ts", "test_title": "manual custom",
+		},
+		"enforcement_mode": "soft_fail",
+		"reason_summary":   "Manual quarantine under custom scrubber",
+		"failure": map[string]any{
+			"error_type":    "ExpectError",
+			"error_message": "ExpectError: failure for tenant_carol",
+			"stack_trace":   "    at run (/repo/tests/manual_custom.spec.ts:10:2)",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create specManual failed (%d): %s", resp.StatusCode, string(body))
+	}
+
+	// Quarantined spec for multi-failure split (#9): ingest BOTH tenant_alice and tenant_bob under the custom scrubber.
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/quarantines", keyA, map[string]any{
+		"repo_id": repoA3,
+		"identity": map[string]any{
+			"suite": "api", "file_path": "tests/split.spec.ts", "test_title": "multi tenant",
+		},
+		"enforcement_mode": "soft_fail",
+		"reason_summary":   "Multi-tenant flake grouped by scrubber",
+		"failure": map[string]any{
+			"error_type":    "ExpectError",
+			"error_message": "ExpectError: failure for tenant_alice",
+			"stack_trace":   "    at run (/repo/tests/split.spec.ts:10:2)",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create specSplit failed (%d): %s", resp.StatusCode, string(body))
+	}
+	for _, who := range []string{"tenant_alice", "tenant_bob"} {
+		resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/ingest/runs", keyA, map[string]any{
+			"repo_id": repoA3, "run_type": "ci", "branch": "main", "commit_sha": "1112223334445556667778889990001112223334",
+			"observations": []map[string]any{{
+				"suite": "api", "file_path": "tests/split.spec.ts", "test_title": "multi tenant",
+				"raw_outcome": "failed", "error_type": "ExpectError",
+				"error_message": "ExpectError: failure for " + who,
+				"stack_trace":   "    at run (/repo/tests/split.spec.ts:10:2)",
+			}},
+		})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("ingest %s under scrubber failed (%d): %s", who, resp.StatusCode, string(body))
+		}
+	}
+
+	// Quarantined spec under ignore_frame_prefixes: ["src/cache/"] (#12).
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/quarantines", keyA, map[string]any{
+		"repo_id": repoA3,
+		"identity": map[string]any{
+			"suite": "api", "file_path": "tests/ignore_iso.spec.ts", "test_title": "cache then charge",
+		},
+		"enforcement_mode": "soft_fail",
+		"reason_summary":   "Cache + charge failure under ignore prefix",
+		"failure": map[string]any{
+			"error_type":    "ExpectError",
+			"error_message": "ExpectError: charge failed",
+			"stack_trace":   "    at get (/repo/src/cache/client.ts:12:4)\n    at charge (/repo/src/payments/charge.ts:40:8)",
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create specIgnore failed (%d): %s", resp.StatusCode, string(body))
+	}
+
+	// CLEAR both custom rules on repoA3 (explicit empty [] with drift_blocks_ci=true).
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPut, "/api/v1/repos/"+repoA3.String()+"/policy", keyA, map[string]any{
+		"drift_blocks_ci":                   true,
+		"fingerprint_message_scrubbers":     []map[string]any{},
+		"fingerprint_ignore_frame_prefixes": []string{},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear repoA3 rules failed (%d): %s", resp.StatusCode, string(body))
+	}
+
+	// Verify #9 (BOTH tenant_alice & tenant_bob match!), #10 (manual tenant_carol matches!), and original [cache+charge] matches!
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/ingest/runs", keyA, map[string]any{
+		"repo_id": repoA3, "run_type": "ci", "branch": "main", "commit_sha": "2223334445556667778889990001112223334445",
+		"observations": []map[string]any{
+			{
+				"suite": "api", "file_path": "tests/split.spec.ts", "test_title": "multi tenant",
+				"raw_outcome": "failed", "error_type": "ExpectError",
+				"error_message": "ExpectError: failure for tenant_alice",
+				"stack_trace":   "    at run (/repo/tests/split.spec.ts:10:2)",
+			},
+			{
+				"suite": "api", "file_path": "tests/split.spec.ts", "test_title": "multi tenant",
+				"raw_outcome": "failed", "error_type": "ExpectError",
+				"error_message": "ExpectError: failure for tenant_bob",
+				"stack_trace":   "    at run (/repo/tests/split.spec.ts:10:2)",
+			},
+			{
+				"suite": "api", "file_path": "tests/manual_custom.spec.ts", "test_title": "manual custom",
+				"raw_outcome": "failed", "error_type": "ExpectError",
+				"error_message": "ExpectError: failure for tenant_carol",
+				"stack_trace":   "    at run (/repo/tests/manual_custom.spec.ts:10:2)",
+			},
+			{
+				"suite": "api", "file_path": "tests/ignore_iso.spec.ts", "test_title": "cache then charge",
+				"raw_outcome": "failed", "error_type": "ExpectError",
+				"error_message": "ExpectError: charge failed",
+				"stack_trace":   "    at get (/repo/src/cache/client.ts:12:4)\n    at charge (/repo/src/payments/charge.ts:40:8)",
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("post-clear valid ingest failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var postClearValid quarantine.IngestRunResponse
+	if err := json.Unmarshal(body, &postClearValid); err != nil {
+		t.Fatalf("decode postClearValid: %v", err)
+	}
+	if postClearValid.CIVerdict != quarantine.VerdictPass || postClearValid.Summary.QuarantinedKnown != 4 {
+		t.Fatalf("expected all 4 post-clear known failures (alice, bob, carol, cache+charge) to stay QUARANTINED_KNOWN/pass, got verdict=%s summary=%+v", postClearValid.CIVerdict, postClearValid.Summary)
+	}
+
+	// Verify #12: after removing ignore_frame_prefixes=["src/cache/"], a DISTINCT failure with ONLY
+	// `src/payments/charge.ts#charge` MUST NOT match the obsolete custom-rule signature -> DRIFT & fail!
+	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/ingest/runs", keyA, map[string]any{
+		"repo_id": repoA3, "run_type": "ci", "branch": "main", "commit_sha": "3334445556667778889990001112223334445556",
+		"observations": []map[string]any{{
+			"suite": "api", "file_path": "tests/ignore_iso.spec.ts", "test_title": "cache then charge",
+			"raw_outcome": "failed", "error_type": "ExpectError",
+			"error_message": "ExpectError: charge failed",
+			"stack_trace":   "    at charge (/repo/src/payments/charge.ts:40:8)",
+		}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("post-clear distinct stack ingest failed (%d): %s", resp.StatusCode, string(body))
+	}
+	var obsoleteCheck quarantine.IngestRunResponse
+	if err := json.Unmarshal(body, &obsoleteCheck); err != nil {
+		t.Fatalf("decode obsoleteCheck: %v", err)
+	}
+	if obsoleteCheck.CIVerdict != quarantine.VerdictFail || obsoleteCheck.Summary.QuarantinedDrift != 1 {
+		t.Fatalf("expected obsolete custom-rule ignore signature NOT to mask distinct charge-only stack (QUARANTINED_DRIFT/fail), got verdict=%s summary=%+v", obsoleteCheck.CIVerdict, obsoleteCheck.Summary)
+	}
+
+	// 10. Multi-byte UTF-8 truncation regression (SQLSTATE 22021): >512-byte multi-byte error message
 	// MUST persist cleanly into PostgreSQL TEXT columns without invalid UTF-8 sequence errors.
 	utf8Msg := "ExpectError: " + strings.Repeat("→", 400) + " cust_88888"
 	resp, body = doCustomJSONRequest(t, srv.URL, http.MethodPost, "/api/v1/quarantines", keyA, map[string]any{
@@ -737,6 +911,8 @@ func TestSlice9A_OwnershipResolution_WithGitHubPathPrefixes(t *testing.T) {
 				"encoding": "base64",
 				"content":  base64.StdEncoding.EncodeToString([]byte(content)),
 			})
+		case "/repos/acme/playwright-web/contents/tests/checkout/pay.spec.ts":
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "file"})
 		case "/repos/acme/playwright-web/commits":
 			if r.URL.Query().Get("path") == "tests/checkout/pay.spec.ts" {
 				_ = json.NewEncoder(w).Encode([]map[string]any{
@@ -749,6 +925,8 @@ func TestSlice9A_OwnershipResolution_WithGitHubPathPrefixes(t *testing.T) {
 			"/repos/acme/blame-web/contents/CODEOWNERS",
 			"/repos/acme/blame-web/contents/docs/CODEOWNERS":
 			w.WriteHeader(http.StatusNotFound)
+		case "/repos/acme/blame-web/contents/apps/web/e2e/login.spec.ts":
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "file"})
 		case "/repos/acme/blame-web/commits":
 			if r.URL.Query().Get("path") == "apps/web/e2e/login.spec.ts" {
 				_ = json.NewEncoder(w).Encode([]map[string]any{

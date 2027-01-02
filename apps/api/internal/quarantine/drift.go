@@ -572,79 +572,51 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 		}
 
 		// Attach observed failure signature when resolving via append_signature.
-		// If declarative fingerprint rules were updated after this drift incident opened,
-		// recompute the active-rule signature from raw test_run_results (or normalized fallback)
-		// so future runs match immediately and legacy hashes are never mis-stamped with newRev.
+		// Always recompute the active-rule signature from raw test_run_results (including when
+		// rules were cleared back to empty defaults) so future runs match immediately under the
+		// active rules and replayable raw_evidence is persisted for subsequent rule migrations.
 		if in.Action == DriftActionAppendSignature {
 			stackBytes := inc.ObservedStackAnchor
 			if len(stackBytes) == 0 {
 				stackBytes = []byte("[]")
 			}
 			activeRev := resolvedPolicy.Effective.FingerprintRulesRevision
-			if activeRev == "" {
-				if _, err := q.UpsertFailureSignature(ctx, sqlcdb.UpsertFailureSignatureParams{
-					OrgID:              tc.OrgID,
-					QuarantineRecordID: rec.ID,
-					StructuralHash:     inc.ObservedHash,
-					ErrorType:          inc.ObservedErrorType,
-					NormalizedMessage:  inc.ObservedNormalizedMessage,
-					StackAnchor:        stackBytes,
-					FailedLocator:      inc.ObservedFailedLocator,
-					IsPrimary:          false,
-					RulesRevision:      "",
-				}); err != nil {
-					return err
+			compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
+			activeAttached := false
+			if rawRow, rErr := q.GetTestRunResultForDrift(ctx, sqlcdb.GetTestRunResultForDriftParams{
+				OrgID: tc.OrgID,
+				ID:    inc.TriggerResultID,
+			}); rErr == nil {
+				rawInput := fingerprint.FailureInput{
+					ErrorType:     rawRow.ErrorType,
+					ErrorMessage:  rawRow.ErrorMessage,
+					StackTrace:    rawRow.StackTrace,
+					FailedLocator: rawRow.FailedLocator,
 				}
-			} else {
-				compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
-				activeAttached := false
-				if rawRow, rErr := q.GetTestRunResultForDrift(ctx, sqlcdb.GetTestRunResultForDriftParams{
-					OrgID: tc.OrgID,
-					ID:    inc.TriggerResultID,
-				}); rErr == nil {
-					rawInput := fingerprint.FailureInput{
-						ErrorType:     rawRow.ErrorType,
-						ErrorMessage:  rawRow.ErrorMessage,
-						StackTrace:    rawRow.StackTrace,
-						FailedLocator: rawRow.FailedLocator,
+				if hasFailureSignal(rawInput) {
+					activeFP := fingerprint.ComputeStage1WithCompiled(rawInput, compiledFP)
+					if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, activeFP, false, activeRev, &rawInput); err != nil {
+						return err
 					}
-					if hasFailureSignal(rawInput) {
-						activeFP := fingerprint.ComputeStage1WithCompiled(rawInput, compiledFP)
-						if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, activeFP, false, activeRev); err != nil {
-							return err
-						}
-						activeAttached = true
-						// Also retain the incident's original observed_hash without mis-stamping activeRev
-						// when it differs from the recomputed active-rule hash.
-						if activeFP.StructuralHash != inc.ObservedHash {
-							if _, err := q.UpsertFailureSignature(ctx, sqlcdb.UpsertFailureSignatureParams{
-								OrgID:              tc.OrgID,
-								QuarantineRecordID: rec.ID,
-								StructuralHash:     inc.ObservedHash,
-								ErrorType:          inc.ObservedErrorType,
-								NormalizedMessage:  inc.ObservedNormalizedMessage,
-								StackAnchor:        stackBytes,
-								FailedLocator:      inc.ObservedFailedLocator,
-								IsPrimary:          false,
-								RulesRevision:      "",
-							}); err != nil {
-								return err
-							}
-						}
-					}
-				} else if !errors.Is(rErr, pgx.ErrNoRows) {
-					return rErr
+					activeAttached = true
 				}
-				if !activeAttached {
+			} else if !errors.Is(rErr, pgx.ErrNoRows) {
+				return rErr
+			}
+			if !activeAttached {
+				if !compiledFP.IsEmpty() {
 					var anchor []string
 					_ = json.Unmarshal(stackBytes, &anchor)
 					if migrated, changed := fingerprint.MigrateNormalizedSignature(
 						inc.ObservedErrorType, inc.ObservedNormalizedMessage, anchor, inc.ObservedFailedLocator, compiledFP,
 					); changed {
-						if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, migrated, false, activeRev); err != nil {
+						if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, migrated, false, activeRev, nil); err != nil {
 							return err
 						}
+						activeAttached = true
 					}
+				}
+				if !activeAttached {
 					if _, err := q.UpsertFailureSignature(ctx, sqlcdb.UpsertFailureSignatureParams{
 						OrgID:              tc.OrgID,
 						QuarantineRecordID: rec.ID,
@@ -654,7 +626,8 @@ func (s *Service) ResolveDriftIncident(ctx context.Context, in ResolveDriftIncid
 						StackAnchor:        stackBytes,
 						FailedLocator:      inc.ObservedFailedLocator,
 						IsPrimary:          false,
-						RulesRevision:      "",
+						RulesRevision:      activeRev,
+						RawEvidence:        nil,
 					}); err != nil {
 						return err
 					}

@@ -1279,7 +1279,7 @@ func migrateRenamesTx(
 				if err != nil {
 					return MigrateRenamesResult{}, err
 				}
-				if _, err := q.UpsertFailureSignature(ctx, sqlcdb.UpsertFailureSignatureParams{
+				aliasRow, err := q.UpsertFailureSignature(ctx, sqlcdb.UpsertFailureSignatureParams{
 					OrgID:              tc.OrgID,
 					QuarantineRecordID: activeRec.ID,
 					StructuralHash:     newHash,
@@ -1289,8 +1289,22 @@ func migrateRenamesTx(
 					FailedLocator:      sig.FailedLocator,
 					IsPrimary:          false,
 					RulesRevision:      sig.RulesRevision,
-				}); err != nil {
+					RawEvidence:        sig.RawEvidence,
+				})
+				if err != nil {
 					return MigrateRenamesResult{}, err
+				}
+				for _, rev := range sig.ValidRevisions {
+					if rev == sig.RulesRevision {
+						continue
+					}
+					if err := q.AddFailureSignatureValidRevision(ctx, sqlcdb.AddFailureSignatureValidRevisionParams{
+						OrgID:   tc.OrgID,
+						ID:      aliasRow.ID,
+						Column3: rev,
+					}); err != nil {
+						return MigrateRenamesResult{}, err
+					}
 				}
 			}
 		} else if !errors.Is(activeErr, pgx.ErrNoRows) {

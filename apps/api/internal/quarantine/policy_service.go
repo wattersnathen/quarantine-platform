@@ -772,63 +772,80 @@ func migrateRepoActiveSignaturesTx(
 			existingHashes[sig.StructuralHash] = struct{}{}
 		}
 
+		const maxDistinctRawResultsPerSignature = 100
 		recordAdded := 0
 		for _, sig := range sigs {
-			// Pass A: Recompute exact fingerprint from latest raw test_run_results matching this stored hash.
-			rawFound := false
-			var rawInput fingerprint.FailureInput
+			// Pass A: Recompute exact fingerprints from ALL distinct recent raw test_run_results
+			// matching this stored hash AND from any stored replayable raw_evidence on the signature
+			// (covering both multi-failure scrubber splits when rules are cleared and manual
+			// quarantines that have zero test_run_results rows).
+			rawInputs := make([]fingerprint.FailureInput, 0, 4)
+			if evIn, ok := decodeRawEvidenceJSON(sig.RawEvidence); ok {
+				rawInputs = append(rawInputs, evIn)
+			}
 			hashParam := pgtype.Text{String: sig.StructuralHash, Valid: true}
 			if specLocked.VariantKey == "*" {
-				if rawRow, rErr := q.GetLatestResultByWildcardSpecAndHash(ctx, sqlcdb.GetLatestResultByWildcardSpecAndHashParams{
+				rawRows, rErr := q.ListDistinctRecentResultsByWildcardSpecAndHash(ctx, sqlcdb.ListDistinctRecentResultsByWildcardSpecAndHashParams{
 					OrgID:          tc.OrgID,
 					RepoID:         repoRow.ID,
 					Suite:          specLocked.Suite,
 					FilePath:       specLocked.FilePath,
 					CanonicalName:  specLocked.CanonicalName,
 					StructuralHash: hashParam,
-				}); rErr == nil {
-					rawFound = true
-					rawInput = fingerprint.FailureInput{
+					Limit:          maxDistinctRawResultsPerSignature,
+				})
+				if rErr != nil {
+					return rErr
+				}
+				for _, rawRow := range rawRows {
+					rawInputs = append(rawInputs, fingerprint.FailureInput{
 						ErrorType:     rawRow.ErrorType,
 						ErrorMessage:  rawRow.ErrorMessage,
 						StackTrace:    rawRow.StackTrace,
 						FailedLocator: rawRow.FailedLocator,
-					}
-				} else if !errors.Is(rErr, pgx.ErrNoRows) {
-					return rErr
+					})
 				}
 			} else {
-				if rawRow, rErr := q.GetLatestResultBySpecAndHash(ctx, sqlcdb.GetLatestResultBySpecAndHashParams{
+				rawRows, rErr := q.ListDistinctRecentResultsBySpecAndHash(ctx, sqlcdb.ListDistinctRecentResultsBySpecAndHashParams{
 					OrgID:          tc.OrgID,
 					TestSpecID:     specLocked.ID,
 					StructuralHash: hashParam,
-				}); rErr == nil {
-					rawFound = true
-					rawInput = fingerprint.FailureInput{
+					Limit:          maxDistinctRawResultsPerSignature,
+				})
+				if rErr != nil {
+					return rErr
+				}
+				for _, rawRow := range rawRows {
+					rawInputs = append(rawInputs, fingerprint.FailureInput{
 						ErrorType:     rawRow.ErrorType,
 						ErrorMessage:  rawRow.ErrorMessage,
 						StackTrace:    rawRow.StackTrace,
 						FailedLocator: rawRow.FailedLocator,
-					}
-				} else if !errors.Is(rErr, pgx.ErrNoRows) {
-					return rErr
+					})
 				}
 			}
 
-			if rawFound {
-				recomputed := fingerprint.ComputeStage1WithCompiled(rawInput, compiledNew)
-				if _, exists := existingHashes[recomputed.StructuralHash]; !exists {
-					if _, err := insertSignatureTx(ctx, q, tc.OrgID, recLocked.ID, recomputed, false, newRev); err != nil {
-						return err
-					}
+			rawFound := len(rawInputs) > 0
+			for i := range rawInputs {
+				rawIn := rawInputs[i]
+				if !hasFailureSignal(rawIn) {
+					continue
+				}
+				recomputed := fingerprint.ComputeStage1WithCompiled(rawIn, compiledNew)
+				_, existedBefore := existingHashes[recomputed.StructuralHash]
+				// Always upsert so valid_revisions records newRev even when the hash is unchanged.
+				if _, err := insertSignatureTx(ctx, q, tc.OrgID, recLocked.ID, recomputed, false, newRev, &rawIn); err != nil {
+					return err
+				}
+				if !existedBefore {
 					existingHashes[recomputed.StructuralHash] = struct{}{}
 					recordAdded++
 				}
 			}
 
 			// Pass B: Apply new declarative RE2/ignore rules directly to stored normalized signature
-			// ONLY when raw test_run_results evidence is unavailable (e.g. manually quarantined specs),
-			// preventing synthetic hybrid hashes when Pass A already recomputed from raw evidence.
+			// ONLY when raw test_run_results and raw_evidence are both unavailable (e.g. legacy pre-9A
+			// manual quarantines), preventing synthetic hybrid hashes when Pass A already recomputed.
 			if !rawFound && !compiledNew.IsEmpty() {
 				var anchor []string
 				if len(sig.StackAnchor) > 0 {
@@ -837,12 +854,22 @@ func migrateRepoActiveSignaturesTx(
 				if migrated, changed := fingerprint.MigrateNormalizedSignature(
 					sig.ErrorType, sig.NormalizedMessage, anchor, sig.FailedLocator, compiledNew,
 				); changed {
-					if _, exists := existingHashes[migrated.StructuralHash]; !exists {
-						if _, err := insertSignatureTx(ctx, q, tc.OrgID, recLocked.ID, migrated, false, newRev); err != nil {
-							return err
-						}
+					_, existedBefore := existingHashes[migrated.StructuralHash]
+					if _, err := insertSignatureTx(ctx, q, tc.OrgID, recLocked.ID, migrated, false, newRev, nil); err != nil {
+						return err
+					}
+					if !existedBefore {
 						existingHashes[migrated.StructuralHash] = struct{}{}
 						recordAdded++
+					}
+				} else {
+					// Hash is unchanged under newRev; mark this existing signature valid under newRev too.
+					if err := q.AddFailureSignatureValidRevision(ctx, sqlcdb.AddFailureSignatureValidRevisionParams{
+						OrgID:   tc.OrgID,
+						ID:      sig.ID,
+						Column3: newRev,
+					}); err != nil {
+						return err
 					}
 				}
 			}

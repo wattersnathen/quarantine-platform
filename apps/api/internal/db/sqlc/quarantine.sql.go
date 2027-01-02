@@ -13,6 +13,25 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const addFailureSignatureValidRevision = `-- name: AddFailureSignatureValidRevision :exec
+UPDATE failure_signatures
+SET valid_revisions = array_append(valid_revisions, $3::text)
+WHERE org_id = $1
+  AND id = $2
+  AND NOT ($3::text = ANY(valid_revisions))
+`
+
+type AddFailureSignatureValidRevisionParams struct {
+	OrgID   uuid.UUID `json:"org_id"`
+	ID      uuid.UUID `json:"id"`
+	Column3 string    `json:"column_3"`
+}
+
+func (q *Queries) AddFailureSignatureValidRevision(ctx context.Context, arg AddFailureSignatureValidRevisionParams) error {
+	_, err := q.db.Exec(ctx, addFailureSignatureValidRevision, arg.OrgID, arg.ID, arg.Column3)
+	return err
+}
+
 const countActiveQuarantinesByRepo = `-- name: CountActiveQuarantinesByRepo :one
 SELECT COUNT(*)::int
 FROM quarantine_records qr
@@ -326,91 +345,6 @@ func (q *Queries) GetActiveQuarantineBySpecID(ctx context.Context, arg GetActive
 		&i.RevertedByUser,
 		&i.RevertedAt,
 		&i.RevertReason,
-	)
-	return i, err
-}
-
-const getLatestResultBySpecAndHash = `-- name: GetLatestResultBySpecAndHash :one
-SELECT error_type, error_message, stack_trace, failed_locator
-FROM test_run_results
-WHERE org_id = $1
-  AND test_spec_id = $2
-  AND structural_hash = $3
-ORDER BY created_at DESC
-LIMIT 1
-`
-
-type GetLatestResultBySpecAndHashParams struct {
-	OrgID          uuid.UUID   `json:"org_id"`
-	TestSpecID     uuid.UUID   `json:"test_spec_id"`
-	StructuralHash pgtype.Text `json:"structural_hash"`
-}
-
-type GetLatestResultBySpecAndHashRow struct {
-	ErrorType     string `json:"error_type"`
-	ErrorMessage  string `json:"error_message"`
-	StackTrace    string `json:"stack_trace"`
-	FailedLocator string `json:"failed_locator"`
-}
-
-func (q *Queries) GetLatestResultBySpecAndHash(ctx context.Context, arg GetLatestResultBySpecAndHashParams) (GetLatestResultBySpecAndHashRow, error) {
-	row := q.db.QueryRow(ctx, getLatestResultBySpecAndHash, arg.OrgID, arg.TestSpecID, arg.StructuralHash)
-	var i GetLatestResultBySpecAndHashRow
-	err := row.Scan(
-		&i.ErrorType,
-		&i.ErrorMessage,
-		&i.StackTrace,
-		&i.FailedLocator,
-	)
-	return i, err
-}
-
-const getLatestResultByWildcardSpecAndHash = `-- name: GetLatestResultByWildcardSpecAndHash :one
-SELECT trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator
-FROM test_run_results trr
-JOIN test_specs ts
-  ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
-WHERE trr.org_id = $1
-  AND ts.repo_id = $2
-  AND ts.suite = $3
-  AND ts.file_path = $4
-  AND ts.canonical_name = $5
-  AND trr.structural_hash = $6
-ORDER BY trr.created_at DESC
-LIMIT 1
-`
-
-type GetLatestResultByWildcardSpecAndHashParams struct {
-	OrgID          uuid.UUID   `json:"org_id"`
-	RepoID         uuid.UUID   `json:"repo_id"`
-	Suite          string      `json:"suite"`
-	FilePath       string      `json:"file_path"`
-	CanonicalName  string      `json:"canonical_name"`
-	StructuralHash pgtype.Text `json:"structural_hash"`
-}
-
-type GetLatestResultByWildcardSpecAndHashRow struct {
-	ErrorType     string `json:"error_type"`
-	ErrorMessage  string `json:"error_message"`
-	StackTrace    string `json:"stack_trace"`
-	FailedLocator string `json:"failed_locator"`
-}
-
-func (q *Queries) GetLatestResultByWildcardSpecAndHash(ctx context.Context, arg GetLatestResultByWildcardSpecAndHashParams) (GetLatestResultByWildcardSpecAndHashRow, error) {
-	row := q.db.QueryRow(ctx, getLatestResultByWildcardSpecAndHash,
-		arg.OrgID,
-		arg.RepoID,
-		arg.Suite,
-		arg.FilePath,
-		arg.CanonicalName,
-		arg.StructuralHash,
-	)
-	var i GetLatestResultByWildcardSpecAndHashRow
-	err := row.Scan(
-		&i.ErrorType,
-		&i.ErrorMessage,
-		&i.StackTrace,
-		&i.FailedLocator,
 	)
 	return i, err
 }
@@ -913,6 +847,36 @@ func (q *Queries) HasMatchingFailureSignature(ctx context.Context, arg HasMatchi
 	return matched, err
 }
 
+const hasMatchingFailureSignatureForRevision = `-- name: HasMatchingFailureSignatureForRevision :one
+SELECT EXISTS (
+    SELECT 1
+    FROM failure_signatures
+    WHERE org_id = $1
+      AND quarantine_record_id = $2
+      AND structural_hash = $3
+      AND $4::text = ANY(valid_revisions)
+)::boolean AS matched
+`
+
+type HasMatchingFailureSignatureForRevisionParams struct {
+	OrgID              uuid.UUID `json:"org_id"`
+	QuarantineRecordID uuid.UUID `json:"quarantine_record_id"`
+	StructuralHash     string    `json:"structural_hash"`
+	Column4            string    `json:"column_4"`
+}
+
+func (q *Queries) HasMatchingFailureSignatureForRevision(ctx context.Context, arg HasMatchingFailureSignatureForRevisionParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasMatchingFailureSignatureForRevision,
+		arg.OrgID,
+		arg.QuarantineRecordID,
+		arg.StructuralHash,
+		arg.Column4,
+	)
+	var matched bool
+	err := row.Scan(&matched)
+	return matched, err
+}
+
 const hasMatchingLegacyFailureSignature = `-- name: HasMatchingLegacyFailureSignature :one
 SELECT EXISTS (
     SELECT 1
@@ -920,7 +884,7 @@ SELECT EXISTS (
     WHERE org_id = $1
       AND quarantine_record_id = $2
       AND structural_hash = $3
-      AND rules_revision = ''
+      AND '' = ANY(valid_revisions)
 )::boolean AS matched
 `
 
@@ -1116,6 +1080,143 @@ func (q *Queries) ListActiveQuarantineSpecsForRepoOrdered(ctx context.Context, a
 	return items, nil
 }
 
+const listDistinctRecentResultsBySpecAndHash = `-- name: ListDistinctRecentResultsBySpecAndHash :many
+SELECT error_type, error_message, stack_trace, failed_locator
+FROM (
+    SELECT DISTINCT ON (error_type, error_message, stack_trace, failed_locator)
+        error_type,
+        error_message,
+        stack_trace,
+        failed_locator,
+        created_at
+    FROM test_run_results
+    WHERE org_id = $1
+      AND test_spec_id = $2
+      AND structural_hash = $3
+    ORDER BY error_type, error_message, stack_trace, failed_locator, created_at DESC
+) sub
+ORDER BY created_at DESC
+LIMIT $4
+`
+
+type ListDistinctRecentResultsBySpecAndHashParams struct {
+	OrgID          uuid.UUID   `json:"org_id"`
+	TestSpecID     uuid.UUID   `json:"test_spec_id"`
+	StructuralHash pgtype.Text `json:"structural_hash"`
+	Limit          int32       `json:"limit"`
+}
+
+type ListDistinctRecentResultsBySpecAndHashRow struct {
+	ErrorType     string `json:"error_type"`
+	ErrorMessage  string `json:"error_message"`
+	StackTrace    string `json:"stack_trace"`
+	FailedLocator string `json:"failed_locator"`
+}
+
+func (q *Queries) ListDistinctRecentResultsBySpecAndHash(ctx context.Context, arg ListDistinctRecentResultsBySpecAndHashParams) ([]ListDistinctRecentResultsBySpecAndHashRow, error) {
+	rows, err := q.db.Query(ctx, listDistinctRecentResultsBySpecAndHash,
+		arg.OrgID,
+		arg.TestSpecID,
+		arg.StructuralHash,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDistinctRecentResultsBySpecAndHashRow{}
+	for rows.Next() {
+		var i ListDistinctRecentResultsBySpecAndHashRow
+		if err := rows.Scan(
+			&i.ErrorType,
+			&i.ErrorMessage,
+			&i.StackTrace,
+			&i.FailedLocator,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDistinctRecentResultsByWildcardSpecAndHash = `-- name: ListDistinctRecentResultsByWildcardSpecAndHash :many
+SELECT error_type, error_message, stack_trace, failed_locator
+FROM (
+    SELECT DISTINCT ON (trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator)
+        trr.error_type,
+        trr.error_message,
+        trr.stack_trace,
+        trr.failed_locator,
+        trr.created_at
+    FROM test_run_results trr
+    JOIN test_specs ts
+      ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
+    WHERE trr.org_id = $1
+      AND ts.repo_id = $2
+      AND ts.suite = $3
+      AND ts.file_path = $4
+      AND ts.canonical_name = $5
+      AND trr.structural_hash = $6
+    ORDER BY trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator, trr.created_at DESC
+) sub
+ORDER BY created_at DESC
+LIMIT $7
+`
+
+type ListDistinctRecentResultsByWildcardSpecAndHashParams struct {
+	OrgID          uuid.UUID   `json:"org_id"`
+	RepoID         uuid.UUID   `json:"repo_id"`
+	Suite          string      `json:"suite"`
+	FilePath       string      `json:"file_path"`
+	CanonicalName  string      `json:"canonical_name"`
+	StructuralHash pgtype.Text `json:"structural_hash"`
+	Limit          int32       `json:"limit"`
+}
+
+type ListDistinctRecentResultsByWildcardSpecAndHashRow struct {
+	ErrorType     string `json:"error_type"`
+	ErrorMessage  string `json:"error_message"`
+	StackTrace    string `json:"stack_trace"`
+	FailedLocator string `json:"failed_locator"`
+}
+
+func (q *Queries) ListDistinctRecentResultsByWildcardSpecAndHash(ctx context.Context, arg ListDistinctRecentResultsByWildcardSpecAndHashParams) ([]ListDistinctRecentResultsByWildcardSpecAndHashRow, error) {
+	rows, err := q.db.Query(ctx, listDistinctRecentResultsByWildcardSpecAndHash,
+		arg.OrgID,
+		arg.RepoID,
+		arg.Suite,
+		arg.FilePath,
+		arg.CanonicalName,
+		arg.StructuralHash,
+		arg.Limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDistinctRecentResultsByWildcardSpecAndHashRow{}
+	for rows.Next() {
+		var i ListDistinctRecentResultsByWildcardSpecAndHashRow
+		if err := rows.Scan(
+			&i.ErrorType,
+			&i.ErrorMessage,
+			&i.StackTrace,
+			&i.FailedLocator,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDomainEventsByAggregate = `-- name: ListDomainEventsByAggregate :many
 SELECT seq, org_id, event_id, event_type, aggregate_id, actor_id, actor_type, payload, occurred_at
 FROM domain_events
@@ -1161,7 +1262,7 @@ func (q *Queries) ListDomainEventsByAggregate(ctx context.Context, arg ListDomai
 }
 
 const listFailureSignaturesByRecord = `-- name: ListFailureSignaturesByRecord :many
-SELECT id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, created_at
+SELECT id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, valid_revisions, raw_evidence, created_at
 FROM failure_signatures
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY is_primary DESC, created_at ASC
@@ -1183,6 +1284,8 @@ type ListFailureSignaturesByRecordRow struct {
 	FailedLocator      string    `json:"failed_locator"`
 	IsPrimary          bool      `json:"is_primary"`
 	RulesRevision      string    `json:"rules_revision"`
+	ValidRevisions     []string  `json:"valid_revisions"`
+	RawEvidence        []byte    `json:"raw_evidence"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 
@@ -1206,6 +1309,8 @@ func (q *Queries) ListFailureSignaturesByRecord(ctx context.Context, arg ListFai
 			&i.FailedLocator,
 			&i.IsPrimary,
 			&i.RulesRevision,
+			&i.ValidRevisions,
+			&i.RawEvidence,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -2432,12 +2537,19 @@ INSERT INTO failure_signatures (
     stack_anchor,
     failed_locator,
     is_primary,
-    rules_revision
+    rules_revision,
+    valid_revisions,
+    raw_evidence
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ARRAY[$9::text], $10)
 ON CONFLICT (org_id, quarantine_record_id, structural_hash) DO UPDATE
-SET is_primary = failure_signatures.is_primary OR EXCLUDED.is_primary
-RETURNING id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, created_at
+SET is_primary = failure_signatures.is_primary OR EXCLUDED.is_primary,
+    valid_revisions = CASE
+        WHEN $9::text = ANY(failure_signatures.valid_revisions) THEN failure_signatures.valid_revisions
+        ELSE array_append(failure_signatures.valid_revisions, $9::text)
+    END,
+    raw_evidence = COALESCE(failure_signatures.raw_evidence, EXCLUDED.raw_evidence)
+RETURNING id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, valid_revisions, raw_evidence, created_at
 `
 
 type UpsertFailureSignatureParams struct {
@@ -2450,6 +2562,7 @@ type UpsertFailureSignatureParams struct {
 	FailedLocator      string    `json:"failed_locator"`
 	IsPrimary          bool      `json:"is_primary"`
 	RulesRevision      string    `json:"rules_revision"`
+	RawEvidence        []byte    `json:"raw_evidence"`
 }
 
 type UpsertFailureSignatureRow struct {
@@ -2463,6 +2576,8 @@ type UpsertFailureSignatureRow struct {
 	FailedLocator      string    `json:"failed_locator"`
 	IsPrimary          bool      `json:"is_primary"`
 	RulesRevision      string    `json:"rules_revision"`
+	ValidRevisions     []string  `json:"valid_revisions"`
+	RawEvidence        []byte    `json:"raw_evidence"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 
@@ -2477,6 +2592,7 @@ func (q *Queries) UpsertFailureSignature(ctx context.Context, arg UpsertFailureS
 		arg.FailedLocator,
 		arg.IsPrimary,
 		arg.RulesRevision,
+		arg.RawEvidence,
 	)
 	var i UpsertFailureSignatureRow
 	err := row.Scan(
@@ -2490,6 +2606,8 @@ func (q *Queries) UpsertFailureSignature(ctx context.Context, arg UpsertFailureS
 		&i.FailedLocator,
 		&i.IsPrimary,
 		&i.RulesRevision,
+		&i.ValidRevisions,
+		&i.RawEvidence,
 		&i.CreatedAt,
 	)
 	return i, err

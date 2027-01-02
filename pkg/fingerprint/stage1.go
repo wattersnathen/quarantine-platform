@@ -39,6 +39,7 @@ var (
 	generatedFrameworkIDRe = regexp.MustCompile(`(?i)\b(pw-id|react-select|radix|mui|headlessui)[-_][0-9a-z_-]{2,}\b`)
 	dynamicNumericIDRe     = regexp.MustCompile(`(?i)\b(item|row|node|user|order|session)[-_][0-9a-z]*\d[0-9a-z]*\b`)
 	goroutineIDRe          = regexp.MustCompile(`\bgoroutine\s+\d+\b`)
+	rustMsgFileLineColRe   = regexp.MustCompile(`(\.rs):\d+:\d+`)
 	durationRe             = regexp.MustCompile(`\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|m|min)\b`)
 	bareNumRe              = regexp.MustCompile(`\b\d+(?:\.\d+)?\b`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
@@ -162,6 +163,171 @@ func ComputeStage1WithCompiled(in FailureInput, compiled CompiledStage1Options) 
 	}
 }
 
+// ComputeStage1LegacyGoCompat computes the exact pre-Slice-9A Stage 1 fingerprint for Go
+// failures so existing pre-9A active Go quarantines (stored under rules_revision = ”)
+// continue matching QUARANTINED_KNOWN across deployment without spurious DRIFT_DETECTED alerts.
+// Returns (fp, true) only when the failure carries Go signals (.go: frames or goroutine/panic text).
+func ComputeStage1LegacyGoCompat(in FailureInput) (Stage1Fingerprint, bool) {
+	cleanMsg := stripANSI(in.ErrorMessage)
+	cleanStack := stripANSI(in.StackTrace)
+	if !strings.Contains(cleanMsg, ".go:") &&
+		!strings.Contains(cleanStack, ".go:") &&
+		!strings.Contains(cleanMsg, "goroutine ") &&
+		!strings.Contains(cleanStack, "goroutine ") &&
+		!goPanicPrefixRe.MatchString(cleanMsg) &&
+		!goPanicPrefixRe.MatchString(cleanStack) {
+		return Stage1Fingerprint{}, false
+	}
+
+	cleanLocator := stripANSI(in.FailedLocator)
+	errType := strings.TrimSpace(in.ErrorType)
+	if errType == "" {
+		errType = inferLegacyErrorType(cleanMsg, cleanStack)
+	}
+	if cleanLocator == "" {
+		cleanLocator = extractLocator(cleanMsg)
+		if cleanLocator == "" {
+			cleanLocator = extractLocator(cleanStack)
+		}
+	}
+	normLocator := normalizeLocator(cleanLocator)
+	normMsg := normalizeLegacyMessage(cleanMsg)
+	stackAnchor := normalizeLegacyStackAnchor(cleanStack, maxStackFrames)
+	return Stage1Fingerprint{
+		StructuralHash:    ComputeStage1Hash(errType, normMsg, stackAnchor, normLocator),
+		ErrorType:         errType,
+		NormalizedMessage: normMsg,
+		StackAnchor:       stackAnchor,
+		FailedLocator:     normLocator,
+	}, true
+}
+
+func inferLegacyErrorType(msg, stack string) string {
+	if m := errTypePrefixRe.FindStringSubmatch(msg); len(m) == 2 {
+		return m[1]
+	}
+	if m := errTypePrefixRe.FindStringSubmatch(stack); len(m) == 2 {
+		return m[1]
+	}
+	if m := pyExceptionPrefixRe.FindStringSubmatch(msg); len(m) == 2 {
+		return m[1]
+	}
+	if m := pyExceptionPrefixRe.FindStringSubmatch(stack); len(m) == 2 {
+		return m[1]
+	}
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "timeout") && strings.Contains(lower, "exceeded"):
+		return "TimeoutError"
+	case strings.Contains(lower, "expect("):
+		return "ExpectError"
+	case msg != "":
+		return "Error"
+	default:
+		return "UnknownError"
+	}
+}
+
+func normalizeLegacyMessage(raw string) string {
+	s := strings.ReplaceAll(stripANSI(raw), "\x00", "")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = truncateUTF8(s, 2048)
+	if strings.Contains(s, ":") {
+		s = isoTimestampRe.ReplaceAllString(s, "<TIMESTAMP>")
+	}
+	if strings.Contains(s, "-") {
+		s = uuidRe.ReplaceAllString(s, "<UUID>")
+	}
+	if strings.Contains(s, ".") {
+		s = ipv4PortRe.ReplaceAllString(s, "<IP>")
+	}
+	// Strip volatile Rust `:line:col` from message text BEFORE hostPortRe runs so
+	// single-digit lines (`:9:9`) and multi-digit lines (`:10:9`), as well as raw manual
+	// Rust panic messages vs parsed pkg/report/rust messages, always hash identically.
+	if strings.Contains(s, ".rs:") {
+		s = rustMsgFileLineColRe.ReplaceAllString(s, "$1")
+	}
+	if strings.Contains(s, ":") {
+		s = hostPortRe.ReplaceAllString(s, "$1:<PORT>")
+		s = reactIDRe.ReplaceAllString(s, "<REACT_ID>")
+	}
+	if strings.Contains(s, "0x") || strings.Contains(s, "0X") {
+		s = hexAddrRe.ReplaceAllString(s, "<HEX>")
+	}
+	s = longHexRe.ReplaceAllString(s, "<HEX>")
+	if strings.ContainsAny(s, "-_") {
+		s = generatedFrameworkIDRe.ReplaceAllString(s, "$1-<ID>")
+		s = dynamicNumericIDRe.ReplaceAllString(s, "$1-<ID>")
+	}
+	if strings.ContainsAny(s, "0123456789") {
+		s = durationRe.ReplaceAllString(s, "<DURATION>")
+		s = bareNumRe.ReplaceAllString(s, "<NUM>")
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	return truncateUTF8(s, 512)
+}
+
+func normalizeLegacyStackAnchor(rawStack string, maxFrames int) []string {
+	lines := strings.Split(stripANSI(rawStack), "\n")
+	appFrames := make([]string, 0, maxFrames)
+	fallbackFrames := make([]string, 0, maxFrames)
+	legacyMarkers := []string{"/tests/", "/e2e/", "/src/", "/apps/", "/packages/", "/pkg/", "/spec/"}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var rawPath, fnName string
+		switch {
+		case jsStackWithFuncRe.MatchString(trimmed):
+			m := jsStackWithFuncRe.FindStringSubmatch(trimmed)
+			rawPath, fnName = strings.TrimSpace(m[2]), strings.TrimSpace(m[1])
+		case jsStackPathOnlyRe.MatchString(trimmed):
+			m := jsStackPathOnlyRe.FindStringSubmatch(trimmed)
+			rawPath = strings.TrimSpace(m[1])
+		case fileLineRe.MatchString(trimmed):
+			m := fileLineRe.FindStringSubmatch(trimmed)
+			rawPath = strings.TrimSpace(m[1])
+		default:
+			continue
+		}
+		isFW := isFrameworkFrame(rawPath)
+		p := strings.ReplaceAll(strings.TrimPrefix(strings.TrimSpace(rawPath), "file://"), "\\", "/")
+		for _, marker := range legacyMarkers {
+			if idx := strings.Index(p, marker); idx >= 0 {
+				p = p[idx+1:]
+				break
+			}
+		}
+		normPath := NormalizeFilePath(p)
+		if normPath == "" {
+			continue
+		}
+		frame := normPath
+		if fnName != "" {
+			frame = normPath + "#" + fnName
+		}
+		if isFW {
+			if len(fallbackFrames) < maxFrames {
+				fallbackFrames = append(fallbackFrames, frame)
+			}
+			continue
+		}
+		appFrames = append(appFrames, frame)
+		if len(appFrames) >= maxFrames {
+			break
+		}
+	}
+	if len(appFrames) > 0 {
+		return appFrames
+	}
+	return fallbackFrames
+}
+
 // ComputeStage1Hash computes the canonical SHA-256 structural hash from already-normalized
 // Stage 1 fingerprint components.
 func ComputeStage1Hash(errType, normMsg string, stackAnchor []string, normLocator string) string {
@@ -245,6 +411,12 @@ func normalizeMessageWithCompiled(raw string, compiled CompiledStage1Options) st
 	}
 	if strings.Contains(s, ".") {
 		s = ipv4PortRe.ReplaceAllString(s, "<IP>")
+	}
+	// Strip volatile Rust `:line:col` from message text BEFORE hostPortRe runs so
+	// single-digit lines (`:9:9`) and multi-digit lines (`:10:9`), as well as raw manual
+	// Rust panic messages vs parsed pkg/report/rust messages, always hash identically.
+	if strings.Contains(s, ".rs:") {
+		s = rustMsgFileLineColRe.ReplaceAllString(s, "$1")
 	}
 	if strings.Contains(s, ":") {
 		s = hostPortRe.ReplaceAllString(s, "$1:<PORT>")
