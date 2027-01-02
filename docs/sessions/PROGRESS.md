@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 8 — Production Readiness, Interactive GitHub Workflows & Ecosystem (**`8A`–`8C` Complete**, Phase 8 Checkpoint ADR 007 authored)
-- **Next Recommended Slice**: Plan Phase 9 (or live pilot / production deployment validation) after merging PR for `feature/8c-multi-runner-tier1-adapters`
+- **Active Phase**: Phase 8 — Production Readiness, Interactive GitHub Workflows & Ecosystem (**`8A`–`8C` Complete**, Phase 8 Checkpoint ADR 007 authored); **Phases 9–12 Enterprise Expansion Roadmap** drafted (`docs/roadmap/enterprise-expansion-phases-9-12.md`, pending ideation review)
+- **Next Recommended Slice**: Finalize `docs/roadmap/enterprise-expansion-phases-9-12.md`, then start **`9A` — Cross-Language Stage 1 Fingerprinting, Report Parsers (`RSpec`, `C# TRX`, `Rust`) & Ownership `path_prefixes`**
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`, `docs/adr/005-configurable-autonomy-telemetry-and-embedded-mcp-assistant.md`, `docs/adr/006-frontend-design-system-control-plane-and-triage-workbench.md`, `docs/adr/007-interactive-github-workflows-production-hardening-and-multi-runner-adapters.md`
 
 ---
@@ -53,9 +53,30 @@
 - [x] **`8B` — Production Container, CI/CD & Release Hardening**: Multi-stage non-root Dockerfiles for `apps/api` (`gcr.io/distroless/static-debian12:nonroot`, shipping `quarantine-api` + `quarantine-migrate`) and `apps/web` (`node:22.24.0-alpine` with Next.js `output: 'standalone'`), readiness/liveness probes (`/healthz`, `/readyz`, `/api/healthz`, `/api/readyz`) + graceful HTTP/River shutdown draining, advisory-locked migration runner CLI (`apps/api/cmd/migrate`), hardened `infra/docker-compose.prod.yml`, OpenAPI 3.1 contract validator (`pkg/api/openapi_test.go`), and SHA-pinned GitHub Actions CI/CD & multi-arch `qctl` release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/build-qctl-release.sh`).
 - [x] **`8C` — Multi-Runner Tier 1 Adapters + Phase 8 Checkpoint**: Native Tier 1 plugins for **Vitest** (`packages/vitest-reporter` — `@quarantine/vitest-reporter` with `QuarantineVitestRunner` exact per-file discovery skip, native `ctx.annotate` + `attachQuarantineArtifact` presigned S3 upload, muted `[QUARANTINED]` output, Invariants #6, #11, #23) and **Pytest** (`packages/pytest-quarantine` — zero-dep stdlib transport, `pytest11` auto-discovery, `pytest_collection_modifyitems` + `pytest_deselected` zero-native-skip discovery exclusion, `quarantine_attach` fixture, Invariants #6, #11, #23), Python/Vitest Stage 1 fingerprinting (`pkg/fingerprint/stage1.go`), OpenAPI `v0.20.0`, CI workflow & pinned Python deps, Invariant #28, and `docs/adr/007-interactive-github-workflows-production-hardening-and-multi-runner-adapters.md`.
 
+### Phase 9 — Multi-Language Ecosystem (`RSpec`, `Go`, `Rust`, `Java`, `C#`) (`docs/roadmap/enterprise-expansion-phases-9-12.md`)
+- [ ] **`9A` — Cross-Language Stage 1 Fingerprinting, Report Parsers & Ownership `path_prefixes`**: Add `rspec-json`, C#/.NET `trx`, and Rust `nextest`/`cargo-test-json` parsers in `pkg/report`, extend `pkg/fingerprint/stage1.go` for Ruby/RSpec, Go, Rust, Java, and C# stack/error normalization (preserving 100% hash parity for existing languages), and wire GitHub `path_prefixes` into `ResolveQuarantineOwnership`.
+- [ ] **`9B` — Universal `qctl` Discovery-Time `skip` Mode Across Languages**: Translate server-issued `/quarantine-manifest` into native runner exclusion flags (`go test -skip`, `cargo nextest -E`, `dotnet test --filter`, Maven/Gradle filters, RSpec ephemeral exclude hook) with zero cross-run state, exact `skipped_by_manifest` + `manifest_version` reporting, and 3s fail-open safety.
+- [ ] **`9C` — Selective Native Tier 1 Plugins, Registry Publishing & Phase 9 Checkpoint**: Evaluate/ship high-value native plugins (`rspec-quarantine` / JUnit 5), add automated npm/PyPI/`gha-action` publishing workflows, and author `docs/adr/008-multi-language-ecosystem-and-universal-skip.md`.
+
+### Phase 10 — Observability, Telemetry & Audit Logs (`docs/roadmap/enterprise-expansion-phases-9-12.md`)
+- [ ] **`10A` — Org-Wide Audit Log Explorer & Compliance Export**: Cursor-paginated, filterable `GET /api/v1/audit-events` + CSV/NDJSON export over `domain_events` (`FORCE RLS`), Audit Log UI, and optional async SIEM webhook / S3 NDJSON sink.
+- [ ] **`10B` — Full Platform Observability (RED Metrics, River, OTel Traces & Dashboards)**: Expand fail-closed low-cardinality Prometheus `/metrics` (HTTP RED, CI ingest SLOs, Stage 1/2 hit rates, River queue health, `pgxpool`), propagate OTel traces end-to-end, and ship versioned Grafana dashboards & Prometheus alert rules.
+- [ ] **`10C` — Multi-Tenant Quotas, API Key Lifecycle, Retention Telemetry & Phase 10 Checkpoint**: Per-org HTTP/ingest rate limiting, `api_keys.expires_at` + expiring-key alerts, configurable `test_run_results`/S3 artifact retention sweep & telemetry (preserving `quarantine_records`/`domain_events`), and `docs/adr/009-platform-observability-audit-compliance-and-quotas.md`.
+
+### Phase 11 — Slack & Collaboration Ecosystem (`docs/roadmap/enterprise-expansion-phases-9-12.md`)
+- [ ] **`11A` — 1-Click Slack OAuth v2 Install & Live Workspace Validation**: CSRF-protected Slack OAuth v2 install callback (tenant-AAD encrypted tokens), live channel picker + test notification in Settings, and live Slack workspace end-to-end validation.
+- [ ] **`11B` — Owner-Aware Routing, Threaded Lifecycle Cards & Slack Commands**: Route alerts to `CODEOWNERS` owners/team channels, update Slack cards in-thread across lifecycle transitions, add `/quarantine` slash commands and App Home triage view.
+- [ ] **`11C` — Notification & Escalation Expansion + Phase 11 Checkpoint**: Add modular PagerDuty / MS Teams / Linear adapters (preserving Invariants #13/#14/#23) and author `docs/adr/010-slack-oauth-owner-routing-and-collaboration-ecosystem.md`.
+
+### Phase 12 — Rethinking Onboarding ("Easing Teams In") (`docs/roadmap/enterprise-expansion-phases-9-12.md`)
+- [ ] **`12A` — 1-Click GitHub App OAuth Install, Live Repo Picker & Stack Auto-Detection**: Zero-manual-ID GitHub App OAuth callback (CWE-862 verified), searchable bulk repo picker, automatic test-framework & `path_prefixes` detection, and optional 1-click "Open Setup PR".
+- [ ] **`12B` — Secretless GitHub Actions OIDC Auth & Day-1 Progressive UI**: `POST /api/v1/auth/oidc/github` short-lived CI token exchange (no static `QUARANTINE_API_KEY` needed), calm 3-step Shadow-Mode-first Day-1 kickoff, progressive disclosure for advanced governance, and Shadow → Live graduation banner.
+- [ ] **`12C` — Interactive First-Run Walkthrough, Sample Run Simulation & Phase 12 Checkpoint**: 1-click synthetic sample-test simulation for empty orgs, plain-English empty states & PR previews, onboarding Playwright E2E suite, and `docs/adr/011-guided-ease-in-onboarding-oauth-and-oidc.md`.
+
 ### Post-MVP Captured Roadmap Blueprints (Future Planning — Not Yet Scheduled)
 - **`docs/roadmap/configurable-autonomy-and-mcp.md`**: Phase 6 blueprint (completed across `6A`–`6C`) plus Mode B GitHub App live validation radar item.
 - **`docs/roadmap/frontend-ux-redesign.md`**: Phase 7 formal UI/UX refactor blueprint (`7A`–`7D` complete + ADR 006).
+- **`docs/roadmap/enterprise-expansion-phases-9-12.md`**: Phases 9–12 enterprise expansion blueprint (multi-language ecosystem, observability & audit logs, Slack OAuth & collaboration, and ease-in onboarding + GitHub OAuth/OIDC).
 
 ---
 
