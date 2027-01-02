@@ -1,0 +1,7 @@
+# Pinned CI test & build dependencies for pytest-quarantine (HIGH-7 supply-chain pinning)
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.1
+pytest==9.2.0
+setuptools==84.2.1

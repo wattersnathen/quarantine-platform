@@ -81,7 +81,7 @@ jobs:
         run: go test -race -count=1 ./...
 
   web-and-reporter:
-    name: Web Standalone Build & Playwright Reporter Tests
+    name: Web Standalone Build & Tier 1 JS/TS Reporter Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -103,6 +103,7 @@ jobs:
           cache-dependency-path: |
             apps/web/pnpm-lock.yaml
             packages/playwright-reporter/pnpm-lock.yaml
+            packages/vitest-reporter/pnpm-lock.yaml
 
       - name: Install, typecheck & standalone build apps/web
         run: |
@@ -119,6 +120,40 @@ jobs:
           pnpm --dir packages/playwright-reporter run typecheck
           pnpm --dir packages/playwright-reporter run build
           pnpm --dir packages/playwright-reporter run test:unit
+
+      - name: Install, typecheck, build & test @quarantine/vitest-reporter (unit + live Vitest E2E)
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/vitest-reporter install --frozen-lockfile
+          pnpm --dir packages/vitest-reporter run typecheck
+          pnpm --dir packages/vitest-reporter run build
+          pnpm --dir packages/vitest-reporter run test:unit
+          pnpm --dir packages/vitest-reporter run test:e2e
+
+  pytest-adapter:
+    name: Pytest Tier 1 Adapter Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: packages/pytest-quarantine/requirements-ci.txt
+
+      - name: Install pinned deps & test pytest-quarantine (unit + live Pytest E2E)
+        run: |
+          set -euo pipefail
+          python -m venv packages/pytest-quarantine/.venv
+          packages/pytest-quarantine/.venv/bin/pip install --no-deps -r packages/pytest-quarantine/requirements-ci.txt
+          packages/pytest-quarantine/.venv/bin/pip install --no-build-isolation --no-deps -e packages/pytest-quarantine
+          packages/pytest-quarantine/.venv/bin/python -m unittest discover -v -s packages/pytest-quarantine/tests
 
   qctl-cross-compile:
     name: Multi-Arch qctl Build Verification

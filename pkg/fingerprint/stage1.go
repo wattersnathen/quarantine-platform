@@ -42,16 +42,26 @@ var (
 	bareNumRe              = regexp.MustCompile(`\b\d+(?:\.\d+)?\b`)
 	multiSpaceRe           = regexp.MustCompile(`\s+`)
 
-	errTypePrefixRe = regexp.MustCompile(`(?m)^([A-Za-z][A-Za-z0-9_]*Error)\s*:`)
-	locatorExtract  = regexp.MustCompile(`(?i)(?:waiting for\s+)?(locator\([^)]+\)|getBy[A-Za-z]+\([^)]+\)|selector\s+"[^"]+"|selector\s+'[^']+')`)
+	errTypePrefixRe     = regexp.MustCompile(`(?m)^([A-Za-z][A-Za-z0-9_]*Error)\s*:`)
+	pyExceptionPrefixRe = regexp.MustCompile(`(?m)^(?:E\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z][A-Za-z0-9_]*(?:Error|Exception)|Failed)\s*:`)
+	locatorExtract      = regexp.MustCompile(`(?i)(?:waiting for\s+)?(locator\([^)]+\)|getBy[A-Za-z]+\([^)]+\)|selector\s+"[^"]+"|selector\s+'[^']+')`)
 
 	// Matches JS/TS stack frames like:
 	//   at CheckoutPage.submit (/app/tests/checkout.spec.ts:42:18)
 	//   at /app/tests/checkout.spec.ts:42:18
 	jsStackWithFuncRe = regexp.MustCompile(`^\s*at\s+([^\s(]+)\s+\((.+?)(?::\d+:\d+|:\d+)?\)\s*$`)
 	jsStackPathOnlyRe = regexp.MustCompile(`^\s*at\s+(.+?)(?::\d+:\d+|:\d+)?\s*$`)
+	// Matches standard Python traceback frames:
+	//   File "/app/tests/test_billing.py", line 42, in test_charge
+	pyTracebackFrameRe = regexp.MustCompile(`^\s*File\s+"([^"]+)",\s+line\s+\d+(?:,\s+in\s+([^\s]+))?`)
+	// Matches Pytest short/native traceback frames (POSIX & Windows):
+	//   tests/test_billing.py:42: in test_charge
+	//   C:\repo\tests\test_billing.py:42: in test_charge
+	pytestShortFrameRe = regexp.MustCompile(`^\s*((?:[A-Za-z]:)?[A-Za-z0-9_./\\-]+\.py):\d+:\s+in\s+([^\s]+)\s*$`)
 	// Matches Go / generic file:line frames.
 	fileLineRe = regexp.MustCompile(`([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):\d+(?::\d+)?`)
+	// Matches Windows CPython stdlib frames like C:/Python312/Lib/...
+	winPythonStdlibRe = regexp.MustCompile(`(?:^|/)python\d+/lib/`)
 )
 
 // ComputeStage1 runs the deterministic Stage 1 normalizer and hashes
@@ -244,6 +254,18 @@ func parseRawStackFrame(line string) (rawPath string, fnName string, ok bool) {
 		return strings.TrimSpace(m[1]), "", true
 	}
 
+	if m := pyTracebackFrameRe.FindStringSubmatch(trimmed); len(m) >= 2 {
+		fn := ""
+		if len(m) >= 3 {
+			fn = strings.TrimSpace(m[2])
+		}
+		return strings.TrimSpace(m[1]), fn, true
+	}
+
+	if m := pytestShortFrameRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		return strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), true
+	}
+
 	if m := fileLineRe.FindStringSubmatch(trimmed); len(m) == 2 {
 		return strings.TrimSpace(m[1]), "", true
 	}
@@ -257,7 +279,7 @@ func normalizeFramePath(raw string) string {
 	s = strings.ReplaceAll(s, "\\", "/")
 	// Strip workspace prefixes so CI runners (/home/runner/work/repo/...) and local dev
 	// (/Users/dev/repo/...) produce identical relative anchors when possible.
-	for _, marker := range []string{"/tests/", "/e2e/", "/src/", "/apps/", "/packages/", "/pkg/", "/spec/"} {
+	for _, marker := range []string{"/tests/", "/test/", "/e2e/", "/src/", "/apps/", "/packages/", "/pkg/", "/spec/"} {
 		if idx := strings.Index(s, marker); idx >= 0 {
 			s = s[idx+1:]
 			break
@@ -267,14 +289,29 @@ func normalizeFramePath(raw string) string {
 }
 
 func isFrameworkFrame(frame string) bool {
-	lower := strings.ReplaceAll(strings.ToLower(frame), "\\", "/")
+	lower := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(frame)), "\\", "/")
+	if strings.HasPrefix(lower, "_pytest/") ||
+		strings.HasPrefix(lower, "pluggy/") ||
+		strings.HasPrefix(lower, "<frozen ") ||
+		winPythonStdlibRe.MatchString(lower) {
+		return true
+	}
 	frameworkMarkers := []string{
 		"node_modules/",
 		"node:internal/",
 		"playwright-core/",
 		"@playwright/",
+		"@vitest/",
+		"vitest/dist/",
+		"tinypool/",
 		"internal/process/",
 		"internal/modules/",
+		"site-packages/",
+		"dist-packages/",
+		"/_pytest/",
+		"/pluggy/",
+		"/importlib/",
+		"/lib/python",
 	}
 	for _, m := range frameworkMarkers {
 		if strings.Contains(lower, m) {
@@ -289,6 +326,12 @@ func inferErrorType(msg, stack string) string {
 		return m[1]
 	}
 	if m := errTypePrefixRe.FindStringSubmatch(stack); len(m) == 2 {
+		return m[1]
+	}
+	if m := pyExceptionPrefixRe.FindStringSubmatch(msg); len(m) == 2 {
+		return m[1]
+	}
+	if m := pyExceptionPrefixRe.FindStringSubmatch(stack); len(m) == 2 {
 		return m[1]
 	}
 	lower := strings.ToLower(msg)

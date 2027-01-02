@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pytest-quarantine"
+version = "0.1.0"
+description = "Pytest Tier 1 pure-observation plugin, muted soft_fail summary, presigned S3/R2 artifact uploader, and discovery-time manifest deselection for Quarantine Platform."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "pytest>=7.4",
+]
+
+[project.entry-points.pytest11]
+quarantine = "pytest_quarantine.plugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]
