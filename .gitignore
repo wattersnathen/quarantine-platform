@@ -26,6 +26,13 @@ out/
 playwright-report/
 test-results/
 
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
 # OS & Editor
 .DS_Store
 .idea/

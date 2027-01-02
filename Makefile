@@ -1,7 +1,8 @@
-.PHONY: up up-storage down sqlc build-api build-migrate build-qctl build-qctl-linux build-qctl-release docker-build-api docker-build-web pack-reporter web-build test test-unit test-integration test-web-e2e test-web-scenarios test-reporter seed seed-reset
+.PHONY: up up-storage down sqlc build-api build-migrate build-qctl build-qctl-linux build-qctl-release docker-build-api docker-build-web pack-reporter web-build test test-unit test-integration test-web-e2e test-web-scenarios test-reporter test-vitest-reporter test-pytest-plugin test-adapters seed seed-reset
 
 PROFILE ?= full
 CLERK_ORG_ID ?= org_local_acme
+PYTEST_PYTHON ?= $(shell if [ -x packages/pytest-quarantine/.venv/bin/python ]; then echo packages/pytest-quarantine/.venv/bin/python; else echo python3; fi)
 
 up:
 	docker compose -f infra/docker-compose.yml up -d
@@ -79,3 +80,11 @@ test-web-scenarios:
 
 test-reporter:
 	pnpm --dir packages/playwright-reporter run typecheck && pnpm --dir packages/playwright-reporter run build && pnpm --dir packages/playwright-reporter run test:unit && pnpm --dir packages/playwright-reporter run test:e2e
+
+test-vitest-reporter:
+	pnpm --dir packages/vitest-reporter run typecheck && pnpm --dir packages/vitest-reporter run build && pnpm --dir packages/vitest-reporter run test:unit && pnpm --dir packages/vitest-reporter run test:e2e
+
+test-pytest-plugin:
+	$(PYTEST_PYTHON) -m unittest discover -v -s packages/pytest-quarantine/tests
+
+test-adapters: test-reporter test-vitest-reporter test-pytest-plugin

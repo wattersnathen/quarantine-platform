@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.19.0
-  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Phase 8B Production Container, CI/CD & Release Hardening).
+  version: 0.20.0
+  description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Phase 8C Multi-Runner Tier 1 Adapters — Playwright, Vitest, Pytest).
 servers:
   - url: http://localhost:8080
 security:
@@ -676,7 +676,9 @@ paths:
     post:
       summary: Ingest test run observations and receive server-authoritative CI verdict
       description: >
-        Accepts raw normalized observations OR a raw playwright-json / junit / ctrf / go-test-json / xcresult report.
+        Accepts raw normalized observations (from Tier 1 native adapters such as
+        @quarantine/playwright-reporter, @quarantine/vitest-reporter, and pytest-quarantine)
+        OR a raw playwright-json / junit / ctrf / go-test-json / xcresult report (Tier 0 qctl).
         The platform authoritatively computes test_key and Stage 1 structural_hash server-side,
         resolves policy with provenance, evaluates each spec, and returns ci_verdict (pass|fail).
       requestBody:
