@@ -295,6 +295,15 @@ func TestSlice8B_Migrate_AdvisoryLockStatusAndRunnerCLI(t *testing.T) {
 		t.Fatalf("migrate up failed: %v\n%s", err, string(out))
 	}
 
+	// 3d. Top-level --version, -v, --help, and -h dispatch directly (exit 0) without running migrations.
+	for _, flagArg := range []string{"--version", "-v", "--help", "-h"} {
+		flagCmd := exec.CommandContext(ctx, migrateBin, flagArg)
+		flagCmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+		if out, err := flagCmd.CombinedOutput(); err != nil {
+			t.Fatalf("migrate %s failed: %v\n%s", flagArg, err, string(out))
+		}
+	}
+
 	// 4. MigrationStatus on a brand-new unmigrated database succeeds strictly read-only
 	//    (does not crash on absent river.river_migration and does not create goose_db_version).
 	freshDBName := "quarantine_fresh_status_test"
@@ -335,6 +344,66 @@ func TestSlice8B_Migrate_AdvisoryLockStatusAndRunnerCLI(t *testing.T) {
 	}
 	if gooseTableExists {
 		t.Fatalf("MigrationStatus must be strictly read-only, but goose_db_version was created on fresh DB")
+	}
+
+	// 5. Partial-schema readiness test: when goose is behind LatestRequiredMigrationVersion
+	//    (even though public.organizations and river.river_job exist), /readyz MUST return 503
+	//    migrations="pending" under app_user, then flip to 200 once fully migrated.
+	if err := db.MigrateUp(ctx, freshDSN); err != nil {
+		t.Fatalf("MigrateUp on fresh DB: %v", err)
+	}
+	requiredVersion := db.LatestRequiredMigrationVersion()
+	if requiredVersion < 16 {
+		t.Fatalf("LatestRequiredMigrationVersion() = %d, want >= 16", requiredVersion)
+	}
+	if _, err := freshPool.Exec(ctx, `DELETE FROM public.goose_db_version WHERE version_id = $1`, requiredVersion); err != nil {
+		t.Fatalf("simulate pending latest migration: %v", err)
+	}
+
+	freshAppURL, err := url.Parse(sharedEnv.appDSN)
+	if err != nil {
+		t.Fatalf("parse appDSN: %v", err)
+	}
+	freshAppURL.Path = "/" + freshDBName
+	freshAppPool, err := pgxpool.New(ctx, freshAppURL.String())
+	if err != nil {
+		t.Fatalf("open fresh app_user pool: %v", err)
+	}
+	defer freshAppPool.Close()
+
+	partialSrv := httptest.NewServer(httpapi.NewRouterWithConfig(freshAppPool, httpapi.Config{
+		ReadinessTimeout: 2 * time.Second,
+	}))
+	defer partialSrv.Close()
+
+	partialResp, err := partialSrv.Client().Get(partialSrv.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz on partial schema: %v", err)
+	}
+	var partialBody readyzPayload
+	if err := json.NewDecoder(partialResp.Body).Decode(&partialBody); err != nil {
+		partialResp.Body.Close()
+		t.Fatalf("decode partial /readyz: %v", err)
+	}
+	partialResp.Body.Close()
+	if partialResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("partial-schema /readyz status = %d, want 503 (%+v)", partialResp.StatusCode, partialBody)
+	}
+	if partialBody.Checks.Database != "ok" || partialBody.Checks.Migrations != "pending" {
+		t.Fatalf("unexpected partial-schema /readyz payload: %+v", partialBody)
+	}
+
+	// Restore the latest migration marker and confirm /readyz flips back to 200 ready.
+	if _, err := freshPool.Exec(ctx, `INSERT INTO public.goose_db_version (version_id, is_applied) VALUES ($1, true)`, requiredVersion); err != nil {
+		t.Fatalf("restore latest migration marker: %v", err)
+	}
+	restoredResp, err := partialSrv.Client().Get(partialSrv.URL + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz on restored schema: %v", err)
+	}
+	restoredResp.Body.Close()
+	if restoredResp.StatusCode != http.StatusOK {
+		t.Fatalf("restored-schema /readyz status = %d, want 200", restoredResp.StatusCode)
 	}
 }
 

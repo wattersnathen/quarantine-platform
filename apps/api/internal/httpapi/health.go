@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/wattersnathen/quarantine-platform/apps/api/internal/db"
 )
 
 const defaultReadinessTimeout = 2 * time.Second
@@ -37,7 +39,7 @@ func (h *handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 //  1. The process is draining for graceful shutdown.
 //  2. Postgres is unreachable within ReadinessTimeout.
 //  3. Invariant #2 defense-in-depth: the DB pool role is a superuser or has BYPASSRLS.
-//  4. Required core or River schema tables have not been migrated yet.
+//  4. Required goose SQL migrations or River queue migrations have not been fully applied.
 //
 // Responses are strictly sanitized and never leak DSNs, raw SQL errors, or tenant data.
 func (h *handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
@@ -76,20 +78,24 @@ func (h *handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var (
-		isSuper         bool
-		bypassRLS       bool
-		hasPublicSchema bool
-		hasRiverSchema  bool
+		isSuper          bool
+		bypassRLS        bool
+		hasGooseTable    bool
+		hasPublicSchema  bool
+		hasRiverSchema   bool
+		hasRiverMigTable bool
 	)
 	err := h.pool.QueryRow(ctx, `
 		SELECT
 			r.rolsuper,
 			r.rolbypassrls,
+			to_regclass('public.goose_db_version') IS NOT NULL,
 			to_regclass('public.organizations') IS NOT NULL,
-			to_regclass('river.river_job') IS NOT NULL
+			to_regclass('river.river_job') IS NOT NULL,
+			to_regclass('river.river_migration') IS NOT NULL
 		FROM pg_roles r
 		WHERE r.rolname = current_user
-	`).Scan(&isSuper, &bypassRLS, &hasPublicSchema, &hasRiverSchema)
+	`).Scan(&isSuper, &bypassRLS, &hasGooseTable, &hasPublicSchema, &hasRiverSchema, &hasRiverMigTable)
 	if err != nil {
 		writeProbe(http.StatusServiceUnavailable, readinessResponse{
 			Status: "not_ready",
@@ -106,7 +112,39 @@ func (h *handler) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !hasPublicSchema || !hasRiverSchema {
+	if !hasGooseTable || !hasPublicSchema || !hasRiverSchema || !hasRiverMigTable {
+		writeProbe(http.StatusServiceUnavailable, readinessResponse{
+			Status: "not_ready",
+			Checks: readinessChecks{
+				Database:   "ok",
+				Migrations: "pending",
+			},
+		})
+		return
+	}
+
+	var (
+		appliedGooseVersion int64
+		appliedRiverVersion int64
+	)
+	err = h.pool.QueryRow(ctx, `
+		SELECT
+			COALESCE((SELECT MAX(version_id) FROM public.goose_db_version WHERE is_applied), 0),
+			COALESCE((SELECT MAX(version) FROM river.river_migration), 0)
+	`).Scan(&appliedGooseVersion, &appliedRiverVersion)
+	if err != nil {
+		writeProbe(http.StatusServiceUnavailable, readinessResponse{
+			Status: "not_ready",
+			Checks: readinessChecks{
+				Database:   "ok",
+				Migrations: "pending",
+			},
+		})
+		return
+	}
+
+	requiredGooseVersion := db.LatestRequiredMigrationVersion()
+	if appliedGooseVersion < requiredGooseVersion || appliedRiverVersion <= 0 {
 		writeProbe(http.StatusServiceUnavailable, readinessResponse{
 			Status: "not_ready",
 			Checks: readinessChecks{

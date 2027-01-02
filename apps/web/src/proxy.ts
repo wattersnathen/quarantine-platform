@@ -2,7 +2,7 @@ import { clerkMiddleware } from '@clerk/nextjs/server';
 import { NextResponse } from 'next/server';
 import type { NextFetchEvent, NextRequest } from 'next/server';
 
-import { isClerkConfigured, isLocalE2EAuthEnabled } from '@/lib/auth-mode';
+import { getClerkPublishableKey, isClerkConfigured, isLocalE2EAuthEnabled } from '@/lib/auth-mode';
 
 function isPublicPath(pathname: string): boolean {
   return (
@@ -14,11 +14,16 @@ function isPublicPath(pathname: string): boolean {
   );
 }
 
-const clerkHandler = clerkMiddleware(async (auth, req) => {
-  if (!isPublicPath(req.nextUrl.pathname)) {
-    await auth.protect();
-  }
-});
+const clerkHandler = clerkMiddleware(
+  async (auth, req) => {
+    if (!isPublicPath(req.nextUrl.pathname)) {
+      await auth.protect();
+    }
+  },
+  () => ({
+    publishableKey: getClerkPublishableKey(),
+  }),
+);
 
 export default function proxy(req: NextRequest, event: NextFetchEvent) {
   if (isClerkConfigured()) {

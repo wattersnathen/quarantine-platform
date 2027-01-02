@@ -47,7 +47,12 @@ docker-build-api:
 	docker build -f apps/api/Dockerfile -t quarantine-api:local .
 
 docker-build-web:
-	docker build -f apps/web/Dockerfile -t quarantine-web:local apps/web
+	docker build -f apps/web/Dockerfile \
+		--build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="$$NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY" \
+		--build-arg NEXT_PUBLIC_QUARANTINE_API_URL="$$NEXT_PUBLIC_QUARANTINE_API_URL" \
+		--build-arg NEXT_PUBLIC_CLERK_SIGN_IN_URL="$${NEXT_PUBLIC_CLERK_SIGN_IN_URL:-/sign-in}" \
+		--build-arg NEXT_PUBLIC_CLERK_SIGN_UP_URL="$${NEXT_PUBLIC_CLERK_SIGN_UP_URL:-/sign-up}" \
+		-t quarantine-web:local apps/web
 
 pack-reporter:
 	mkdir -p bin

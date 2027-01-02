@@ -45,11 +45,12 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 
-	startupCtx := context.Background()
+	// Use a signal-cancellable context during startup so stalled DB handshakes/role checks
+	// abort promptly on SIGINT/SIGTERM, while keeping River's runtime context independent
+	// so active jobs drain gracefully via riverClient.Stop.
+	startupCtx, stopStartup := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopStartup()
 
 	logger.Info("starting quarantine-platform API",
 		"version", buildinfo.Version,
@@ -93,6 +94,17 @@ func main() {
 	if isSuper || bypassRLS {
 		logger.Error("refusing to start: DATABASE_URL role MUST NOT be superuser or have BYPASSRLS", "rolsuper", isSuper, "rolbypassrls", bypassRLS)
 		os.Exit(1)
+	}
+
+	// Register the runtime shutdown signal channel BEFORE releasing startupCtx so no signal
+	// arriving at the startup boundary is missed.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	stopStartup()
+	if startupCtx.Err() != nil {
+		logger.Info("shutdown signal received during startup; exiting cleanly")
+		return
 	}
 
 	// Enforce HTTPS on GITHUB_API_URL before configuring any dispatcher (CWE-319).

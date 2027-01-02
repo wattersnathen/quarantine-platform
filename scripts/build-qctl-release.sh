@@ -13,6 +13,11 @@ COMMIT="${COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || echo none)}"
 BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 OUT_DIR="${OUT_DIR:-bin/release}"
 
+if [[ -z "$OUT_DIR" ]]; then
+  echo "OUT_DIR must not be empty" >&2
+  exit 1
+fi
+
 TARGETS=(
   "linux/amd64"
   "linux/arm64"
@@ -21,17 +26,13 @@ TARGETS=(
   "windows/amd64"
 )
 
-case "$OUT_DIR" in
-  ""|"/"|"."|".."|"$REPO_ROOT")
-    echo "Refusing unsafe OUT_DIR=${OUT_DIR}" >&2
-    exit 1
-    ;;
-esac
-
-rm -rf -- "$OUT_DIR"
 mkdir -p -- "$OUT_DIR"
 
+# Remove only artifacts owned by this script (never rm -rf a caller-supplied OUT_DIR).
+rm -f -- "${OUT_DIR}/SHA256SUMS.txt"
+
 LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+BUILT_FILES=()
 
 for target in "${TARGETS[@]}"; do
   GOOS="${target%/*}"
@@ -41,18 +42,20 @@ for target in "${TARGETS[@]}"; do
     EXT=".exe"
   fi
   BIN_NAME="qctl-${GOOS}-${GOARCH}${EXT}"
+  rm -f -- "${OUT_DIR}/${BIN_NAME}" "${OUT_DIR}/${BIN_NAME}.sha256"
   echo "Building ${BIN_NAME} (${VERSION}, ${COMMIT})..."
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
     go build -trimpath -ldflags="$LDFLAGS" -o "${OUT_DIR}/${BIN_NAME}" ./packages/qctl/cmd/qctl
+  BUILT_FILES+=("${BIN_NAME}")
 done
 
 (
   cd "$OUT_DIR"
   if command -v sha256sum >/dev/null 2>&1; then
-    LC_ALL=C sha256sum qctl-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+    LC_ALL=C sha256sum "${BUILT_FILES[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
     sha256sum -c SHA256SUMS.txt
   else
-    LC_ALL=C shasum -a 256 qctl-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+    LC_ALL=C shasum -a 256 "${BUILT_FILES[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
     shasum -a 256 -c SHA256SUMS.txt
   fi
 )

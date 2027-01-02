@@ -19,9 +19,17 @@ import (
 func main() {
 	subcmd := "up"
 	args := os.Args[1:]
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		subcmd = args[0]
-		args = args[1:]
+	if len(args) > 0 {
+		switch args[0] {
+		case "up", "status", "version", "--version", "-v", "help", "--help", "-h":
+			subcmd = args[0]
+			args = args[1:]
+		default:
+			if !strings.HasPrefix(args[0], "-") {
+				subcmd = args[0]
+				args = args[1:]
+			}
+		}
 	}
 
 	switch subcmd {

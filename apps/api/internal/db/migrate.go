@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,6 +29,41 @@ const migrationAdvisoryLockID int64 = 7491826354128901234
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
+
+const gooseVersionTable = "public.goose_db_version"
+
+var (
+	latestMigrationOnce    sync.Once
+	latestMigrationVersion int64
+)
+
+// LatestRequiredMigrationVersion returns the highest embedded goose SQL migration version
+// required by this binary.
+func LatestRequiredMigrationVersion() int64 {
+	latestMigrationOnce.Do(func() {
+		subFS, err := fs.Sub(migrationsFS, "migrations")
+		if err != nil {
+			return
+		}
+		entries, err := fs.ReadDir(subFS, ".")
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+				continue
+			}
+			v, err := goose.NumericComponent(entry.Name())
+			if err != nil {
+				continue
+			}
+			if v > latestMigrationVersion {
+				latestMigrationVersion = v
+			}
+		}
+	})
+	return latestMigrationVersion
+}
 
 // MigrationReport summarizes applied and pending goose SQL and River queue schema versions.
 type MigrationReport struct {
@@ -79,7 +115,7 @@ func MigrateUp(ctx context.Context, adminDSN string) error {
 		return fmt.Errorf("sub migrations fs: %w", err)
 	}
 
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, subFS)
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, subFS, goose.WithTableName(gooseVersionTable))
 	if err != nil {
 		return fmt.Errorf("init goose provider: %w", err)
 	}
@@ -105,9 +141,10 @@ func MigrateUp(ctx context.Context, adminDSN string) error {
 		return fmt.Errorf("run river migrations: %w", err)
 	}
 
-	// Least-privilege grants on River's internal queue schema so non-superuser app_user
-	// can insert jobs transactionally via InsertTx and work queues without elevated privileges.
+	// Least-privilege grants on River's internal queue schema (and read-only goose version metadata
+	// for /readyz schema-completeness checks) so non-superuser app_user operates without elevated privileges.
 	grants := []string{
+		fmt.Sprintf("GRANT SELECT ON TABLE %s TO app_user", gooseVersionTable),
 		fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO app_user", RiverSchema),
 		fmt.Sprintf("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %s TO app_user", RiverSchema),
 		fmt.Sprintf("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %s TO app_user", RiverSchema),
@@ -143,7 +180,7 @@ func MigrationStatus(ctx context.Context, adminDSN string) (*MigrationReport, er
 		return nil, fmt.Errorf("sub migrations fs: %w", err)
 	}
 
-	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, subFS)
+	provider, err := goose.NewProvider(goose.DialectPostgres, sqlDB, subFS, goose.WithTableName(gooseVersionTable))
 	if err != nil {
 		return nil, fmt.Errorf("init goose provider: %w", err)
 	}

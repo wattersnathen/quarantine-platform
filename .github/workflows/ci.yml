@@ -176,8 +176,9 @@ jobs:
         run: |
           set -euo pipefail
           API_USER="$(docker image inspect --format '{{.Config.User}}' quarantine-api:ci)"
+          API_UID="${API_USER%%:*}"
           echo "quarantine-api user: ${API_USER}"
-          if [[ -z "$API_USER" || "$API_USER" == "root" || "$API_USER" == "0" || "$API_USER" == "0:0" ]]; then
+          if [[ -z "$API_USER" || -z "$API_UID" || "$API_UID" == "root" || "$API_UID" == "0" ]]; then
             echo "::error::quarantine-api container must run as a non-root user"
             exit 1
           fi
@@ -201,8 +202,9 @@ jobs:
         run: |
           set -euo pipefail
           WEB_USER="$(docker image inspect --format '{{.Config.User}}' quarantine-web:ci)"
+          WEB_UID="${WEB_USER%%:*}"
           echo "quarantine-web user: ${WEB_USER}"
-          if [[ -z "$WEB_USER" || "$WEB_USER" == "root" || "$WEB_USER" == "0" || "$WEB_USER" == "0:0" ]]; then
+          if [[ -z "$WEB_USER" || -z "$WEB_UID" || "$WEB_UID" == "root" || "$WEB_UID" == "0" ]]; then
             echo "::error::quarantine-web container must run as a non-root user"
             exit 1
           fi

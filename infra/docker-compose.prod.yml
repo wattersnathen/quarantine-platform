@@ -1,14 +1,16 @@
 # Production-hardened reference Compose stack for Quarantine Platform.
 #
 # Demonstrates strict Invariant #2 role isolation:
+#   - `db-init` provisions the non-superuser `app_user` LOGIN password from
+#     `APP_USER_PASSWORD` on fresh or rotated deployments and exits.
 #   - `migrate` runs once as the migration/owner role (`MIGRATION_DATABASE_URL`) and exits.
-#   - `api` starts only after `migrate` succeeds and receives ONLY `DATABASE_URL` (`app_user`,
-#     NOSUPERUSER / NOBYPASSRLS) — it never holds migration credentials.
+#   - `api` starts only after `db-init` and `migrate` succeed and receives ONLY
+#     `DATABASE_URL` (`app_user`, NOSUPERUSER / NOBYPASSRLS) — never migration credentials.
 #   - `api` and `web` run non-root, read-only rootfs, all Linux capabilities dropped,
 #     `no-new-privileges:true`, and wired liveness/readiness probes.
 #
-# Usage (supply required secrets via env or .env.prod):
-#   docker compose -f infra/docker-compose.prod.yml up --build -d
+# Usage (supply required secrets via `.env.prod` or exported environment variables):
+#   docker compose --env-file .env.prod -f infra/docker-compose.prod.yml up --build -d
 
 services:
   postgres:
@@ -25,6 +27,30 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+    networks:
+      - internal
+
+  db-init:
+    image: pgvector/pgvector:pg16
+    entrypoint: ["/bin/sh", "/usr/local/bin/provision-app-user.sh"]
+    restart: "no"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      PGDATABASE: ${POSTGRES_DB:-quarantine_platform}
+      APP_USER_PASSWORD: ${APP_USER_PASSWORD:?APP_USER_PASSWORD is required}
+    volumes:
+      - ./postgres/provision-app-user.sh:/usr/local/bin/provision-app-user.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       - internal
 
@@ -49,6 +75,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
     networks:
       - internal
 
@@ -62,7 +90,9 @@ services:
         BUILD_DATE: ${APP_BUILD_DATE:-unknown}
     image: ${QUARANTINE_API_IMAGE:-quarantine-api:local}
     restart: unless-stopped
-    stop_grace_period: 35s
+    # Covers SHUTDOWN_DRAIN_DELAY (5s) + HTTP Shutdown (15s) + River Stop (15s) +
+    # StopAndCancel (5s) + OTLP/telemetry cleanup headroom.
+    stop_grace_period: ${API_STOP_GRACE_PERIOD:-50s}
     read_only: true
     cap_drop:
       - ALL
@@ -100,6 +130,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
     healthcheck:
@@ -125,7 +157,7 @@ services:
         NEXT_PUBLIC_CLERK_SIGN_UP_URL: ${NEXT_PUBLIC_CLERK_SIGN_UP_URL:-/sign-up}
     image: ${QUARANTINE_WEB_IMAGE:-quarantine-web:local}
     restart: unless-stopped
-    stop_grace_period: 15s
+    stop_grace_period: ${WEB_STOP_GRACE_PERIOD:-15s}
     read_only: true
     tmpfs:
       - /tmp
@@ -138,8 +170,10 @@ services:
       PORT: "3000"
       QUARANTINE_API_URL: http://api:8080
       READYZ_CHECK_UPSTREAM: "true"
+      CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}}
       NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      QUARANTINE_PUBLIC_API_URL: ${QUARANTINE_PUBLIC_API_URL:-${NEXT_PUBLIC_QUARANTINE_API_URL:-}}
       NEXT_PUBLIC_QUARANTINE_API_URL: ${NEXT_PUBLIC_QUARANTINE_API_URL:-}
     ports:
       - "${WEB_BIND_ADDR:-127.0.0.1:3000}:3000"
