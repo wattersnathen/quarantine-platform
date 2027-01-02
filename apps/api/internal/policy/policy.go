@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 )
 
 const (
@@ -77,40 +79,51 @@ const (
 
 // EffectivePolicy holds the resolved runtime policy values applied to a repository, spec, or run.
 type EffectivePolicy struct {
-	DefaultEnforcementMode        string  `json:"default_enforcement_mode"`
-	SLADays                       int     `json:"sla_days"`
-	SLAEscalationTeamHours        int     `json:"sla_escalation_team_hours"`
-	SLAEscalationEMHours          int     `json:"sla_escalation_em_hours"`
-	StaleSpecRetireDays           int     `json:"stale_spec_retire_days"`
-	BurnInRuns                    int     `json:"burn_in_runs"`
-	RecoveryPassThreshold         int     `json:"recovery_pass_threshold"`
-	HeartbeatIntervalHours        int     `json:"heartbeat_interval_hours"`
-	AutoUnquarantineAfterBurnIn   bool    `json:"auto_unquarantine_after_burnin"`
-	DriftBlocksCI                 bool    `json:"drift_blocks_ci"`
-	MaxQuarantinedSpecs           int     `json:"max_quarantined_specs"`
-	AutoProposeEnabled            bool    `json:"auto_propose_enabled"`
-	AutoProposeMinDistinctPRs     int     `json:"auto_propose_min_distinct_prs"`
-	AutoProposeWindowHours        int     `json:"auto_propose_window_hours"`
-	ProposalTTLHours              int     `json:"proposal_ttl_hours"`
-	AIMonthlyTokenBudget          int     `json:"ai_monthly_token_budget"`
-	AIDailyCostCapUSD             float64 `json:"ai_daily_cost_cap_usd"`
-	MCPRecordRateLimitPer15m      int     `json:"mcp_record_rate_limit_per_15m"`
-	MCPBundleMaxEstTokens         int     `json:"mcp_bundle_max_est_tokens"`
-	MCPDailyResponseTokenCeiling  int     `json:"mcp_daily_response_token_ceiling"`
-	AIAutoRevokeRunawayAgentToken bool    `json:"ai_auto_revoke_runaway_agent_token"`
-	AutonomyTemplate              string  `json:"autonomy_template"`
-	ShadowMode                    bool    `json:"shadow_mode"`
-	AutonomyPaused                bool    `json:"autonomy_paused"`
-	AutoQuarantineMode            string  `json:"auto_quarantine_mode"`
-	AutoQuarantineMinDistinctPRs  int     `json:"auto_quarantine_min_distinct_prs"`
-	AutoQuarantineWindowHours     int     `json:"auto_quarantine_window_hours"`
-	AutoQuarantineMinConfidence   float64 `json:"auto_quarantine_min_confidence"`
-	ReproposeCooldownHours        int     `json:"repropose_cooldown_hours"`
-	RequireHumanApproval          bool    `json:"require_human_approval"`
-	AllowAutoQuarantine           bool    `json:"allow_auto_quarantine"`
-	HardMaxAutoQuarantineRatio    float64 `json:"hard_max_auto_quarantine_ratio"`
-	AgentsCannotSelfApprove       bool    `json:"agents_cannot_self_approve"`
-	JiraDoneRequiresBurnIn        bool    `json:"jira_done_requires_burnin"`
+	DefaultEnforcementMode         string                            `json:"default_enforcement_mode"`
+	SLADays                        int                               `json:"sla_days"`
+	SLAEscalationTeamHours         int                               `json:"sla_escalation_team_hours"`
+	SLAEscalationEMHours           int                               `json:"sla_escalation_em_hours"`
+	StaleSpecRetireDays            int                               `json:"stale_spec_retire_days"`
+	BurnInRuns                     int                               `json:"burn_in_runs"`
+	RecoveryPassThreshold          int                               `json:"recovery_pass_threshold"`
+	HeartbeatIntervalHours         int                               `json:"heartbeat_interval_hours"`
+	AutoUnquarantineAfterBurnIn    bool                              `json:"auto_unquarantine_after_burnin"`
+	DriftBlocksCI                  bool                              `json:"drift_blocks_ci"`
+	MaxQuarantinedSpecs            int                               `json:"max_quarantined_specs"`
+	AutoProposeEnabled             bool                              `json:"auto_propose_enabled"`
+	AutoProposeMinDistinctPRs      int                               `json:"auto_propose_min_distinct_prs"`
+	AutoProposeWindowHours         int                               `json:"auto_propose_window_hours"`
+	ProposalTTLHours               int                               `json:"proposal_ttl_hours"`
+	AIMonthlyTokenBudget           int                               `json:"ai_monthly_token_budget"`
+	AIDailyCostCapUSD              float64                           `json:"ai_daily_cost_cap_usd"`
+	MCPRecordRateLimitPer15m       int                               `json:"mcp_record_rate_limit_per_15m"`
+	MCPBundleMaxEstTokens          int                               `json:"mcp_bundle_max_est_tokens"`
+	MCPDailyResponseTokenCeiling   int                               `json:"mcp_daily_response_token_ceiling"`
+	AIAutoRevokeRunawayAgentToken  bool                              `json:"ai_auto_revoke_runaway_agent_token"`
+	AutonomyTemplate               string                            `json:"autonomy_template"`
+	ShadowMode                     bool                              `json:"shadow_mode"`
+	AutonomyPaused                 bool                              `json:"autonomy_paused"`
+	AutoQuarantineMode             string                            `json:"auto_quarantine_mode"`
+	AutoQuarantineMinDistinctPRs   int                               `json:"auto_quarantine_min_distinct_prs"`
+	AutoQuarantineWindowHours      int                               `json:"auto_quarantine_window_hours"`
+	AutoQuarantineMinConfidence    float64                           `json:"auto_quarantine_min_confidence"`
+	ReproposeCooldownHours         int                               `json:"repropose_cooldown_hours"`
+	RequireHumanApproval           bool                              `json:"require_human_approval"`
+	AllowAutoQuarantine            bool                              `json:"allow_auto_quarantine"`
+	HardMaxAutoQuarantineRatio     float64                           `json:"hard_max_auto_quarantine_ratio"`
+	AgentsCannotSelfApprove        bool                              `json:"agents_cannot_self_approve"`
+	JiraDoneRequiresBurnIn         bool                              `json:"jira_done_requires_burnin"`
+	FingerprintMessageScrubbers    []fingerprint.MessageScrubberRule `json:"fingerprint_message_scrubbers"`
+	FingerprintIgnoreFramePrefixes []string                          `json:"fingerprint_ignore_frame_prefixes"`
+	FingerprintRulesRevision       string                            `json:"fingerprint_rules_revision,omitempty"`
+}
+
+// FingerprintOptions returns the declarative Stage 1 fingerprint rules resolved for this policy.
+func (e EffectivePolicy) FingerprintOptions() fingerprint.Stage1Options {
+	return fingerprint.Stage1Options{
+		MessageScrubbers:    e.FingerprintMessageScrubbers,
+		IgnoreFramePrefixes: e.FingerprintIgnoreFramePrefixes,
+	}
 }
 
 // FieldProvenance records which configuration layer supplied a policy field,
@@ -190,41 +203,43 @@ type SpecOverrideRule struct {
 
 // Overrides represents an optional sparse policy layer (org, repo, or spec).
 type Overrides struct {
-	ConfigRevision                string             `json:"config_revision,omitempty" yaml:"config_revision,omitempty"`
-	DefaultEnforcementMode        *string            `json:"default_enforcement_mode,omitempty" yaml:"default_enforcement_mode,omitempty"`
-	SLADays                       *int               `json:"sla_days,omitempty" yaml:"sla_days,omitempty"`
-	SLAEscalationTeamHours        *int               `json:"sla_escalation_team_hours,omitempty" yaml:"sla_escalation_team_hours,omitempty"`
-	SLAEscalationEMHours          *int               `json:"sla_escalation_em_hours,omitempty" yaml:"sla_escalation_em_hours,omitempty"`
-	StaleSpecRetireDays           *int               `json:"stale_spec_retire_days,omitempty" yaml:"stale_spec_retire_days,omitempty"`
-	BurnInRuns                    *int               `json:"burn_in_runs,omitempty" yaml:"burn_in_runs,omitempty"`
-	RecoveryPassThreshold         *int               `json:"recovery_pass_threshold,omitempty" yaml:"recovery_pass_threshold,omitempty"`
-	HeartbeatIntervalHours        *int               `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
-	AutoUnquarantineAfterBurnIn   *bool              `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
-	DriftBlocksCI                 *bool              `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
-	MaxQuarantinedSpecs           *int               `json:"max_quarantined_specs,omitempty" yaml:"max_quarantined_specs,omitempty"`
-	AutoProposeEnabled            *bool              `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
-	AutoProposeMinDistinctPRs     *int               `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
-	AutoProposeWindowHours        *int               `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
-	ProposalTTLHours              *int               `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
-	AIMonthlyTokenBudget          *int               `json:"ai_monthly_token_budget,omitempty" yaml:"ai_monthly_token_budget,omitempty"`
-	AIDailyCostCapUSD             *float64           `json:"ai_daily_cost_cap_usd,omitempty" yaml:"ai_daily_cost_cap_usd,omitempty"`
-	MCPRecordRateLimitPer15m      *int               `json:"mcp_record_rate_limit_per_15m,omitempty" yaml:"mcp_record_rate_limit_per_15m,omitempty"`
-	MCPBundleMaxEstTokens         *int               `json:"mcp_bundle_max_est_tokens,omitempty" yaml:"mcp_bundle_max_est_tokens,omitempty"`
-	MCPDailyResponseTokenCeiling  *int               `json:"mcp_daily_response_token_ceiling,omitempty" yaml:"mcp_daily_response_token_ceiling,omitempty"`
-	AIAutoRevokeRunawayAgentToken *bool              `json:"ai_auto_revoke_runaway_agent_token,omitempty" yaml:"ai_auto_revoke_runaway_agent_token,omitempty"`
-	AutonomyTemplate              *string            `json:"autonomy_template,omitempty" yaml:"autonomy_template,omitempty"`
-	ShadowMode                    *bool              `json:"shadow_mode,omitempty" yaml:"shadow_mode,omitempty"`
-	AutonomyPaused                *bool              `json:"autonomy_paused,omitempty" yaml:"autonomy_paused,omitempty"`
-	AutoQuarantineMode            *string            `json:"auto_quarantine_mode,omitempty" yaml:"auto_quarantine_mode,omitempty"`
-	AutoQuarantineMinDistinctPRs  *int               `json:"auto_quarantine_min_distinct_prs,omitempty" yaml:"auto_quarantine_min_distinct_prs,omitempty"`
-	AutoQuarantineWindowHours     *int               `json:"auto_quarantine_window_hours,omitempty" yaml:"auto_quarantine_window_hours,omitempty"`
-	AutoQuarantineMinConfidence   *float64           `json:"auto_quarantine_min_confidence,omitempty" yaml:"auto_quarantine_min_confidence,omitempty"`
-	ReproposeCooldownHours        *int               `json:"repropose_cooldown_hours,omitempty" yaml:"repropose_cooldown_hours,omitempty"`
-	RequireHumanApproval          *bool              `json:"require_human_approval,omitempty" yaml:"require_human_approval,omitempty"`
-	AllowAutoQuarantine           *bool              `json:"allow_auto_quarantine,omitempty" yaml:"allow_auto_quarantine,omitempty"`
-	AgentsCannotSelfApprove       *bool              `json:"agents_cannot_self_approve,omitempty" yaml:"agents_cannot_self_approve,omitempty"`
-	JiraDoneRequiresBurnIn        *bool              `json:"jira_done_requires_burnin,omitempty" yaml:"jira_done_requires_burnin,omitempty"`
-	SpecOverrides                 []SpecOverrideRule `json:"spec_overrides,omitempty" yaml:"spec_overrides,omitempty"`
+	ConfigRevision                 string                             `json:"config_revision,omitempty" yaml:"config_revision,omitempty"`
+	DefaultEnforcementMode         *string                            `json:"default_enforcement_mode,omitempty" yaml:"default_enforcement_mode,omitempty"`
+	SLADays                        *int                               `json:"sla_days,omitempty" yaml:"sla_days,omitempty"`
+	SLAEscalationTeamHours         *int                               `json:"sla_escalation_team_hours,omitempty" yaml:"sla_escalation_team_hours,omitempty"`
+	SLAEscalationEMHours           *int                               `json:"sla_escalation_em_hours,omitempty" yaml:"sla_escalation_em_hours,omitempty"`
+	StaleSpecRetireDays            *int                               `json:"stale_spec_retire_days,omitempty" yaml:"stale_spec_retire_days,omitempty"`
+	BurnInRuns                     *int                               `json:"burn_in_runs,omitempty" yaml:"burn_in_runs,omitempty"`
+	RecoveryPassThreshold          *int                               `json:"recovery_pass_threshold,omitempty" yaml:"recovery_pass_threshold,omitempty"`
+	HeartbeatIntervalHours         *int                               `json:"heartbeat_interval_hours,omitempty" yaml:"heartbeat_interval_hours,omitempty"`
+	AutoUnquarantineAfterBurnIn    *bool                              `json:"auto_unquarantine_after_burnin,omitempty" yaml:"auto_unquarantine_after_burnin,omitempty"`
+	DriftBlocksCI                  *bool                              `json:"drift_blocks_ci,omitempty" yaml:"drift_blocks_ci,omitempty"`
+	MaxQuarantinedSpecs            *int                               `json:"max_quarantined_specs,omitempty" yaml:"max_quarantined_specs,omitempty"`
+	AutoProposeEnabled             *bool                              `json:"auto_propose_enabled,omitempty" yaml:"auto_propose_enabled,omitempty"`
+	AutoProposeMinDistinctPRs      *int                               `json:"auto_propose_min_distinct_prs,omitempty" yaml:"auto_propose_min_distinct_prs,omitempty"`
+	AutoProposeWindowHours         *int                               `json:"auto_propose_window_hours,omitempty" yaml:"auto_propose_window_hours,omitempty"`
+	ProposalTTLHours               *int                               `json:"proposal_ttl_hours,omitempty" yaml:"proposal_ttl_hours,omitempty"`
+	AIMonthlyTokenBudget           *int                               `json:"ai_monthly_token_budget,omitempty" yaml:"ai_monthly_token_budget,omitempty"`
+	AIDailyCostCapUSD              *float64                           `json:"ai_daily_cost_cap_usd,omitempty" yaml:"ai_daily_cost_cap_usd,omitempty"`
+	MCPRecordRateLimitPer15m       *int                               `json:"mcp_record_rate_limit_per_15m,omitempty" yaml:"mcp_record_rate_limit_per_15m,omitempty"`
+	MCPBundleMaxEstTokens          *int                               `json:"mcp_bundle_max_est_tokens,omitempty" yaml:"mcp_bundle_max_est_tokens,omitempty"`
+	MCPDailyResponseTokenCeiling   *int                               `json:"mcp_daily_response_token_ceiling,omitempty" yaml:"mcp_daily_response_token_ceiling,omitempty"`
+	AIAutoRevokeRunawayAgentToken  *bool                              `json:"ai_auto_revoke_runaway_agent_token,omitempty" yaml:"ai_auto_revoke_runaway_agent_token,omitempty"`
+	AutonomyTemplate               *string                            `json:"autonomy_template,omitempty" yaml:"autonomy_template,omitempty"`
+	ShadowMode                     *bool                              `json:"shadow_mode,omitempty" yaml:"shadow_mode,omitempty"`
+	AutonomyPaused                 *bool                              `json:"autonomy_paused,omitempty" yaml:"autonomy_paused,omitempty"`
+	AutoQuarantineMode             *string                            `json:"auto_quarantine_mode,omitempty" yaml:"auto_quarantine_mode,omitempty"`
+	AutoQuarantineMinDistinctPRs   *int                               `json:"auto_quarantine_min_distinct_prs,omitempty" yaml:"auto_quarantine_min_distinct_prs,omitempty"`
+	AutoQuarantineWindowHours      *int                               `json:"auto_quarantine_window_hours,omitempty" yaml:"auto_quarantine_window_hours,omitempty"`
+	AutoQuarantineMinConfidence    *float64                           `json:"auto_quarantine_min_confidence,omitempty" yaml:"auto_quarantine_min_confidence,omitempty"`
+	ReproposeCooldownHours         *int                               `json:"repropose_cooldown_hours,omitempty" yaml:"repropose_cooldown_hours,omitempty"`
+	RequireHumanApproval           *bool                              `json:"require_human_approval,omitempty" yaml:"require_human_approval,omitempty"`
+	AllowAutoQuarantine            *bool                              `json:"allow_auto_quarantine,omitempty" yaml:"allow_auto_quarantine,omitempty"`
+	AgentsCannotSelfApprove        *bool                              `json:"agents_cannot_self_approve,omitempty" yaml:"agents_cannot_self_approve,omitempty"`
+	JiraDoneRequiresBurnIn         *bool                              `json:"jira_done_requires_burnin,omitempty" yaml:"jira_done_requires_burnin,omitempty"`
+	SpecOverrides                  []SpecOverrideRule                 `json:"spec_overrides,omitempty" yaml:"spec_overrides,omitempty"`
+	FingerprintMessageScrubbers    *[]fingerprint.MessageScrubberRule `json:"fingerprint_message_scrubbers,omitempty" yaml:"fingerprint_message_scrubbers,omitempty"`
+	FingerprintIgnoreFramePrefixes *[]string                          `json:"fingerprint_ignore_frame_prefixes,omitempty" yaml:"fingerprint_ignore_frame_prefixes,omitempty"`
 
 	// Optional org-level hard ceilings (ignored on lower layers).
 	HardMaxSLADays             *int     `json:"hard_max_sla_days,omitempty" yaml:"hard_max_sla_days,omitempty"`
@@ -246,40 +261,43 @@ type Layer struct {
 // PlatformDefaults returns the safe, zero-config Day-1 policy defaults.
 func PlatformDefaults() EffectivePolicy {
 	return EffectivePolicy{
-		DefaultEnforcementMode:        ModeSoftFail,
-		SLADays:                       14,
-		SLAEscalationTeamHours:        48,
-		SLAEscalationEMHours:          120,
-		StaleSpecRetireDays:           30,
-		BurnInRuns:                    10,
-		RecoveryPassThreshold:         3,
-		HeartbeatIntervalHours:        24,
-		AutoUnquarantineAfterBurnIn:   false,
-		DriftBlocksCI:                 false,
-		MaxQuarantinedSpecs:           25,
-		AutoProposeEnabled:            true,
-		AutoProposeMinDistinctPRs:     2,
-		AutoProposeWindowHours:        72,
-		ProposalTTLHours:              72,
-		AIMonthlyTokenBudget:          5_000_000,
-		AIDailyCostCapUSD:             25.0,
-		MCPRecordRateLimitPer15m:      15,
-		MCPBundleMaxEstTokens:         8_000,
-		MCPDailyResponseTokenCeiling:  2_000_000,
-		AIAutoRevokeRunawayAgentToken: false,
-		AutonomyTemplate:              TemplateSupervisedHITL,
-		ShadowMode:                    false,
-		AutonomyPaused:                false,
-		AutoQuarantineMode:            AutoQuarantineModePropose,
-		AutoQuarantineMinDistinctPRs:  3,
-		AutoQuarantineWindowHours:     72,
-		AutoQuarantineMinConfidence:   0.90,
-		ReproposeCooldownHours:        24,
-		RequireHumanApproval:          false,
-		AllowAutoQuarantine:           true,
-		HardMaxAutoQuarantineRatio:    DefaultMaxAutoQuarantineRatio,
-		AgentsCannotSelfApprove:       true,
-		JiraDoneRequiresBurnIn:        true,
+		DefaultEnforcementMode:         ModeSoftFail,
+		SLADays:                        14,
+		SLAEscalationTeamHours:         48,
+		SLAEscalationEMHours:           120,
+		StaleSpecRetireDays:            30,
+		BurnInRuns:                     10,
+		RecoveryPassThreshold:          3,
+		HeartbeatIntervalHours:         24,
+		AutoUnquarantineAfterBurnIn:    false,
+		DriftBlocksCI:                  false,
+		MaxQuarantinedSpecs:            25,
+		AutoProposeEnabled:             true,
+		AutoProposeMinDistinctPRs:      2,
+		AutoProposeWindowHours:         72,
+		ProposalTTLHours:               72,
+		AIMonthlyTokenBudget:           5_000_000,
+		AIDailyCostCapUSD:              25.0,
+		MCPRecordRateLimitPer15m:       15,
+		MCPBundleMaxEstTokens:          8_000,
+		MCPDailyResponseTokenCeiling:   2_000_000,
+		AIAutoRevokeRunawayAgentToken:  false,
+		AutonomyTemplate:               TemplateSupervisedHITL,
+		ShadowMode:                     false,
+		AutonomyPaused:                 false,
+		AutoQuarantineMode:             AutoQuarantineModePropose,
+		AutoQuarantineMinDistinctPRs:   3,
+		AutoQuarantineWindowHours:      72,
+		AutoQuarantineMinConfidence:    0.90,
+		ReproposeCooldownHours:         24,
+		RequireHumanApproval:           false,
+		AllowAutoQuarantine:            true,
+		HardMaxAutoQuarantineRatio:     DefaultMaxAutoQuarantineRatio,
+		AgentsCannotSelfApprove:        true,
+		JiraDoneRequiresBurnIn:         true,
+		FingerprintMessageScrubbers:    []fingerprint.MessageScrubberRule{},
+		FingerprintIgnoreFramePrefixes: []string{},
+		FingerprintRulesRevision:       "",
 	}
 }
 
@@ -442,6 +460,8 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 		"hard_max_auto_quarantine_ratio":     {Source: SourcePlatformDefault},
 		"agents_cannot_self_approve":         {Source: SourcePlatformDefault},
 		"jira_done_requires_burnin":          {Source: SourcePlatformDefault},
+		"fingerprint_message_scrubbers":      {Source: SourcePlatformDefault},
+		"fingerprint_ignore_frame_prefixes":  {Source: SourcePlatformDefault},
 	}
 
 	clamped := make([]ClampedField, 0)
@@ -775,7 +795,35 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 				ClampedBy: "platform_hard_limit",
 			}
 		}
+
+		if ov.FingerprintMessageScrubbers != nil {
+			cand := fingerprint.Stage1Options{MessageScrubbers: *ov.FingerprintMessageScrubbers}
+			if _, err := fingerprint.CompileStage1Options(cand); err == nil {
+				norm := fingerprint.NormalizeStage1Options(cand)
+				eff.FingerprintMessageScrubbers = norm.MessageScrubbers
+				p := FieldProvenance{Source: layer.Source, Ref: layer.Ref}
+				if len(norm.MessageScrubbers) > 0 {
+					p.DefaultValue = []fingerprint.MessageScrubberRule{}
+				}
+				prov["fingerprint_message_scrubbers"] = p
+			}
+		}
+
+		if ov.FingerprintIgnoreFramePrefixes != nil {
+			cand := fingerprint.Stage1Options{IgnoreFramePrefixes: *ov.FingerprintIgnoreFramePrefixes}
+			if _, err := fingerprint.CompileStage1Options(cand); err == nil {
+				norm := fingerprint.NormalizeStage1Options(cand)
+				eff.FingerprintIgnoreFramePrefixes = norm.IgnoreFramePrefixes
+				p := FieldProvenance{Source: layer.Source, Ref: layer.Ref}
+				if len(norm.IgnoreFramePrefixes) > 0 {
+					p.DefaultValue = []string{}
+				}
+				prov["fingerprint_ignore_frame_prefixes"] = p
+			}
+		}
 	}
+
+	eff.FingerprintRulesRevision = fingerprint.ComputeRulesRevision(eff.FingerprintOptions())
 
 	// Ensure EM escalation threshold strictly follows Team escalation threshold.
 	if eff.SLAEscalationEMHours <= eff.SLAEscalationTeamHours {
@@ -1026,6 +1074,12 @@ func resolveLayers(orgOv Overrides, orgRef string, layers []Layer) ResolvedPolic
 	}
 	if eff.HardMaxAutoQuarantineRatio != defaults.HardMaxAutoQuarantineRatio {
 		nonDefault = append(nonDefault, "hard_max_auto_quarantine_ratio")
+	}
+	if len(eff.FingerprintMessageScrubbers) > 0 {
+		nonDefault = append(nonDefault, "fingerprint_message_scrubbers")
+	}
+	if len(eff.FingerprintIgnoreFramePrefixes) > 0 {
+		nonDefault = append(nonDefault, "fingerprint_ignore_frame_prefixes")
 	}
 	sort.Strings(nonDefault)
 

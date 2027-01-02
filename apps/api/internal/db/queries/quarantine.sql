@@ -283,15 +283,16 @@ INSERT INTO failure_signatures (
     normalized_message,
     stack_anchor,
     failed_locator,
-    is_primary
+    is_primary,
+    rules_revision
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 ON CONFLICT (org_id, quarantine_record_id, structural_hash) DO UPDATE
 SET is_primary = failure_signatures.is_primary OR EXCLUDED.is_primary
-RETURNING id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, created_at;
+RETURNING id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, created_at;
 
 -- name: ListFailureSignaturesByRecord :many
-SELECT id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, created_at
+SELECT id, org_id, quarantine_record_id, structural_hash, error_type, normalized_message, stack_anchor, failed_locator, is_primary, rules_revision, created_at
 FROM failure_signatures
 WHERE org_id = $1 AND quarantine_record_id = $2
 ORDER BY is_primary DESC, created_at ASC;
@@ -304,6 +305,63 @@ SELECT EXISTS (
       AND quarantine_record_id = $2
       AND structural_hash = $3
 )::boolean AS matched;
+
+-- name: HasMatchingLegacyFailureSignature :one
+SELECT EXISTS (
+    SELECT 1
+    FROM failure_signatures
+    WHERE org_id = $1
+      AND quarantine_record_id = $2
+      AND structural_hash = $3
+      AND rules_revision = ''
+)::boolean AS matched;
+
+-- name: ListActiveQuarantineSpecsForRepoOrdered :many
+SELECT
+    qr.id AS quarantine_record_id,
+    ts.id AS test_spec_id,
+    ts.suite,
+    ts.file_path,
+    ts.canonical_name,
+    ts.variant_key
+FROM quarantine_records qr
+JOIN test_specs ts
+  ON ts.org_id = qr.org_id AND ts.id = qr.test_spec_id
+WHERE qr.org_id = $1
+  AND ts.repo_id = $2
+  AND qr.resolved_at IS NULL
+  AND qr.status IN (
+      'PROPOSED_QUARANTINE',
+      'QUARANTINED',
+      'DRIFT_DETECTED',
+      'DIAGNOSING',
+      'CANDIDATE_RECOVERY',
+      'PROPOSED_UNQUARANTINE'
+  )
+ORDER BY ts.id ASC, qr.id ASC;
+
+-- name: GetLatestResultBySpecAndHash :one
+SELECT error_type, error_message, stack_trace, failed_locator
+FROM test_run_results
+WHERE org_id = $1
+  AND test_spec_id = $2
+  AND structural_hash = $3
+ORDER BY created_at DESC
+LIMIT 1;
+
+-- name: GetLatestResultByWildcardSpecAndHash :one
+SELECT trr.error_type, trr.error_message, trr.stack_trace, trr.failed_locator
+FROM test_run_results trr
+JOIN test_specs ts
+  ON ts.org_id = trr.org_id AND ts.id = trr.test_spec_id
+WHERE trr.org_id = $1
+  AND ts.repo_id = $2
+  AND ts.suite = $3
+  AND ts.file_path = $4
+  AND ts.canonical_name = $5
+  AND trr.structural_hash = $6
+ORDER BY trr.created_at DESC
+LIMIT 1;
 
 -- name: CreateTestRun :one
 INSERT INTO test_runs (

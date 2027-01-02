@@ -265,6 +265,7 @@ type FailureSignature struct {
 	EmbeddingModel     pgtype.Text     `json:"embedding_model"`
 	IsPrimary          bool            `json:"is_primary"`
 	CreatedAt          time.Time       `json:"created_at"`
+	RulesRevision      string          `json:"rules_revision"`
 }
 
 type GithubCheckRun struct {

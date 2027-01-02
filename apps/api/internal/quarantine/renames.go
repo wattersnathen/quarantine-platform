@@ -1288,6 +1288,7 @@ func migrateRenamesTx(
 					StackAnchor:        anchorBytes,
 					FailedLocator:      sig.FailedLocator,
 					IsPrimary:          false,
+					RulesRevision:      sig.RulesRevision,
 				}); err != nil {
 					return MigrateRenamesResult{}, err
 				}

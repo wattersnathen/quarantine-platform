@@ -316,7 +316,7 @@ func validateConfig(cfg *Config) error {
 	}
 	cfg.ReportFormat = strings.TrimSpace(cfg.ReportFormat)
 	if !report.SupportedFormat(cfg.ReportFormat) {
-		return fmt.Errorf("unsupported report-format %q (supported: playwright-json, junit, ctrf, go-test-json, xcresult)", cfg.ReportFormat)
+		return fmt.Errorf("unsupported report-format %q (supported: playwright-json, junit, ctrf, go-test-json, xcresult, rspec-json, trx, rust-nextest, cargo-test-json)", cfg.ReportFormat)
 	}
 	cfg.ReportPath = strings.TrimSpace(cfg.ReportPath)
 	if cfg.ReportPath == "" && cfg.ReportFormat != "go-test-json" {

@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	sqlcdb "github.com/wattersnathen/quarantine-platform/apps/api/internal/db/sqlc"
 	"github.com/wattersnathen/quarantine-platform/apps/api/internal/policy"
@@ -214,6 +216,7 @@ func (s *Service) UpdateOrganizationPolicyWithPreconditions(ctx context.Context,
 		if err != nil {
 			return err
 		}
+		oldOrgSnap := policy.Resolve(locked.PlanLimits, "org:"+locked.Slug, nil, "", nil)
 		org, err := q.UpdateOrganizationPolicy(ctx, sqlcdb.UpdateOrganizationPolicyParams{
 			ID:         tc.OrgID,
 			PlanLimits: encoded,
@@ -226,6 +229,43 @@ func (s *Service) UpdateOrganizationPolicyWithPreconditions(ctx context.Context,
 		}
 
 		snap := policy.Resolve(org.PlanLimits, "org:"+org.Slug, nil, "", nil)
+		if oldOrgSnap.Effective.FingerprintRulesRevision != snap.Effective.FingerprintRulesRevision {
+			repos, rErr := q.ListRepositories(ctx, tc.OrgID)
+			if rErr != nil {
+				return rErr
+			}
+			sort.Slice(repos, func(i, j int) bool {
+				return repos[i].ID.String() < repos[j].ID.String()
+			})
+			for _, repoRow := range repos {
+				if _, lErr := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
+					OrgID: tc.OrgID,
+					ID:    repoRow.ID,
+				}); lErr != nil {
+					if errors.Is(lErr, pgx.ErrNoRows) {
+						continue
+					}
+					return lErr
+				}
+				// Re-fetch live repository state AFTER acquiring LockRepositoryForUpdate so
+				// concurrent repo policy edits cannot cause stale-snapshot migration skips.
+				freshRepo, fErr := q.GetRepositoryByID(ctx, sqlcdb.GetRepositoryByIDParams{
+					OrgID: tc.OrgID,
+					ID:    repoRow.ID,
+				})
+				if fErr != nil {
+					if errors.Is(fErr, pgx.ErrNoRows) {
+						continue
+					}
+					return fErr
+				}
+				oldRepoSnap := resolveSnapshotFromRows(locked, freshRepo, nil)
+				newRepoSnap := resolveSnapshotFromRows(org, freshRepo, nil)
+				if err := migrateRepoActiveSignaturesTx(ctx, q, tc, freshRepo, oldRepoSnap, newRepoSnap); err != nil {
+					return err
+				}
+			}
+		}
 		evPayload, err := json.Marshal(map[string]any{
 			"org_id":          org.ID,
 			"resolved_policy": snap,
@@ -286,6 +326,14 @@ func (s *Service) UpdateRepositoryPolicyWithPreconditions(ctx context.Context, r
 
 	var out EffectivePolicyWithBudget
 	err = tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		// Acquire canonical top-down locks: organizations FOR SHARE -> repositories FOR NO KEY UPDATE
+		// so concurrent org-policy fingerprint migrations serialize cleanly without deadlocks (Invariant #25).
+		if _, err := q.LockOrganizationForShare(ctx, tc.OrgID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
 		if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
 			OrgID: tc.OrgID,
 			ID:    repoID,
@@ -332,6 +380,7 @@ func (s *Service) UpdateRepositoryPolicyWithPreconditions(ctx context.Context, r
 		if err != nil {
 			return err
 		}
+		oldSnap := resolveSnapshotFromRows(org, existingRepo, nil)
 		repoRow, err := q.UpdateRepositoryPolicy(ctx, sqlcdb.UpdateRepositoryPolicyParams{
 			OrgID:                  tc.OrgID,
 			ID:                     repoID,
@@ -348,6 +397,9 @@ func (s *Service) UpdateRepositoryPolicyWithPreconditions(ctx context.Context, r
 		}
 
 		snap := resolveSnapshotFromRows(org, repoRow, nil)
+		if err := migrateRepoActiveSignaturesTx(ctx, q, tc, repoRow, oldSnap, snap); err != nil {
+			return err
+		}
 		budget, err := computeRepoBudgetTx(ctx, q, tc.OrgID, repoID, snap.Effective.MaxQuarantinedSpecs)
 		if err != nil {
 			return err
@@ -429,6 +481,13 @@ func (s *Service) SyncRepositoryPolicyYAML(ctx context.Context, repoID uuid.UUID
 
 	var out EffectivePolicyWithBudget
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
+		// Canonical top-down lock order: organizations FOR SHARE -> repositories FOR NO KEY UPDATE (Invariant #25).
+		if _, err := q.LockOrganizationForShare(ctx, tc.OrgID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
 		if _, err := q.LockRepositoryForUpdate(ctx, sqlcdb.LockRepositoryForUpdateParams{
 			OrgID: tc.OrgID,
 			ID:    repoID,
@@ -469,6 +528,7 @@ func (s *Service) SyncRepositoryPolicyYAML(ctx context.Context, repoID uuid.UUID
 		if err != nil {
 			return err
 		}
+		oldSnap := resolveSnapshotFromRows(org, existingRepo, nil)
 		repoRow, err := q.UpdateRepositoryPolicy(ctx, sqlcdb.UpdateRepositoryPolicyParams{
 			OrgID:                  tc.OrgID,
 			ID:                     repoID,
@@ -485,6 +545,9 @@ func (s *Service) SyncRepositoryPolicyYAML(ctx context.Context, repoID uuid.UUID
 		}
 
 		snap := resolveSnapshotFromRows(org, repoRow, nil)
+		if err := migrateRepoActiveSignaturesTx(ctx, q, tc, repoRow, oldSnap, snap); err != nil {
+			return err
+		}
 		budget, err := computeRepoBudgetTx(ctx, q, tc.OrgID, repoID, snap.Effective.MaxQuarantinedSpecs)
 		if err != nil {
 			return err
@@ -631,4 +694,185 @@ func resolveSpecPolicyWithOrgRepoTx(
 		return policy.ResolvedPolicySnapshot{}, sqlcdb.Organization{}, sqlcdb.Repository{}, err
 	}
 	return resolveSnapshotFromRows(org, repo, specCtx), org, repo, nil
+}
+
+// migrateRepoActiveSignaturesTx transactionally appends migrated Stage 1 failure_signatures
+// aliases for all active quarantines in repoRow whenever declarative RE2 scrubbers or
+// ignore_frame_prefixes change (Slice 9A, US-10). Existing signatures are never deleted
+// (Invariant #10), locks are acquired in strict canonical order (repositories -> test_specs
+// -> quarantine_records, Invariant #25), and an immutable audit event is recorded.
+func migrateRepoActiveSignaturesTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	tc tenant.Context,
+	repoRow sqlcdb.Repository,
+	oldSnap, newSnap policy.ResolvedPolicySnapshot,
+) error {
+	oldRev := oldSnap.Effective.FingerprintRulesRevision
+	newRev := newSnap.Effective.FingerprintRulesRevision
+	if oldRev == newRev {
+		return nil
+	}
+
+	compiledNew, err := fingerprint.CompileStage1Options(newSnap.Effective.FingerprintOptions())
+	if err != nil {
+		return err
+	}
+
+	activeRows, err := q.ListActiveQuarantineSpecsForRepoOrdered(ctx, sqlcdb.ListActiveQuarantineSpecsForRepoOrderedParams{
+		OrgID:  tc.OrgID,
+		RepoID: repoRow.ID,
+	})
+	if err != nil {
+		return err
+	}
+
+	migratedRecords := 0
+	addedSignatures := 0
+
+	for _, row := range activeRows {
+		// Strict canonical lock order: test_specs FOR UPDATE -> quarantine_records FOR UPDATE.
+		specLocked, err := q.GetTestSpecByIDForUpdate(ctx, sqlcdb.GetTestSpecByIDForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    row.TestSpecID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		recLocked, err := q.GetQuarantineRecordByIDForUpdate(ctx, sqlcdb.GetQuarantineRecordByIDForUpdateParams{
+			OrgID: tc.OrgID,
+			ID:    row.QuarantineRecordID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		if recLocked.ResolvedAt != nil || recLocked.TestSpecID != specLocked.ID {
+			continue
+		}
+
+		sigs, err := q.ListFailureSignaturesByRecord(ctx, sqlcdb.ListFailureSignaturesByRecordParams{
+			OrgID:              tc.OrgID,
+			QuarantineRecordID: recLocked.ID,
+		})
+		if err != nil {
+			return err
+		}
+		if len(sigs) == 0 {
+			continue
+		}
+
+		existingHashes := make(map[string]struct{}, len(sigs)*2)
+		for _, sig := range sigs {
+			existingHashes[sig.StructuralHash] = struct{}{}
+		}
+
+		recordAdded := 0
+		for _, sig := range sigs {
+			// Pass A: Recompute exact fingerprint from latest raw test_run_results matching this stored hash.
+			rawFound := false
+			var rawInput fingerprint.FailureInput
+			hashParam := pgtype.Text{String: sig.StructuralHash, Valid: true}
+			if specLocked.VariantKey == "*" {
+				if rawRow, rErr := q.GetLatestResultByWildcardSpecAndHash(ctx, sqlcdb.GetLatestResultByWildcardSpecAndHashParams{
+					OrgID:          tc.OrgID,
+					RepoID:         repoRow.ID,
+					Suite:          specLocked.Suite,
+					FilePath:       specLocked.FilePath,
+					CanonicalName:  specLocked.CanonicalName,
+					StructuralHash: hashParam,
+				}); rErr == nil {
+					rawFound = true
+					rawInput = fingerprint.FailureInput{
+						ErrorType:     rawRow.ErrorType,
+						ErrorMessage:  rawRow.ErrorMessage,
+						StackTrace:    rawRow.StackTrace,
+						FailedLocator: rawRow.FailedLocator,
+					}
+				} else if !errors.Is(rErr, pgx.ErrNoRows) {
+					return rErr
+				}
+			} else {
+				if rawRow, rErr := q.GetLatestResultBySpecAndHash(ctx, sqlcdb.GetLatestResultBySpecAndHashParams{
+					OrgID:          tc.OrgID,
+					TestSpecID:     specLocked.ID,
+					StructuralHash: hashParam,
+				}); rErr == nil {
+					rawFound = true
+					rawInput = fingerprint.FailureInput{
+						ErrorType:     rawRow.ErrorType,
+						ErrorMessage:  rawRow.ErrorMessage,
+						StackTrace:    rawRow.StackTrace,
+						FailedLocator: rawRow.FailedLocator,
+					}
+				} else if !errors.Is(rErr, pgx.ErrNoRows) {
+					return rErr
+				}
+			}
+
+			if rawFound {
+				recomputed := fingerprint.ComputeStage1WithCompiled(rawInput, compiledNew)
+				if _, exists := existingHashes[recomputed.StructuralHash]; !exists {
+					if _, err := insertSignatureTx(ctx, q, tc.OrgID, recLocked.ID, recomputed, false, newRev); err != nil {
+						return err
+					}
+					existingHashes[recomputed.StructuralHash] = struct{}{}
+					recordAdded++
+				}
+			}
+
+			// Pass B: Apply new declarative RE2/ignore rules directly to stored normalized signature
+			// ONLY when raw test_run_results evidence is unavailable (e.g. manually quarantined specs),
+			// preventing synthetic hybrid hashes when Pass A already recomputed from raw evidence.
+			if !rawFound && !compiledNew.IsEmpty() {
+				var anchor []string
+				if len(sig.StackAnchor) > 0 {
+					_ = json.Unmarshal(sig.StackAnchor, &anchor)
+				}
+				if migrated, changed := fingerprint.MigrateNormalizedSignature(
+					sig.ErrorType, sig.NormalizedMessage, anchor, sig.FailedLocator, compiledNew,
+				); changed {
+					if _, exists := existingHashes[migrated.StructuralHash]; !exists {
+						if _, err := insertSignatureTx(ctx, q, tc.OrgID, recLocked.ID, migrated, false, newRev); err != nil {
+							return err
+						}
+						existingHashes[migrated.StructuralHash] = struct{}{}
+						recordAdded++
+					}
+				}
+			}
+		}
+
+		if recordAdded > 0 {
+			migratedRecords++
+			addedSignatures += recordAdded
+		}
+	}
+
+	evPayload, err := json.Marshal(map[string]any{
+		"repo_id":            repoRow.ID,
+		"old_rules_revision": oldRev,
+		"new_rules_revision": newRev,
+		"scanned_records":    len(activeRows),
+		"migrated_records":   migratedRecords,
+		"added_signatures":   addedSignatures,
+		"resolved_policy":    newSnap,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = q.InsertDomainEvent(ctx, sqlcdb.InsertDomainEventParams{
+		OrgID:       tc.OrgID,
+		EventType:   "quarantine.signatures.migrated",
+		AggregateID: repoRow.ID,
+		ActorID:     tc.ActorID,
+		ActorType:   tc.ActorType,
+		Payload:     evPayload,
+	})
+	return err
 }

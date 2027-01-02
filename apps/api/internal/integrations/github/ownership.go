@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 const (
 	// Cap GitHub Contents/Commits responses at 5 MiB (sufficient for GitHub's 3 MB base64-encoded CODEOWNERS).
 	maxOwnershipResponseBytes = 5 << 20
+	// Cap configured path_prefixes considered during ownership lookup to bound GitHub API probes.
+	maxOwnershipPathPrefixes = 10
 )
 
 var (
@@ -43,6 +46,7 @@ type OwnershipRequest struct {
 	RepoFullName   string
 	Ref            string
 	FilePath       string
+	PathPrefixes   []string
 }
 
 // OwnershipResult captures the resolved owner handle, team, and provenance source.
@@ -176,6 +180,26 @@ func (c *HTTPOwnershipClient) ResolveOwnership(ctx context.Context, req Ownershi
 		return OwnershipResult{}, err
 	}
 
+	candidatePaths := buildOwnershipCandidatePaths(filePath, req.PathPrefixes)
+
+	type blameProbe struct {
+		probed bool
+		found  bool
+		owner  string
+	}
+	blameCache := make(map[string]blameProbe, len(candidatePaths))
+	probeBlame := func(p string) (string, bool, error) {
+		if cached, ok := blameCache[p]; ok {
+			return cached.owner, cached.found, nil
+		}
+		ownerLogin, found, err := c.fetchLastCommitAuthor(ctx, token, owner, repo, p, ref)
+		if err != nil {
+			return "", false, err
+		}
+		blameCache[p] = blameProbe{probed: true, found: found, owner: ownerLogin}
+		return ownerLogin, found, nil
+	}
+
 	// Step 1: Probe standard GitHub CODEOWNERS locations in canonical priority order.
 	for _, candidate := range codeownersCandidatePaths {
 		content, found, err := c.fetchFileContent(ctx, token, owner, repo, candidate, ref)
@@ -189,12 +213,78 @@ func (c *HTTPOwnershipClient) ResolveOwnership(ctx context.Context, req Ownershi
 		if parseErr != nil {
 			return OwnershipResult{}, &DispatchError{Retryable: false, Message: parseErr.Error()}
 		}
-		match := co.Match(filePath)
-		if match.Matched {
+
+		// Evaluate CODEOWNERS across candidate repo paths (configured path_prefixes + raw path).
+		type candidateMatch struct {
+			path  string
+			match ownership.MatchResult
+		}
+		matches := make([]candidateMatch, 0, len(candidatePaths))
+		for _, candPath := range candidatePaths {
+			if m := co.Match(candPath); m.Matched {
+				matches = append(matches, candidateMatch{path: candPath, match: m})
+			}
+		}
+		if len(matches) == 1 {
+			m := matches[0].match
 			return OwnershipResult{
 				Resolved:    true,
-				OwnerHandle: match.OwnerHandle,
-				OwnerTeam:   match.OwnerTeam,
+				OwnerHandle: m.OwnerHandle,
+				OwnerTeam:   m.OwnerTeam,
+				Source:      ownership.SourceCodeowners,
+			}, nil
+		}
+		if len(matches) > 1 {
+			// If all matching candidates agree on owner+team, return immediately with zero extra API calls.
+			allAgree := true
+			first := matches[0].match
+			for _, cm := range matches[1:] {
+				if cm.match.OwnerHandle != first.OwnerHandle || cm.match.OwnerTeam != first.OwnerTeam {
+					allAgree = false
+					break
+				}
+			}
+			if allAgree {
+				return OwnershipResult{
+					Resolved:    true,
+					OwnerHandle: first.OwnerHandle,
+					OwnerTeam:   first.OwnerTeam,
+					Source:      ownership.SourceCodeowners,
+				}, nil
+			}
+			// Disambiguate conflicting prefix matches (e.g. monorepo multiple test roots or
+			// specific `/tests/` rule vs catch-all `*` rule) by probing which candidate path
+			// actually exists in git history.
+			for _, cm := range matches {
+				_, existsInGit, err := probeBlame(cm.path)
+				if err != nil {
+					return OwnershipResult{}, err
+				}
+				if existsInGit {
+					return OwnershipResult{
+						Resolved:    true,
+						OwnerHandle: cm.match.OwnerHandle,
+						OwnerTeam:   cm.match.OwnerTeam,
+						Source:      ownership.SourceCodeowners,
+					}, nil
+				}
+			}
+			// Fallback when git commits API has no history (e.g. shallow/stubbed repos):
+			// prefer the first candidate matched by a specific non-wildcard (`!= "*"`) rule.
+			for _, cm := range matches {
+				if cm.match.Pattern != "*" {
+					return OwnershipResult{
+						Resolved:    true,
+						OwnerHandle: cm.match.OwnerHandle,
+						OwnerTeam:   cm.match.OwnerTeam,
+						Source:      ownership.SourceCodeowners,
+					}, nil
+				}
+			}
+			return OwnershipResult{
+				Resolved:    true,
+				OwnerHandle: first.OwnerHandle,
+				OwnerTeam:   first.OwnerTeam,
 				Source:      ownership.SourceCodeowners,
 			}, nil
 		}
@@ -203,19 +293,81 @@ func (c *HTTPOwnershipClient) ResolveOwnership(ctx context.Context, req Ownershi
 		break
 	}
 
-	// Step 2: Fallback to most recent commit author for filePath (git blame equivalent).
-	blameOwner, found, err := c.fetchLastCommitAuthor(ctx, token, owner, repo, filePath, ref)
-	if err != nil {
-		return OwnershipResult{}, err
+	// Step 2: Fallback to most recent commit author for candidate repo paths (git blame equivalent).
+	for _, candPath := range candidatePaths {
+		blameOwner, found, err := probeBlame(candPath)
+		if err != nil {
+			return OwnershipResult{}, err
+		}
+		if found && blameOwner != "" {
+			return OwnershipResult{
+				Resolved:    true,
+				OwnerHandle: blameOwner,
+				Source:      ownership.SourceGitBlame,
+			}, nil
+		}
 	}
-	if !found || blameOwner == "" {
-		return OwnershipResult{}, nil
+	return OwnershipResult{}, nil
+}
+
+// buildOwnershipCandidatePaths expands a runner-relative spec path using configured GitHub
+// path_prefixes (e.g. ["tests", "apps/web/e2e"]) into ordered, deduplicated repo-relative
+// candidate paths, preferring prefixed repo paths ahead of the raw runner-relative path.
+func buildOwnershipCandidatePaths(filePath string, rawPrefixes []string) []string {
+	cleanFile := cleanRelativeRepoPath(filePath)
+	if cleanFile == "" {
+		return nil
 	}
-	return OwnershipResult{
-		Resolved:    true,
-		OwnerHandle: blameOwner,
-		Source:      ownership.SourceGitBlame,
-	}, nil
+	out := make([]string, 0, len(rawPrefixes)+1)
+	seen := make(map[string]struct{}, len(rawPrefixes)+1)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+
+	prefixCount := 0
+	for _, raw := range rawPrefixes {
+		if prefixCount >= maxOwnershipPathPrefixes {
+			break
+		}
+		pref := cleanRelativeRepoPath(raw)
+		if pref == "" {
+			continue
+		}
+		prefixCount++
+		// Do not double-prefix paths that already start with this configured prefix.
+		if cleanFile == pref || strings.HasPrefix(cleanFile, pref+"/") {
+			continue
+		}
+		add(pref + "/" + cleanFile)
+	}
+	add(cleanFile)
+	return out
+}
+
+func cleanRelativeRepoPath(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	// Reject explicit traversal segments before path.Clean collapses them.
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	cleaned := path.Clean("/" + s)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	return cleaned
 }
 
 func (c *HTTPOwnershipClient) resolveToken(ctx context.Context, req OwnershipRequest) (string, error) {

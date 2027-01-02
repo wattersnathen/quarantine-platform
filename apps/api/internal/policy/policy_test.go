@@ -8,7 +8,7 @@ import (
 
 func TestResolve_DefaultsWhenEmpty(t *testing.T) {
 	snap := Resolve(nil, "org:1", nil, "repo:1", nil)
-	if snap.Effective != PlatformDefaults() {
+	if !reflect.DeepEqual(snap.Effective, PlatformDefaults()) {
 		t.Fatalf("expected platform defaults, got %+v", snap.Effective)
 	}
 	if len(snap.NonDefaultKeys) != 0 {
@@ -336,5 +336,68 @@ func TestResolve_AutonomyTemplatesOrgCeilingsHumanLocksAndPause(t *testing.T) {
 	}
 	if _, err := ParseAndValidateYAML([]byte("hard_disallow_auto_quarantine: true\n"), "abc1234"); err == nil {
 		t.Fatalf("expected hard_disallow_auto_quarantine to be rejected in repo YAML")
+	}
+}
+
+func TestResolve_DeclarativeFingerprintRulesAndProvenance(t *testing.T) {
+	orgRaw := []byte(`{
+		"fingerprint_message_scrubbers": [
+			{"name": "acct", "pattern": "acct_[0-9]+", "replacement": "<ACCT_ID>"}
+		],
+		"fingerprint_ignore_frame_prefixes": ["packages/shared-helpers/"]
+	}`)
+	if _, err := DecodeStrictJSON(orgRaw, true); err != nil {
+		t.Fatalf("expected valid org fingerprint rules JSON, got %v", err)
+	}
+
+	// Repo inherits org rules when keys are omitted.
+	inherited := Resolve(orgRaw, "org:acme", nil, "repo:acme/app", nil)
+	if len(inherited.Effective.FingerprintMessageScrubbers) != 1 ||
+		len(inherited.Effective.FingerprintIgnoreFramePrefixes) != 1 ||
+		inherited.Effective.FingerprintRulesRevision == "" {
+		t.Fatalf("expected inherited fingerprint rules + revision, got %+v", inherited.Effective)
+	}
+	if inherited.Provenance["fingerprint_message_scrubbers"].Source != SourceOrgPolicy {
+		t.Fatalf("expected org_policy provenance, got %+v", inherited.Provenance["fingerprint_message_scrubbers"])
+	}
+
+	// Repo YAML can override with custom scrubbers and record quarantine.yaml provenance.
+	repoYAML := []byte(`
+fingerprint_message_scrubbers:
+  - name: tenant_tok
+    pattern: "ten_[a-z0-9]+"
+    replacement: "<TENANT>"
+fingerprint_ignore_frame_prefixes:
+  - "spec/support/"
+`)
+	yamlOv, err := ParseAndValidateYAML(repoYAML, "deadbeef")
+	if err != nil {
+		t.Fatalf("ParseAndValidateYAML fingerprint rules failed: %v", err)
+	}
+	if yamlOv.FingerprintMessageScrubbers == nil || len(*yamlOv.FingerprintMessageScrubbers) != 1 {
+		t.Fatalf("expected 1 YAML scrubber, got %+v", yamlOv.FingerprintMessageScrubbers)
+	}
+
+	// Repo explicit empty [] clears org-level rules cleanly.
+	repoClear := []byte(`{"fingerprint_message_scrubbers": [], "fingerprint_ignore_frame_prefixes": []}`)
+	if _, err := DecodeStrictJSON(repoClear, false); err != nil {
+		t.Fatalf("expected explicit empty [] clear to decode cleanly, got %v", err)
+	}
+	cleared := Resolve(orgRaw, "org:acme", repoClear, "repo:acme/app", nil)
+	if len(cleared.Effective.FingerprintMessageScrubbers) != 0 ||
+		len(cleared.Effective.FingerprintIgnoreFramePrefixes) != 0 ||
+		cleared.Effective.FingerprintRulesRevision != "" {
+		t.Fatalf("expected explicit [] to clear rules and revision, got %+v", cleared.Effective)
+	}
+
+	// Invalid RE2 or empty-matching pattern MUST be rejected strictly in both JSON and YAML.
+	if _, err := DecodeStrictJSON([]byte(`{"fingerprint_message_scrubbers": [{"pattern": "[bad", "replacement": "<X>"}]}`), false); err == nil {
+		t.Fatalf("expected invalid RE2 pattern to fail DecodeStrictJSON")
+	}
+	if _, err := DecodeStrictJSON([]byte(`{"fingerprint_message_scrubbers": [{"pattern": ".*", "replacement": "<X>"}]}`), false); err == nil {
+		t.Fatalf("expected empty-matching regex to fail DecodeStrictJSON")
+	}
+	if _, err := ParseAndValidateYAML([]byte("fingerprint_ignore_frame_prefixes:\n  - \"\"\n"), "abc1234"); err == nil {
+		t.Fatalf("expected blank ignore prefix to fail ParseAndValidateYAML")
 	}
 }

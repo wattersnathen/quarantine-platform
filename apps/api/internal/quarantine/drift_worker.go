@@ -109,14 +109,16 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 
 	// Step 1: Short tenant-scoped read transaction (FORCE ROW LEVEL SECURITY).
 	var (
-		resRow        sqlcdb.GetTestRunResultForDriftRow
-		recDetail     sqlcdb.GetQuarantineDetailByIDRow
-		signatures    []sqlcdb.ListFailureSignaturesForDriftByRecordRow
-		alreadyDone   bool
-		observedFP    fingerprint.Stage1Fingerprint
-		observedHash  string
-		expectedCycle int32
-		readState     State
+		resRow            sqlcdb.GetTestRunResultForDriftRow
+		recDetail         sqlcdb.GetQuarantineDetailByIDRow
+		signatures        []sqlcdb.ListFailureSignaturesForDriftByRecordRow
+		alreadyDone       bool
+		observedFP        fingerprint.Stage1Fingerprint
+		observedHash      string
+		resRowHash        string
+		readRulesRevision string
+		expectedCycle     int32
+		readState         State
 	)
 	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		// Idempotency check: if an incident already exists for trigger_result_id, succeed cleanly.
@@ -165,13 +167,15 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		}
 
 		// Shadow Mode guard: never invoke external LLMs or mutate live drift state when shadow_mode=true.
-		if readPolicy, _, pErr := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, recDetail.RepoID, &policy.SpecMatchContext{
+		readPolicy, _, pErr := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, recDetail.RepoID, &policy.SpecMatchContext{
 			FilePath: recDetail.FilePath,
 			Suite:    recDetail.Suite,
 			Variant:  recDetail.VariantKey,
-		}); pErr != nil {
+		})
+		if pErr != nil {
 			return pErr
-		} else if readPolicy.Effective.ShadowMode {
+		}
+		if readPolicy.Effective.ShadowMode {
 			alreadyDone = true
 			return nil
 		}
@@ -188,26 +192,41 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 		}
 		readState = State(recDetail.Status)
 
-		observedFP = fingerprint.ComputeStage1(fingerprint.FailureInput{
+		compiledFP, _ := fingerprint.CompileStage1Options(readPolicy.Effective.FingerprintOptions())
+		readRulesRevision = compiledFP.Revision()
+		rawFailInput := fingerprint.FailureInput{
 			ErrorType:     resRow.ErrorType,
 			ErrorMessage:  resRow.ErrorMessage,
 			StackTrace:    resRow.StackTrace,
 			FailedLocator: resRow.FailedLocator,
-		})
+		}
+		observedFP = fingerprint.ComputeStage1WithCompiled(rawFailInput, compiledFP)
+		resRowHash = ""
+		if resRow.StructuralHash.Valid {
+			resRowHash = strings.TrimSpace(resRow.StructuralHash.String)
+		}
+		// Always pair observedHash with observedFP under active rules when raw failure signal exists
+		// so rule updates between ingest and classification never corrupt observed_hash vs normalized_message.
 		observedHash = observedFP.StructuralHash
-		if resRow.StructuralHash.Valid && strings.TrimSpace(resRow.StructuralHash.String) != "" {
-			observedHash = strings.TrimSpace(resRow.StructuralHash.String)
+		if !hasFailureSignal(rawFailInput) && resRowHash != "" {
+			observedHash = resRowHash
 		}
 
-		// Short-circuit before calling external LLM/embedder if a concurrent worker or human
-		// already attached this structural_hash to the quarantine record!
-		matched, err := q.HasMatchingFailureSignature(tenantCtx, sqlcdb.HasMatchingFailureSignatureParams{
-			OrgID:              job.Args.OrgID,
-			QuarantineRecordID: recDetail.ID,
-			StructuralHash:     observedHash,
-		})
+		// Short-circuit before calling external LLM/embedder if a concurrent worker, human, or
+		// transactional signature migration already attached this signature under active or stored hash!
+		matched, err := hasMatchingFailureSignatureTx(tenantCtx, q, job.Args.OrgID, recDetail.ID, rawFailInput, observedHash, compiledFP)
 		if err != nil {
 			return err
+		}
+		if !matched && resRowHash != "" && resRowHash != observedHash {
+			matched, err = q.HasMatchingFailureSignature(tenantCtx, sqlcdb.HasMatchingFailureSignatureParams{
+				OrgID:              job.Args.OrgID,
+				QuarantineRecordID: recDetail.ID,
+				StructuralHash:     resRowHash,
+			})
+			if err != nil {
+				return err
+			}
 		}
 		if matched {
 			alreadyDone = true
@@ -796,14 +815,45 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			return err
 		}
 
-		// Re-check whether a concurrent worker or human already attached this exact signature.
-		matched, err := q.HasMatchingFailureSignature(tenantCtx, sqlcdb.HasMatchingFailureSignatureParams{
-			OrgID:              job.Args.OrgID,
-			QuarantineRecordID: rec.ID,
-			StructuralHash:     observedHash,
+		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, spec.RepoID, &policy.SpecMatchContext{
+			FilePath: spec.FilePath,
+			Suite:    spec.Suite,
+			Variant:  spec.VariantKey,
 		})
 		if err != nil {
 			return err
+		}
+		if resolvedPolicy.Effective.ShadowMode {
+			return nil
+		}
+
+		// Re-check whether fingerprint rules changed while the judge ran; if so, recompute
+		// observedFP & observedHash under locked rules so persisted drift_incidents and
+		// auto-aliased failure_signatures always remain internally consistent with rules_revision.
+		lockedCompiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
+		lockedRawInput := fingerprint.FailureInput{
+			ErrorType:     resRow.ErrorType,
+			ErrorMessage:  resRow.ErrorMessage,
+			StackTrace:    resRow.StackTrace,
+			FailedLocator: resRow.FailedLocator,
+		}
+		if lockedCompiledFP.Revision() != readRulesRevision && hasFailureSignal(lockedRawInput) {
+			observedFP = fingerprint.ComputeStage1WithCompiled(lockedRawInput, lockedCompiledFP)
+			observedHash = observedFP.StructuralHash
+		}
+		matched, err := hasMatchingFailureSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, lockedRawInput, observedHash, lockedCompiledFP)
+		if err != nil {
+			return err
+		}
+		if !matched && resRowHash != "" && resRowHash != observedHash {
+			matched, err = q.HasMatchingFailureSignature(tenantCtx, sqlcdb.HasMatchingFailureSignatureParams{
+				OrgID:              job.Args.OrgID,
+				QuarantineRecordID: rec.ID,
+				StructuralHash:     resRowHash,
+			})
+			if err != nil {
+				return err
+			}
 		}
 		if matched {
 			return nil
@@ -823,18 +873,6 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 			if activeHashExists {
 				return nil
 			}
-		}
-
-		resolvedPolicy, _, err := resolveSpecPolicyWithRepoTx(tenantCtx, q, job.Args.OrgID, spec.RepoID, &policy.SpecMatchContext{
-			FilePath: spec.FilePath,
-			Suite:    spec.Suite,
-			Variant:  spec.VariantKey,
-		})
-		if err != nil {
-			return err
-		}
-		if resolvedPolicy.Effective.ShadowMode {
-			return nil
 		}
 
 		stackAnchorBytes, err := json.Marshal(nonNilStringSlice(observedFP.StackAnchor))
@@ -917,6 +955,7 @@ func (w *DriftClassifyWorker) Work(ctx context.Context, job *river.Job[DriftClas
 				StackAnchor:        stackAnchorBytes,
 				FailedLocator:      observedFP.FailedLocator,
 				IsPrimary:          false,
+				RulesRevision:      resolvedPolicy.Effective.FingerprintRulesRevision,
 			})
 			if err != nil {
 				return err

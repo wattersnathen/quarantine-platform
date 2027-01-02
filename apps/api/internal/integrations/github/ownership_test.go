@@ -143,3 +143,94 @@ func TestHTTPOwnershipClient_SanitizesUpstreamErrorBodiesAndUnconfigured(t *test
 		t.Fatalf("expected ErrOwnershipUnconfigured, got %v", err)
 	}
 }
+
+func TestHTTPOwnershipClient_PathPrefixesCodeownersAndGitBlame(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/monorepo/contents/.github/CODEOWNERS":
+			content := strings.Join([]string{
+				"* @acme/platform-default @default-owner",
+				"/apps/admin/e2e/ @acme/admin-qa @admin-owner",
+				"/tests/checkout/ @acme/payments @alice",
+			}, "\n")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":     "file",
+				"encoding": "base64",
+				"content":  base64.StdEncoding.EncodeToString([]byte(content)),
+			})
+		case "/repos/acme/monorepo/commits":
+			switch r.URL.Query().Get("path") {
+			case "tests/checkout/pay.spec.ts":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"author": map[string]any{"login": "alice"}},
+				})
+			case "tests/legacy/unowned.spec.ts":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"author": map[string]any{"login": "carol"}},
+				})
+			default:
+				_, _ = w.Write([]byte(`[]`))
+			}
+		case "/repos/acme/blameonly/contents/.github/CODEOWNERS",
+			"/repos/acme/blameonly/contents/CODEOWNERS",
+			"/repos/acme/blameonly/contents/docs/CODEOWNERS":
+			w.WriteHeader(http.StatusNotFound)
+		case "/repos/acme/blameonly/commits":
+			if r.URL.Query().Get("path") == "apps/web/e2e/checkout.spec.ts" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"author": map[string]any{"login": "dave"}},
+				})
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	orgID := uuid.New()
+	client := NewHTTPOwnershipClient(OwnershipClientConfig{
+		BaseURL:               srv.URL,
+		AllowInsecureLoopback: true,
+		Token:                 "ghs_test",
+		AllowedOrgID:          orgID,
+	})
+
+	// 1. Runner-relative path "checkout/pay.spec.ts" with multi-prefix ["apps/admin/e2e", "tests"]
+	// MUST disambiguate via git commits probe and resolve to @acme/payments @alice (NOT @admin-owner or * @default-owner).
+	res, err := client.ResolveOwnership(context.Background(), OwnershipRequest{
+		OrgID:        orgID,
+		RepoFullName: "acme/monorepo",
+		Ref:          "main",
+		FilePath:     "checkout/pay.spec.ts",
+		PathPrefixes: []string{"apps/admin/e2e", "tests", "../escape"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveOwnership with path_prefixes failed: %v", err)
+	}
+	if !res.Resolved || res.OwnerHandle != "@alice" || res.OwnerTeam != "@acme/payments" || res.Source != "codeowners" {
+		t.Fatalf("unexpected disambiguated CODEOWNERS result: %+v", res)
+	}
+
+	// 2. Git blame fallback with path_prefixes when no CODEOWNERS exists.
+	resBlame, err := client.ResolveOwnership(context.Background(), OwnershipRequest{
+		OrgID:        orgID,
+		RepoFullName: "acme/blameonly",
+		Ref:          "main",
+		FilePath:     "checkout.spec.ts",
+		PathPrefixes: []string{"apps/web/e2e"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveOwnership git_blame with path_prefixes failed: %v", err)
+	}
+	if !resBlame.Resolved || resBlame.OwnerHandle != "@dave" || resBlame.Source != "git_blame" {
+		t.Fatalf("unexpected git_blame path_prefixes result: %+v", resBlame)
+	}
+
+	// 3. Candidate builder never double-prefixes an already prefixed path, cleans redundant slashes/dots, and drops traversal prefixes.
+	cands := buildOwnershipCandidatePaths("tests/checkout/pay.spec.ts", []string{"tests", "../evil", "/./apps/web//e2e/"})
+	if len(cands) != 2 || cands[0] != "apps/web/e2e/tests/checkout/pay.spec.ts" || cands[1] != "tests/checkout/pay.spec.ts" {
+		t.Fatalf("unexpected candidate paths: %v", cands)
+	}
+}

@@ -118,6 +118,7 @@ func (s *Service) ResolveQuarantineOwnership(ctx context.Context, recordID uuid.
 	// Step 1: Short tenant-scoped read transaction.
 	var ownCtx sqlcdb.GetOwnershipResolutionContextRow
 	var detail QuarantineDetailDTO
+	var pathPrefixes []string
 	err := tenant.WithTenantQueries(ctx, s.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		row, rErr := q.GetOwnershipResolutionContext(ctx, sqlcdb.GetOwnershipResolutionContextParams{
 			OrgID: tc.OrgID,
@@ -137,6 +138,17 @@ func (s *Service) ResolveQuarantineOwnership(ctx context.Context, recordID uuid.
 			var dErr error
 			detail, dErr = loadQuarantineDetailTx(ctx, q, tc.OrgID, recordID, true)
 			return dErr
+		}
+		if ghCfg, gErr := q.GetIntegrationConfig(ctx, sqlcdb.GetIntegrationConfigParams{
+			OrgID:    tc.OrgID,
+			Provider: IntegrationProviderGitHub,
+		}); gErr == nil && ghCfg.Enabled {
+			var ghSettings GitHubWebhookSettings
+			if json.Unmarshal(ghCfg.Settings, &ghSettings) == nil {
+				pathPrefixes = ghSettings.PathPrefixes
+			}
+		} else if gErr != nil && !errors.Is(gErr, pgx.ErrNoRows) {
+			return gErr
 		}
 		return nil
 	})
@@ -179,6 +191,7 @@ func (s *Service) ResolveQuarantineOwnership(ctx context.Context, recordID uuid.
 		RepoFullName:   ownCtx.GithubFullName,
 		Ref:            ref,
 		FilePath:       ownCtx.FilePath,
+		PathPrefixes:   pathPrefixes,
 	})
 	if err != nil {
 		return ResolveOwnershipResponse{}, err
@@ -363,6 +376,7 @@ func (w *OwnershipResolveWorker) Work(ctx context.Context, job *river.Job[Resolv
 
 	// Step 1: Short tenant-scoped read transaction.
 	var ownCtx sqlcdb.GetOwnershipResolutionContextRow
+	var pathPrefixes []string
 	err := tenant.WithTenantQueries(tenantCtx, w.pool, func(q *sqlcdb.Queries, _ pgx.Tx) error {
 		row, rErr := q.GetOwnershipResolutionContext(tenantCtx, sqlcdb.GetOwnershipResolutionContextParams{
 			OrgID: job.Args.OrgID,
@@ -372,6 +386,17 @@ func (w *OwnershipResolveWorker) Work(ctx context.Context, job *river.Job[Resolv
 			return rErr
 		}
 		ownCtx = row
+		if ghCfg, gErr := q.GetIntegrationConfig(tenantCtx, sqlcdb.GetIntegrationConfigParams{
+			OrgID:    job.Args.OrgID,
+			Provider: IntegrationProviderGitHub,
+		}); gErr == nil && ghCfg.Enabled {
+			var ghSettings GitHubWebhookSettings
+			if json.Unmarshal(ghCfg.Settings, &ghSettings) == nil {
+				pathPrefixes = ghSettings.PathPrefixes
+			}
+		} else if gErr != nil && !errors.Is(gErr, pgx.ErrNoRows) {
+			return gErr
+		}
 		return nil
 	})
 	if err != nil {
@@ -410,6 +435,7 @@ func (w *OwnershipResolveWorker) Work(ctx context.Context, job *river.Job[Resolv
 		RepoFullName:   ownCtx.GithubFullName,
 		Ref:            ref,
 		FilePath:       ownCtx.FilePath,
+		PathPrefixes:   pathPrefixes,
 	})
 	if err != nil {
 		// On worker shutdown or context cancellation, return the error directly so River retries

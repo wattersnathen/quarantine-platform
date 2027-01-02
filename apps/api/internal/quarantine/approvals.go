@@ -1150,13 +1150,13 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 		return w.recordSuppressedTx(tenantCtx, agentTC, evalCtx, snap, "insufficient_unrelated_prs", evaluatedPRs, nil)
 	}
 
-	// Compute Stage 1 normalized fingerprint locally (zero raw secrets forwarded to LLM).
-	fp := fingerprint.ComputeStage1(fingerprint.FailureInput{
+	// Compute Stage 1 normalized fingerprint locally under active repo rules (zero raw secrets forwarded to LLM).
+	fp := fingerprint.ComputeStage1WithOptions(fingerprint.FailureInput{
 		ErrorType:     evalCtx.ErrorType,
 		ErrorMessage:  evalCtx.ErrorMessage,
 		StackTrace:    evalCtx.StackTrace,
 		FailedLocator: evalCtx.FailedLocator,
-	})
+	}, snap.Effective.FingerprintOptions())
 
 	// Step 2b: Optional Semantic Relevance Judge — invoked ONLY AFTER deterministic overlap == false
 	// across >= requiredPRs distinct revision-verified PRs (Invariant #17).
@@ -1560,7 +1560,15 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			}); err != nil {
 				return err
 			}
-			if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true); err != nil {
+			if lockedSnap.Effective.FingerprintRulesRevision != snap.Effective.FingerprintRulesRevision {
+				fp = fingerprint.ComputeStage1WithOptions(fingerprint.FailureInput{
+					ErrorType:     evalCtx.ErrorType,
+					ErrorMessage:  evalCtx.ErrorMessage,
+					StackTrace:    evalCtx.StackTrace,
+					FailedLocator: evalCtx.FailedLocator,
+				}, lockedSnap.Effective.FingerprintOptions())
+			}
+			if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true, lockedSnap.Effective.FingerprintRulesRevision); err != nil {
 				return err
 			}
 			if err := recordAnalyticsLifecycleTransitionTx(tenantCtx, q, job.Args.OrgID, specLocked.RepoID, StateQuarantined, nil, &now, nil); err != nil {
@@ -1691,7 +1699,15 @@ func (w *ProposalEvaluateWorker) Work(ctx context.Context, job *river.Job[Propos
 			return err
 		}
 
-		if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true); err != nil {
+		if lockedSnap.Effective.FingerprintRulesRevision != snap.Effective.FingerprintRulesRevision {
+			fp = fingerprint.ComputeStage1WithOptions(fingerprint.FailureInput{
+				ErrorType:     evalCtx.ErrorType,
+				ErrorMessage:  evalCtx.ErrorMessage,
+				StackTrace:    evalCtx.StackTrace,
+				FailedLocator: evalCtx.FailedLocator,
+			}, lockedSnap.Effective.FingerprintOptions())
+		}
+		if _, err := insertSignatureTx(tenantCtx, q, job.Args.OrgID, rec.ID, fp, true, lockedSnap.Effective.FingerprintRulesRevision); err != nil {
 			return err
 		}
 

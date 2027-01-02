@@ -129,6 +129,7 @@ type FailureSignatureDTO struct {
 	StackAnchor       []string  `json:"stack_anchor"`
 	FailedLocator     string    `json:"failed_locator"`
 	IsPrimary         bool      `json:"is_primary"`
+	RulesRevision     string    `json:"rules_revision,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 }
 
@@ -666,12 +667,13 @@ func (s *Service) CreateOrProposeQuarantine(ctx context.Context, in CreateQuaran
 			return err
 		}
 
-		// 5. Optional primary Stage 1 failure signature computed server-side.
+		// 5. Optional primary Stage 1 failure signature computed server-side under active repo rules.
 		var primaryHash string
 		if in.Failure != nil && hasFailureSignal(*in.Failure) {
-			fp := fingerprint.ComputeStage1(*in.Failure)
+			compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
+			fp := fingerprint.ComputeStage1WithCompiled(*in.Failure, compiledFP)
 			primaryHash = fp.StructuralHash
-			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, true); err != nil {
+			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, true, compiledFP.Revision()); err != nil {
 				return err
 			}
 		}
@@ -1165,9 +1167,10 @@ func (s *Service) TransitionQuarantine(ctx context.Context, in TransitionQuarant
 
 		var appendedHash string
 		if in.AppendFailure != nil && hasFailureSignal(*in.AppendFailure) {
-			fp := fingerprint.ComputeStage1(*in.AppendFailure)
+			compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
+			fp := fingerprint.ComputeStage1WithCompiled(*in.AppendFailure, compiledFP)
 			appendedHash = fp.StructuralHash
-			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, false); err != nil {
+			if _, err := insertSignatureTx(ctx, q, tc.OrgID, rec.ID, fp, false, compiledFP.Revision()); err != nil {
 				return err
 			}
 		}
@@ -1405,6 +1408,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 		if err != nil {
 			return err
 		}
+		compiledFP, _ := fingerprint.CompileStage1Options(resolvedPolicy.Effective.FingerprintOptions())
 
 		// 1b. If any observation claims skipped_by_manifest, load the exact server-issued
 		// manifest snapshot for (org_id, repo_id, manifest_version) so clients cannot
@@ -1631,12 +1635,13 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 
 			case obs.RawOutcome.IsFailure():
 				nativeVerdict = VerdictFail
-				fp := fingerprint.ComputeStage1(fingerprint.FailureInput{
+				failInput := fingerprint.FailureInput{
 					ErrorType:     obs.ErrorType,
 					ErrorMessage:  obs.ErrorMessage,
 					StackTrace:    obs.StackTrace,
 					FailedLocator: obs.FailedLocator,
-				})
+				}
+				fp := fingerprint.ComputeStage1WithCompiled(failInput, compiledFP)
 				ev.fp = &fp
 				ev.structuralHash = pgtype.Text{String: fp.StructuralHash, Valid: true}
 
@@ -1677,11 +1682,7 @@ func (s *Service) IngestRun(ctx context.Context, in IngestRunInput) (IngestRunRe
 					ev.quarantineRecordID = &recID
 					ev.originRecoveryCycle = activeRec.RecoveryCycle
 					failedQuarantinedRecs[activeRec.ID] = true
-					matched, err := q.HasMatchingFailureSignature(ctx, sqlcdb.HasMatchingFailureSignatureParams{
-						OrgID:              tc.OrgID,
-						QuarantineRecordID: activeRec.ID,
-						StructuralHash:     fp.StructuralHash,
-					})
+					matched, err := hasMatchingFailureSignatureTx(ctx, q, tc.OrgID, activeRec.ID, failInput, fp.StructuralHash, compiledFP)
 					if err != nil {
 						return err
 					}
@@ -2350,6 +2351,7 @@ func insertSignatureTx(
 	orgID, recordID uuid.UUID,
 	fp fingerprint.Stage1Fingerprint,
 	isPrimary bool,
+	rulesRevision string,
 ) (sqlcdb.UpsertFailureSignatureRow, error) {
 	anchorBytes, err := json.Marshal(nonNilStringSlice(fp.StackAnchor))
 	if err != nil {
@@ -2364,6 +2366,41 @@ func insertSignatureTx(
 		StackAnchor:        anchorBytes,
 		FailedLocator:      fp.FailedLocator,
 		IsPrimary:          isPrimary,
+		RulesRevision:      strings.TrimSpace(rulesRevision),
+	})
+}
+
+// hasMatchingFailureSignatureTx checks the active Stage 1 structural_hash first and,
+// when declarative RE2/ignore rules are enabled, also checks legacy baseline signatures
+// (rules_revision = ”) so active quarantines created before custom rules were enabled
+// never suffer spurious DRIFT_DETECTED alerts (Slice 9A, US-10).
+func hasMatchingFailureSignatureTx(
+	ctx context.Context,
+	q *sqlcdb.Queries,
+	orgID, recordID uuid.UUID,
+	rawInput fingerprint.FailureInput,
+	activeHash string,
+	compiledFP fingerprint.CompiledStage1Options,
+) (bool, error) {
+	matched, err := q.HasMatchingFailureSignature(ctx, sqlcdb.HasMatchingFailureSignatureParams{
+		OrgID:              orgID,
+		QuarantineRecordID: recordID,
+		StructuralHash:     activeHash,
+	})
+	if err != nil || matched {
+		return matched, err
+	}
+	if compiledFP.IsEmpty() {
+		return false, nil
+	}
+	legacyFP := fingerprint.ComputeStage1(rawInput)
+	if legacyFP.StructuralHash == activeHash {
+		return false, nil
+	}
+	return q.HasMatchingLegacyFailureSignature(ctx, sqlcdb.HasMatchingLegacyFailureSignatureParams{
+		OrgID:              orgID,
+		QuarantineRecordID: recordID,
+		StructuralHash:     legacyFP.StructuralHash,
 	})
 }
 
@@ -2446,6 +2483,7 @@ func listSignaturesDTOTx(ctx context.Context, q *sqlcdb.Queries, orgID, recordID
 			StackAnchor:       nonNilStringSlice(anchor),
 			FailedLocator:     r.FailedLocator,
 			IsPrimary:         r.IsPrimary,
+			RulesRevision:     r.RulesRevision,
 			CreatedAt:         r.CreatedAt,
 		})
 	}

@@ -94,7 +94,7 @@ type TestExecutionReport struct {
 // SupportedFormat reports whether format is a supported pkg/report parser format.
 func SupportedFormat(format string) bool {
 	switch format {
-	case "playwright-json", "junit", "ctrf", "go-test-json", "xcresult":
+	case "playwright-json", "junit", "ctrf", "go-test-json", "xcresult", "rspec-json", "trx", "rust-nextest", "cargo-test-json":
 		return true
 	default:
 		return false
@@ -114,7 +114,15 @@ func Parse(format string, data []byte, suite string) (*TestExecutionReport, erro
 		return ParseGoTestJSON(data, suite)
 	case "xcresult":
 		return ParseXCResultJSON(data, suite)
+	case "rspec-json":
+		return ParseRSpecJSON(data, suite)
+	case "trx":
+		return ParseTRX(data, suite)
+	case "rust-nextest":
+		return ParseRustNextest(data, suite)
+	case "cargo-test-json":
+		return ParseCargoTestJSON(data, suite)
 	default:
-		return nil, fmt.Errorf("unsupported report format %q (supported: playwright-json, junit, ctrf, go-test-json, xcresult)", format)
+		return nil, fmt.Errorf("unsupported report format %q (supported: playwright-json, junit, ctrf, go-test-json, xcresult, rspec-json, trx, rust-nextest, cargo-test-json)", format)
 	}
 }

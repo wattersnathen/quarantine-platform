@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Quarantine Platform API
-  version: 0.20.0
+  version: 0.21.0
   description: Multi-tenant Test Automation Quarantine Platform REST & MCP API (Phase 8C Multi-Runner Tier 1 Adapters — Playwright, Vitest, Pytest).
 servers:
   - url: http://localhost:8080
@@ -2697,6 +2697,35 @@ components:
           type: boolean
         jira_done_requires_burnin:
           type: boolean
+        fingerprint_message_scrubbers:
+          type: array
+          description: Bounded server-side linear-time RE2 message scrubbers applied before built-in Stage 1 normalization (US-10)
+          items:
+            $ref: "#/components/schemas/FingerprintMessageScrubber"
+        fingerprint_ignore_frame_prefixes:
+          type: array
+          description: Custom framework stack-frame prefixes ignored when extracting Stage 1 stack anchors (US-10)
+          items:
+            type: string
+        fingerprint_rules_revision:
+          type: string
+          description: Deterministic revision tag for active declarative Stage 1 fingerprint rules (empty when platform defaults apply)
+
+    FingerprintMessageScrubber:
+      type: object
+      required: [pattern, replacement]
+      properties:
+        name:
+          type: string
+          maxLength: 64
+        pattern:
+          type: string
+          maxLength: 256
+          description: Linear-time Go RE2 regular expression (must not match the empty string)
+        replacement:
+          type: string
+          maxLength: 64
+          description: Literal placeholder token substituted for matches (e.g. <ACCT_ID>)
 
     FieldProvenance:
       type: object
@@ -2877,10 +2906,10 @@ components:
           description: Suite name when supplying raw_report
         report_format:
           type: string
-          enum: [playwright-json, junit, ctrf, go-test-json, xcresult]
+          enum: [playwright-json, junit, ctrf, go-test-json, xcresult, rspec-json, trx, rust-nextest, cargo-test-json]
         raw_report:
           type: string
-          description: Raw test report payload matching report_format (playwright-json, junit, ctrf, go-test-json, or xcresult) parsed server-side via pkg/report
+          description: Raw test report payload matching report_format (playwright-json, junit, ctrf, go-test-json, xcresult, rspec-json, trx, rust-nextest, or cargo-test-json) parsed server-side via pkg/report
         observations:
           type: array
           items:
@@ -3017,6 +3046,9 @@ components:
           type: string
         is_primary:
           type: boolean
+        rules_revision:
+          type: string
+          description: Declarative Stage 1 fingerprint rules revision active when this signature was computed (empty for built-in defaults)
         created_at:
           type: string
           format: date-time
@@ -4083,6 +4115,19 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/SpecPolicyOverrideRule"
+        fingerprint_message_scrubbers:
+          type: array
+          maxItems: 20
+          description: Bounded server-side linear-time Go RE2 message scrubbers (US-10)
+          items:
+            $ref: "#/components/schemas/FingerprintMessageScrubber"
+        fingerprint_ignore_frame_prefixes:
+          type: array
+          maxItems: 50
+          description: Custom framework stack-frame ignore prefixes (US-10)
+          items:
+            type: string
+            maxLength: 256
 
     SyncPolicyYAMLRequest:
       type: object
