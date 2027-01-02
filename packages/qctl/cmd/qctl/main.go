@@ -80,7 +80,7 @@ func runCmd(args []string) int {
 	// Never embed live secrets into flag DefValue so --help / usage output never prints credentials.
 	apiKey := fs.String("api-key", "", "Scoped CI API key (env: QUARANTINE_API_KEY)")
 	repoIDStr := fs.String("repo-id", envOrDefault("QUARANTINE_REPO_ID", ""), "Repository UUID (env: QUARANTINE_REPO_ID)")
-	reportFormat := fs.String("report-format", envOrDefault("QUARANTINE_REPORT_FORMAT", "playwright-json"), "Report format: playwright-json | junit | ctrf | go-test-json | xcresult")
+	reportFormat := fs.String("report-format", envOrDefault("QUARANTINE_REPORT_FORMAT", "playwright-json"), "Report format: playwright-json | junit | ctrf | go-test-json | xcresult | rspec-json | trx | rust-nextest | cargo-test-json")
 	reportPath := fs.String("report-path", envOrDefault("QUARANTINE_REPORT_PATH", ""), "Path to test runner report file")
 	suite := fs.String("suite", envOrDefault("QUARANTINE_SUITE", runner.DefaultSuite), "Logical test suite name")
 	runType := fs.String("run-type", envOrDefault("QUARANTINE_RUN_TYPE", runner.DefaultRunType), "Run type: ci | quarantine_rerun | burn_in | diagnose")

@@ -24,13 +24,17 @@ type junitTestSuite struct {
 }
 
 type junitTestCase struct {
-	Name      string         `xml:"name,attr"`
-	ClassName string         `xml:"classname,attr"`
-	File      string         `xml:"file,attr"`
-	Time      string         `xml:"time,attr"`
-	Failures  []junitMessage `xml:"failure"`
-	Errors    []junitMessage `xml:"error"`
-	Skipped   *junitSkipped  `xml:"skipped"`
+	Name          string         `xml:"name,attr"`
+	ClassName     string         `xml:"classname,attr"`
+	File          string         `xml:"file,attr"`
+	Time          string         `xml:"time,attr"`
+	Failures      []junitMessage `xml:"failure"`
+	Errors        []junitMessage `xml:"error"`
+	FlakyFailures []junitMessage `xml:"flakyFailure"`
+	FlakyErrors   []junitMessage `xml:"flakyError"`
+	RerunFailures []junitMessage `xml:"rerunFailure"`
+	RerunErrors   []junitMessage `xml:"rerunError"`
+	Skipped       *junitSkipped  `xml:"skipped"`
 }
 
 type junitMessage struct {
@@ -141,20 +145,35 @@ func walkJUnitSuite(s junitTestSuite, inheritedFile, inheritedVariant string, an
 		}
 
 		outcome := OutcomePassed
+		retryCount := 0
 		var errType, errMsg, stack string
 		switch {
 		case len(tc.Failures) > 0:
 			outcome = OutcomeFailed
+			retryCount = len(tc.RerunFailures) + len(tc.RerunErrors)
 			errType = strings.TrimSpace(tc.Failures[0].Type)
 			errMsg = strings.TrimSpace(tc.Failures[0].Message)
 			stack = strings.TrimSpace(tc.Failures[0].Body)
 		case len(tc.Errors) > 0:
 			outcome = OutcomeFailed
+			retryCount = len(tc.RerunFailures) + len(tc.RerunErrors)
 			errType = strings.TrimSpace(tc.Errors[0].Type)
 			errMsg = strings.TrimSpace(tc.Errors[0].Message)
 			stack = strings.TrimSpace(tc.Errors[0].Body)
 		case tc.Skipped != nil:
 			outcome = OutcomeSkipped
+		case len(tc.FlakyFailures) > 0:
+			outcome = OutcomeFlaky
+			retryCount = len(tc.FlakyFailures) + len(tc.FlakyErrors)
+			errType = strings.TrimSpace(tc.FlakyFailures[0].Type)
+			errMsg = strings.TrimSpace(tc.FlakyFailures[0].Message)
+			stack = strings.TrimSpace(tc.FlakyFailures[0].Body)
+		case len(tc.FlakyErrors) > 0:
+			outcome = OutcomeFlaky
+			retryCount = len(tc.FlakyErrors)
+			errType = strings.TrimSpace(tc.FlakyErrors[0].Type)
+			errMsg = strings.TrimSpace(tc.FlakyErrors[0].Message)
+			stack = strings.TrimSpace(tc.FlakyErrors[0].Body)
 		}
 
 		if errMsg == "" && stack != "" {
@@ -170,6 +189,7 @@ func walkJUnitSuite(s junitTestSuite, inheritedFile, inheritedVariant string, an
 			Variant:           variant,
 			RawOutcome:        outcome,
 			DurationMs:        durationMs,
+			RetryCount:        retryCount,
 			ErrorType:         errType,
 			ErrorMessage:      errMsg,
 			StackTrace:        stack,

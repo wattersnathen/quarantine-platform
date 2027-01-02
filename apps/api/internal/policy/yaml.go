@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/wattersnathen/quarantine-platform/pkg/fingerprint"
 )
 
 const (
@@ -349,6 +351,18 @@ func ValidateOverrides(ov Overrides, allowOrgHardLimits bool) error {
 			if _, err := path.Match(strings.ReplaceAll(pat, "**", "*"), "probe"); err != nil {
 				return fmt.Errorf("spec_overrides[%d].file_pattern is invalid: %w", i, err)
 			}
+		}
+	}
+	if ov.FingerprintMessageScrubbers != nil || ov.FingerprintIgnoreFramePrefixes != nil {
+		var fpOpts fingerprint.Stage1Options
+		if ov.FingerprintMessageScrubbers != nil {
+			fpOpts.MessageScrubbers = *ov.FingerprintMessageScrubbers
+		}
+		if ov.FingerprintIgnoreFramePrefixes != nil {
+			fpOpts.IgnoreFramePrefixes = *ov.FingerprintIgnoreFramePrefixes
+		}
+		if err := fingerprint.ValidateStage1Options(fpOpts); err != nil {
+			return err
 		}
 	}
 	return nil

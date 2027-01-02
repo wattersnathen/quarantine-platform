@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -22,6 +23,8 @@ import (
 const (
 	// Cap GitHub Contents/Commits responses at 5 MiB (sufficient for GitHub's 3 MB base64-encoded CODEOWNERS).
 	maxOwnershipResponseBytes = 5 << 20
+	// Cap configured path_prefixes considered during ownership lookup to bound GitHub API probes.
+	maxOwnershipPathPrefixes = 10
 )
 
 var (
@@ -43,6 +46,7 @@ type OwnershipRequest struct {
 	RepoFullName   string
 	Ref            string
 	FilePath       string
+	PathPrefixes   []string
 }
 
 // OwnershipResult captures the resolved owner handle, team, and provenance source.
@@ -176,6 +180,26 @@ func (c *HTTPOwnershipClient) ResolveOwnership(ctx context.Context, req Ownershi
 		return OwnershipResult{}, err
 	}
 
+	candidatePaths := buildOwnershipCandidatePaths(filePath, req.PathPrefixes)
+
+	type existsProbe struct {
+		exists bool
+	}
+	existsCache := make(map[string]existsProbe, len(candidatePaths))
+	probeExists := func(p string) (bool, error) {
+		if cached, ok := existsCache[p]; ok {
+			return cached.exists, nil
+		}
+		exists, err := c.pathExistsAtRef(ctx, token, owner, repo, p, ref)
+		if err != nil {
+			return false, err
+		}
+		existsCache[p] = existsProbe{exists: exists}
+		return exists, nil
+	}
+
+	resolvedLivePath := ""
+
 	// Step 1: Probe standard GitHub CODEOWNERS locations in canonical priority order.
 	for _, candidate := range codeownersCandidatePaths {
 		content, found, err := c.fetchFileContent(ctx, token, owner, repo, candidate, ref)
@@ -189,33 +213,193 @@ func (c *HTTPOwnershipClient) ResolveOwnership(ctx context.Context, req Ownershi
 		if parseErr != nil {
 			return OwnershipResult{}, &DispatchError{Retryable: false, Message: parseErr.Error()}
 		}
-		match := co.Match(filePath)
-		if match.Matched {
+
+		// Single candidate (no path_prefixes expansion): preserve zero-extra-call fast path.
+		if len(candidatePaths) == 1 {
+			if m := co.Match(candidatePaths[0]); m.Matched {
+				return OwnershipResult{
+					Resolved:    true,
+					OwnerHandle: m.OwnerHandle,
+					OwnerTeam:   m.OwnerTeam,
+					Source:      ownership.SourceCodeowners,
+				}, nil
+			}
+			break
+		}
+
+		// Multiple candidate paths: evaluate EVERY candidate (preserving explicitly ownerless /
+		// unmatched candidates) so an ownerless live file is never overridden by a nonexistent
+		// prefixed path matching `* @default`.
+		type candidateEval struct {
+			path  string
+			match ownership.MatchResult
+		}
+		evals := make([]candidateEval, 0, len(candidatePaths))
+		allMatchedAndAgree := true
+		var agreedMatch ownership.MatchResult
+		for i, candPath := range candidatePaths {
+			m := co.Match(candPath)
+			evals = append(evals, candidateEval{path: candPath, match: m})
+			if !m.Matched {
+				allMatchedAndAgree = false
+				continue
+			}
+			if i == 0 {
+				agreedMatch = m
+			} else if m.OwnerHandle != agreedMatch.OwnerHandle || m.OwnerTeam != agreedMatch.OwnerTeam {
+				allMatchedAndAgree = false
+			}
+		}
+		if allMatchedAndAgree && agreedMatch.Matched {
 			return OwnershipResult{
 				Resolved:    true,
-				OwnerHandle: match.OwnerHandle,
-				OwnerTeam:   match.OwnerTeam,
+				OwnerHandle: agreedMatch.OwnerHandle,
+				OwnerTeam:   agreedMatch.OwnerTeam,
 				Source:      ownership.SourceCodeowners,
 			}, nil
 		}
-		// CODEOWNERS file exists in this repo, so stop probing lower-priority CODEOWNERS paths
-		// and fall through to git blame fallback for this unmatched file.
+
+		// Disambiguate by verifying which candidate path actually exists in the tree at `ref`
+		// (using GitHub Contents API, NOT commit history, so deleted paths never win over live files).
+		for _, ev := range evals {
+			exists, err := probeExists(ev.path)
+			if err != nil {
+				return OwnershipResult{}, err
+			}
+			if !exists {
+				continue
+			}
+			resolvedLivePath = ev.path
+			if ev.match.Matched {
+				return OwnershipResult{
+					Resolved:    true,
+					OwnerHandle: ev.match.OwnerHandle,
+					OwnerTeam:   ev.match.OwnerTeam,
+					Source:      ownership.SourceCodeowners,
+				}, nil
+			}
+			// Live file exists at `ref` and is explicitly ownerless in CODEOWNERS -> fall through
+			// directly to git blame for this verified live path.
+			break
+		}
+		if resolvedLivePath == "" {
+			// None of the candidate paths exist at `ref` -> fail closed without guessing from deleted files.
+			return OwnershipResult{}, nil
+		}
 		break
 	}
 
-	// Step 2: Fallback to most recent commit author for filePath (git blame equivalent).
-	blameOwner, found, err := c.fetchLastCommitAuthor(ctx, token, owner, repo, filePath, ref)
-	if err != nil {
-		return OwnershipResult{}, err
-	}
-	if !found || blameOwner == "" {
+	// Step 2: Fallback to most recent commit author for the verified live repo path (git blame equivalent).
+	if resolvedLivePath != "" {
+		blameOwner, found, err := c.fetchLastCommitAuthor(ctx, token, owner, repo, resolvedLivePath, ref)
+		if err != nil {
+			return OwnershipResult{}, err
+		}
+		if found && blameOwner != "" {
+			return OwnershipResult{
+				Resolved:    true,
+				OwnerHandle: blameOwner,
+				Source:      ownership.SourceGitBlame,
+			}, nil
+		}
 		return OwnershipResult{}, nil
 	}
-	return OwnershipResult{
-		Resolved:    true,
-		OwnerHandle: blameOwner,
-		Source:      ownership.SourceGitBlame,
-	}, nil
+	if len(candidatePaths) == 1 {
+		blameOwner, found, err := c.fetchLastCommitAuthor(ctx, token, owner, repo, candidatePaths[0], ref)
+		if err != nil {
+			return OwnershipResult{}, err
+		}
+		if found && blameOwner != "" {
+			return OwnershipResult{
+				Resolved:    true,
+				OwnerHandle: blameOwner,
+				Source:      ownership.SourceGitBlame,
+			}, nil
+		}
+		return OwnershipResult{}, nil
+	}
+	for _, candPath := range candidatePaths {
+		exists, err := probeExists(candPath)
+		if err != nil {
+			return OwnershipResult{}, err
+		}
+		if !exists {
+			continue
+		}
+		blameOwner, found, err := c.fetchLastCommitAuthor(ctx, token, owner, repo, candPath, ref)
+		if err != nil {
+			return OwnershipResult{}, err
+		}
+		if found && blameOwner != "" {
+			return OwnershipResult{
+				Resolved:    true,
+				OwnerHandle: blameOwner,
+				Source:      ownership.SourceGitBlame,
+			}, nil
+		}
+		return OwnershipResult{}, nil
+	}
+	return OwnershipResult{}, nil
+}
+
+// buildOwnershipCandidatePaths expands a runner-relative spec path using configured GitHub
+// path_prefixes (e.g. ["tests", "apps/web/e2e"]) into ordered, deduplicated repo-relative
+// candidate paths, preferring prefixed repo paths ahead of the raw runner-relative path.
+func buildOwnershipCandidatePaths(filePath string, rawPrefixes []string) []string {
+	cleanFile := cleanRelativeRepoPath(filePath)
+	if cleanFile == "" {
+		return nil
+	}
+	out := make([]string, 0, len(rawPrefixes)+1)
+	seen := make(map[string]struct{}, len(rawPrefixes)+1)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+
+	prefixCount := 0
+	for _, raw := range rawPrefixes {
+		if prefixCount >= maxOwnershipPathPrefixes {
+			break
+		}
+		pref := cleanRelativeRepoPath(raw)
+		if pref == "" {
+			continue
+		}
+		prefixCount++
+		// Do not double-prefix paths that already start with this configured prefix.
+		if cleanFile == pref || strings.HasPrefix(cleanFile, pref+"/") {
+			continue
+		}
+		add(pref + "/" + cleanFile)
+	}
+	add(cleanFile)
+	return out
+}
+
+func cleanRelativeRepoPath(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	// Reject explicit traversal segments before path.Clean collapses them.
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	cleaned := path.Clean("/" + s)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "" || cleaned == "." {
+		return ""
+	}
+	return cleaned
 }
 
 func (c *HTTPOwnershipClient) resolveToken(ctx context.Context, req OwnershipRequest) (string, error) {
@@ -229,6 +413,25 @@ func (c *HTTPOwnershipClient) resolveToken(ctx context.Context, req OwnershipReq
 		return appTP.TokenForPermissions(ctx, dispatchReq, map[string]string{"contents": "read"})
 	}
 	return c.tokenProvider.TokenForDispatch(ctx, dispatchReq)
+}
+
+func (c *HTTPOwnershipClient) pathExistsAtRef(ctx context.Context, token, owner, repo, filePath, ref string) (bool, error) {
+	escapedSegments := make([]string, 0, 4)
+	for _, seg := range strings.Split(filePath, "/") {
+		escapedSegments = append(escapedSegments, url.PathEscape(seg))
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
+		c.baseURL,
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+		strings.Join(escapedSegments, "/"),
+		url.QueryEscape(ref),
+	)
+	_, statusCode, err := c.doGET(ctx, token, endpoint)
+	if err != nil {
+		return false, err
+	}
+	return statusCode >= 200 && statusCode < 300, nil
 }
 
 func (c *HTTPOwnershipClient) fetchFileContent(ctx context.Context, token, owner, repo, filePath, ref string) (string, bool, error) {
