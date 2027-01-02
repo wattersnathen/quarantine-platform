@@ -1,0 +1,271 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Prerelease version label for dry-run builds (e.g. v0.19.0-rc.1)"
+        required: true
+        type: string
+      push_images:
+        description: "Push prerelease container images to GHCR from main (false = build-only dry run)"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+jobs:
+  prepare:
+    name: Validate Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      image_prefix: ${{ steps.meta.outputs.image_prefix }}
+      should_push_images: ${{ steps.meta.outputs.should_push_images }}
+      is_tag_release: ${{ steps.meta.outputs.is_tag_release }}
+    steps:
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUSH_IMAGES: ${{ inputs.push_images }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            VERSION="$REF_NAME"
+            IS_TAG="true"
+            PUSH_IMAGES="true"
+          else
+            VERSION="$INPUT_VERSION"
+            IS_TAG="false"
+            if [[ "$INPUT_PUSH_IMAGES" == "true" ]]; then
+              PUSH_IMAGES="true"
+            else
+              PUSH_IMAGES="false"
+            fi
+          fi
+
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid semver release version: ${VERSION}"
+            exit 1
+          fi
+
+          # Prevent manual workflow_dispatch from overwriting stable release tags or pushing from non-main branches.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$PUSH_IMAGES" == "true" ]]; then
+            if [[ "$GITHUB_REF_FULL" != "refs/heads/main" ]]; then
+              echo "::error::workflow_dispatch image pushes are only permitted from refs/heads/main (got ${GITHUB_REF_FULL})"
+              exit 1
+            fi
+            if [[ "$VERSION" != *-* ]]; then
+              echo "::error::workflow_dispatch image pushes require a prerelease version suffix (e.g. v0.19.0-rc.1); push a git tag for stable releases"
+              exit 1
+            fi
+          fi
+
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "image_prefix=ghcr.io/${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "should_push_images=${PUSH_IMAGES}" >> "$GITHUB_OUTPUT"
+          echo "is_tag_release=${IS_TAG}" >> "$GITHUB_OUTPUT"
+
+  build-qctl:
+    name: Build qctl (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build static qctl binary and SHA-256 checksum
+        env:
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+          TARGET_EXT: ${{ matrix.ext }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BIN_NAME="qctl-${TARGET_OS}-${TARGET_ARCH}${TARGET_EXT}"
+          LDFLAGS="-s -w -X main.version=${RELEASE_VERSION} -X main.commit=${RELEASE_COMMIT} -X main.buildDate=${RELEASE_BUILD_DATE}"
+          CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" \
+            go build -trimpath -ldflags="$LDFLAGS" -o "dist/${BIN_NAME}" ./packages/qctl/cmd/qctl
+          (cd dist && sha256sum "$BIN_NAME" > "${BIN_NAME}.sha256" && sha256sum -c "${BIN_NAME}.sha256")
+          if [[ "$TARGET_OS" == "linux" && "$TARGET_ARCH" == "amd64" ]]; then
+            "./dist/${BIN_NAME}" version
+          fi
+
+      - name: Upload qctl binary artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qctl-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-containers:
+    name: Build & Publish Multi-Arch Containers
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: needs.prepare.outputs.should_push_images == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push quarantine-api multi-arch image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.should_push_images == 'true' }}
+          tags: |
+            ${{ needs.prepare.outputs.image_prefix }}/quarantine-api:${{ needs.prepare.outputs.version }}
+            ${{ needs.prepare.outputs.image_prefix }}/quarantine-api:sha-${{ github.sha }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ needs.prepare.outputs.build_date }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=release-api
+          cache-to: type=gha,mode=max,scope=release-api
+
+      - name: Build and push quarantine-web multi-arch image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/web
+          file: apps/web/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.should_push_images == 'true' }}
+          tags: |
+            ${{ needs.prepare.outputs.image_prefix }}/quarantine-web:${{ needs.prepare.outputs.version }}
+            ${{ needs.prepare.outputs.image_prefix }}/quarantine-web:sha-${{ github.sha }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ needs.prepare.outputs.build_date }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=release-web
+          cache-to: type=gha,mode=max,scope=release-web
+
+  github-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: [prepare, build-qctl, publish-containers]
+    if: needs.prepare.outputs.is_tag_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download all qctl release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: qctl-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and assemble consolidated SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in *.sha256; do
+            sha256sum -c "$f"
+          done
+          LC_ALL=C cat *.sha256 | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            dist/qctl-linux-amd64
+            dist/qctl-linux-arm64
+            dist/qctl-darwin-amd64
+            dist/qctl-darwin-arm64
+            dist/qctl-windows-amd64.exe
+            dist/SHA256SUMS.txt
+          )
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --clobber "${ASSETS[@]}"
+          else
+            PRERELEASE_ARGS=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              PRERELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" \
+              --verify-tag \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}" \
+              --title "$RELEASE_TAG" \
+              "${ASSETS[@]}"
+          fi

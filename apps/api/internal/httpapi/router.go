@@ -3,6 +3,8 @@ package httpapi
 import (
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -37,6 +39,8 @@ type Config struct {
 	PrometheusMetricsEnabled         bool
 	MetricsBearerToken               string
 	AssistantPlanner                 assistant.Planner
+	ReadinessDrain                   *atomic.Bool
+	ReadinessTimeout                 time.Duration
 }
 
 // NewRouter constructs the HTTP router with default (API-key-only) auth configuration.
@@ -91,9 +95,14 @@ func NewRouterWithConfig(pool *pgxpool.Pool, cfg Config) http.Handler {
 		assistantSvc:              assistant.NewService(qSvc, cfg.AssistantPlanner),
 		slackGlobalSigningSecret:  strings.TrimSpace(cfg.SlackGlobalSigningSecret),
 		githubGlobalWebhookSecret: strings.TrimSpace(cfg.GitHubGlobalWebhookSecret),
+		readinessDrain:            cfg.ReadinessDrain,
+		readinessTimeout:          cfg.ReadinessTimeout,
 	}
 
 	r.Get("/healthz", h.handleHealthz)
+	r.Head("/healthz", h.handleHealthz)
+	r.Get("/readyz", h.handleReadyz)
+	r.Head("/readyz", h.handleReadyz)
 	if cfg.PrometheusMetricsEnabled && metricsReg != nil {
 		r.Handle("/metrics", metricsReg.PrometheusHandler(cfg.MetricsBearerToken))
 	}

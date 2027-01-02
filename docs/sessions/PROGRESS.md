@@ -3,8 +3,8 @@
 > Updated at the end of every working session. Every new session starts by reading `AGENTS.md`, `docs/invariants.md`, and this file to pick up **exactly one vertical slice**.
 
 ## Current State
-- **Active Phase**: Phase 8 — Production Readiness, Interactive GitHub Workflows & Ecosystem (`8A` Complete)
-- **Next Recommended Slice**: **`8B` — Production Container, CI/CD & Release Hardening** (or **`8C` — Multi-Runner Tier 1 Adapters**; see Phase 8 Roadmap below)
+- **Active Phase**: Phase 8 — Production Readiness, Interactive GitHub Workflows & Ecosystem (`8A`–`8B` Complete)
+- **Next Recommended Slice**: **`8C` — Multi-Runner Tier 1 Adapters + Phase 8 Checkpoint** (see Phase 8 Roadmap below)
 - **Completed ADRs**: `docs/adr/001-multitenant-rls-and-go-stack.md`, `docs/adr/002-river-transactional-jobs-and-drift-engine.md`, `docs/adr/003-state-machine-and-sla-automation.md`, `docs/adr/004-agent-governance-and-mcp.md`, `docs/adr/005-configurable-autonomy-telemetry-and-embedded-mcp-assistant.md`, `docs/adr/006-frontend-design-system-control-plane-and-triage-workbench.md`
 
 ---
@@ -50,7 +50,7 @@
 
 ### Phase 8 — Interactive GitHub Workflows, Production Hardening & Multi-Runner Tier 1
 - [x] **`8A` — GitHub App Check Runs & Interactive `requested_action` Buttons**: Tenant-isolated `github_check_runs` schema (`00016` with `FORCE RLS`, `sync_lease_until` serialization, cycle-scoped `action_targets` JSONB, and `github_check_run` `decision_surface`), SSRF/redirect-hardened Mode B `CheckRunClient` (`checks: write` single-repo tokens, 50-annotation batching, 255-rune titles, sanitized errors), async River `PublishCheckRunWorker` + pre-egress secret redaction + orphaned-`PENDING` repair, `check_run` (`requested_action`) inbound webhook with fail-closed `allowed_approver_github_logins` & bot rejection (Approve/Reject Quarantine & Unquarantine, Trigger Burn-In/Heartbeat, 1-Click Undo Auto-Quarantine, Shadow Mode 0-button guard, and in-place `PATCH` refresh), `GET /api/v1/repos/{id}/check-runs`, Settings UI controls, and runbook updates.
-- [ ] **`8B` — Production Container, CI/CD & Release Hardening**: Multi-stage non-root Dockerfiles for `apps/api` and `apps/web` (`output: 'standalone'`), readiness/liveness probes, migration runner entrypoint, and GitHub Actions CI/CD workflows (`go test -race`, `sqlc`/OpenAPI checks, container builds, multi-arch `qctl` release binaries + SHA-256 checksums).
+- [x] **`8B` — Production Container, CI/CD & Release Hardening**: Multi-stage non-root Dockerfiles for `apps/api` (`gcr.io/distroless/static-debian12:nonroot`, shipping `quarantine-api` + `quarantine-migrate`) and `apps/web` (`node:22.24.0-alpine` with Next.js `output: 'standalone'`), readiness/liveness probes (`/healthz`, `/readyz`, `/api/healthz`, `/api/readyz`) + graceful HTTP/River shutdown draining, advisory-locked migration runner CLI (`apps/api/cmd/migrate`), hardened `infra/docker-compose.prod.yml`, OpenAPI 3.1 contract validator (`pkg/api/openapi_test.go`), and SHA-pinned GitHub Actions CI/CD & multi-arch `qctl` release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/build-qctl-release.sh`).
 - [ ] **`8C` — Multi-Runner Tier 1 Adapters + Phase 8 Checkpoint**: Native Tier 1 plugin for Vitest/Jest or Pytest (discovery-time `skip` via `/quarantine-manifest`, muted output, presigned artifact upload, Invariants #6 & #11) plus `docs/adr/007-*.md`.
 
 ### Post-MVP Captured Roadmap Blueprints (Future Planning — Not Yet Scheduled)
@@ -60,6 +60,33 @@
 ---
 
 ## Last Session Handoff
+- **Date**: 2027-01-01
+- **Completed (`8B` — Production Container, CI/CD & Release Hardening)**:
+  - **Contract, Probes & Graceful Shutdown** (`pkg/api/openapi.yaml` `v0.19.0`, `pkg/api/openapi_test.go`, `apps/api/internal/buildinfo/buildinfo.go`, `apps/api/internal/httpapi/health.go`, `router.go`, `handlers.go`, `apps/api/cmd/server/main.go`, `main_test.go`):
+    - Documented `GET /readyz` + `Cache-Control: no-store` on `/healthz` & `/readyz`, fixed 2 latent unquoted YAML colon descriptions in `pkg/api/openapi.yaml`, and added `pkg/api/openapi_test.go` verifying OpenAPI 3.1 syntax, required paths, and zero dangling local `$ref` pointers.
+    - Implemented `GET`/`HEAD /healthz` (pure process liveness) and `GET`/`HEAD /readyz` (fails closed with `503` on graceful drain, DB outage within bounded timeout, Invariant #2 `rolsuper`/`rolbypassrls` policy violation, or unapplied core/River migrations; strictly sanitized without leaking DSNs/SQL errors).
+    - Added in-binary `quarantine-api healthcheck` (strictly loopback-only, `Proxy: nil`, redirect-blocking, positive `--timeout` validation) for shell-less distroless `HEALTHCHECK`, `version` metadata via `-ldflags`, non-abrupt `riverClient.Start(context.Background())`, signal-interruptible `SHUTDOWN_DRAIN_DELAY`, and independent bounded shutdown budgets for HTTP (`srv.Shutdown`) and River (`riverClient.Stop` + `StopAndCancel` fallback).
+  - **Advisory-Locked Migration Runner** (`apps/api/internal/db/migrate.go`, `apps/api/cmd/migrate/main.go`):
+    - Serialized `db.MigrateUp` across concurrent pods/containers with a PostgreSQL session advisory lock on a dedicated `pgx.Conn`.
+    - Added strictly read-only `db.MigrationStatus` (checks `to_regclass('public.goose_db_version')` and `to_regclass('river.river_migration')` before querying so unmigrated databases never crash with `42P01` or create tables).
+    - Added dedicated `apps/api/cmd/migrate` (`up`, `status [--json]`, `version`) requiring `MIGRATION_DATABASE_URL` and refusing fallback to `DATABASE_URL` (Invariant #2).
+  - **Next.js Standalone, Probes & Hardened Containers** (`apps/web/next.config.ts`, `apps/web/src/proxy.ts`, `apps/web/src/app/api/healthz/route.ts`, `apps/web/src/app/api/readyz/route.ts`, `.dockerignore`, `apps/web/.dockerignore`, `apps/api/Dockerfile`, `apps/web/Dockerfile`, `infra/docker-compose.prod.yml`):
+    - Enabled `output: 'standalone'`, added `/api/healthz` and `/api/readyz` (optional `READYZ_CHECK_UPSTREAM=true` via `HEAD` with body cancel & `redirect: 'manual'`), and exact-matched both in `proxy.ts` `isPublicPath`.
+    - Built non-root multi-stage Dockerfiles: `apps/api/Dockerfile` (`gcr.io/distroless/static-debian12:nonroot`, shipping `quarantine-api` + `quarantine-migrate` `0555`) and `apps/web/Dockerfile` (`node:22.24.0-alpine`, `root:root` immutable standalone artifacts + writable `/app/.next/cache` owned by `nextjs:nodejs`, redirect-safe `HEALTHCHECK`).
+    - Added `infra/docker-compose.prod.yml` isolating `migrate` (`MIGRATION_DATABASE_URL` only) from `api` (`DATABASE_URL` `app_user` only), with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `stop_grace_period: 35s`/`15s`, and `/app/.next/cache` tmpfs.
+  - **CI/CD & Multi-Arch `qctl` Release Pipeline** (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/build-qctl-release.sh`, `packages/qctl/cmd/qctl/main.go`, `Makefile`):
+    - Added SHA-pinned, least-privilege (`permissions: {}` top-level) `ci.yml` (`gofmt`, `go vet`, OpenAPI test, `sqlc` drift check, `go test -race`, `apps/web` standalone build, `@quarantine/playwright-reporter`, multi-arch `qctl` cross-compile, and non-root container build smoke).
+    - Added SHA-pinned `release.yml` (strict semver validation, `workflow_dispatch` prerelease + `main`-only push guard, 5-target static `qctl` matrix + `SHA256SUMS.txt`, multi-arch GHCR image publish with provenance/SBOM, and idempotent `gh release` with `--prerelease` detection).
+  - **Integration-Test-First & Pre-PR Adversarial Review**:
+    - Added `apps/api/test/integration/slice8b_production_hardening_test.go`, `apps/api/cmd/server/main_test.go`, and `pkg/api/openapi_test.go`.
+    - Delegated fresh read-only `Adversarial PR Auditor` across all 8 domains (**2 HIGH, 5 MEDIUM, 4 LOW**) and resolved all 11 findings, plus resolved all 11 **PR #33 CodeRabbit** findings (**2 Major, 9 Minor**): runtime public Clerk/API env resolution in `apps/web/src/lib/auth-mode.ts`, `layout.tsx`, `proxy.ts`, and `settings/page.tsx` (so one immutable GHCR web image configures Clerk at runtime without rebuild); secret-backed idempotent `db-init` (`infra/postgres/provision-app-user.sh`) + `--env-file .env.prod` + configurable `API_STOP_GRACE_PERIOD:-50s` in `infra/docker-compose.prod.yml`; `/readyz` Goose & River version completeness check (`db.LatestRequiredMigrationVersion()` + `public.goose_db_version` schema-qualified table + read-only `app_user` `SELECT` grant) with partial-schema `503` → `200` integration test; signal-cancellable startup context in `cmd/server/main.go`; top-level `--version`/`-v`/`--help`/`-h` dispatch in `cmd/migrate/main.go`; colon-split non-root `USER` checks in `ci.yml`; public build-arg forwarding in `Makefile` `docker-build-web`; and artifact-scoped cleanup (no `rm -rf "$OUT_DIR"`) in `scripts/build-qctl-release.sh`. Also upgraded pinned GitHub Actions to `actions/checkout@v7.0.1` for the repo's Git SHA-256 object format.
+- **Gotchas / Edge Cases Discovered**:
+  - **PostgreSQL parse-time relation resolution in `MigrationStatus`**: Even with `WHERE to_regclass('river.river_migration') IS NOT NULL`, Postgres resolves `FROM river.river_migration` at parse/analyze time and fails with `42P01` on fresh databases; always guard with a separate `to_regclass(...)` query first (and check `public.goose_db_version` before `goose.Provider.Status` to avoid unintended `CREATE TABLE`).
+  - **River `Start(ctx)` vs. graceful shutdown**: Passing `signal.NotifyContext` directly into `riverClient.Start(ctx)` abruptly cancels in-flight jobs on `SIGTERM` before `SHUTDOWN_DRAIN_DELAY` or `riverClient.Stop` runs; start River with `context.Background()` and drain HTTP and River with separate bounded timeouts.
+  - **Latent unquoted colons in `pkg/api/openapi.yaml`**: Adding an automated YAML/OpenAPI `$ref` unit test (`pkg/api/openapi_test.go`) immediately surfaced two pre-existing unquoted `: ` description scalars that broke strict YAML parsers.
+- **Next Session Prompt Suggestion**: *"Merge PR for `feature/8b-production-containers-cicd-release`, then start a fresh session for Slice `8C — Multi-Runner Tier 1 Adapters + Phase 8 Checkpoint` (`docs/adr/007-*.md`) from `docs/sessions/PROGRESS.md`."*
+
+### Previous Session (`8A`) Summary
 - **Date**: 2027-01-01
 - **Completed (`8A` — GitHub App Check Runs & Interactive `requested_action` Buttons)**:
   - **Contract, Schema & `sqlc`** (`apps/api/internal/db/migrations/00016_github_check_runs.sql`, `apps/api/internal/db/queries/github_check_runs.sql`, `apps/api/internal/db/sqlc/github_check_runs.sql.go`, `pkg/api/openapi.yaml` `v0.18.0`, `apps/api/internal/seed/seed.go`):

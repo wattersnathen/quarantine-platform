@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+node_modules
+.next
+.next-*
+e2e
+test-results
+playwright.config.ts
+*.log
+*.tsbuildinfo

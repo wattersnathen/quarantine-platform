@@ -5,7 +5,13 @@ import { cookies } from 'next/headers';
 import { AppShell } from '@/components/AppShell';
 import { Providers } from '@/components/Providers';
 import type { ThemeMode } from '@/components/ThemeProvider';
-import { isClerkConfigured, isLocalE2EAuthEnabled } from '@/lib/auth-mode';
+import {
+  getClerkPublishableKey,
+  getClerkSignInUrl,
+  getClerkSignUpUrl,
+  isClerkConfigured,
+  isLocalE2EAuthEnabled,
+} from '@/lib/auth-mode';
 
 import './globals.css';
 
@@ -46,6 +52,9 @@ export default async function RootLayout({ children }: { children: React.ReactNo
       <body className="min-h-screen bg-canvas text-ink antialiased">
         {clerkEnabled ? (
           <ClerkProvider
+            publishableKey={getClerkPublishableKey()}
+            signInUrl={getClerkSignInUrl()}
+            signUpUrl={getClerkSignUpUrl()}
             taskUrls={{ 'choose-organization': '/session-tasks/choose-organization' }}
             appearance={{
               variables: {
